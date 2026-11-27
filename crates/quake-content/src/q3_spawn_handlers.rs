@@ -11,8 +11,6 @@
 //! `q3_spawn`, `q3_misc_spawn`, `q3_targets`, `q3_triggers` and
 //! `q3_utilities`.
 //!
-//! NEEDS-LIB-REGISTRATION:
-//! `pub mod q3_spawn_handlers;` in `crates/quake-content/src/lib.rs`
 
 use crate::q3_misc_spawn as miscspawn;
 use crate::q3_spawn as kernel;

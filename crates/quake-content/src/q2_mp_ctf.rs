@@ -691,6 +691,26 @@ pub trait Q2MpHost {
     }
     /// Override entity gravity (`want_funky_gravity` / LMCTF grapple hang).
     fn set_gravity(&mut self, _actor: &quake_contracts::identity::ActorId, _gravity: f64) {}
+    /// Whether the entity currently has a ground entity (`groundentity != NULL`).
+    fn is_grounded(&self, _actor: &quake_contracts::identity::ActorId) -> bool {
+        false
+    }
+    /// Set pmove hold timer and flags (`ps.pmove.pm_time` / `ps.pmove.pm_flags`).
+    fn set_pm_time(
+        &mut self,
+        _actor: &quake_contracts::identity::ActorId,
+        _pm_time: i32,
+        _pm_flags: i32,
+    ) {
+    }
+    /// Send a stuffed client console command (`ForceCommand` / `svc_stufftext`).
+    fn stuff_command(&mut self, _actor: &quake_contracts::identity::ActorId, _command: &str) {}
+    /// Read an entity's `message` field (e.g. `info_position.message`).
+    fn entity_message(&self, _actor: &quake_contracts::identity::ActorId) -> String {
+        String::new()
+    }
+    /// Write an entity's `message` field (e.g. `SP_info_position`).
+    fn set_entity_message(&mut self, _actor: &quake_contracts::identity::ActorId, _message: &str) {}
     /// Touch contact for a `self`/`other` pair (`TouchContact` +
     /// trace fraction). Defaulted to an unblocked world touch
     /// (fraction `1.0`, zero surface, no plane) so existing

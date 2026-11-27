@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_records;` to lib.rs (orchestrator step).
 //! Q3 entity records registry live layer.
 //! Port of `src/content/q3/base/records.ts` (`Q3EntityRecords` /
 //! `Q3RecordHost`) and the `Q3GraphState` save-graph layer of

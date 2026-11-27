@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_mg3_live;` to lib.rs (orchestrator step).
 //! MG3 items live layer: `src/content/q1/addons/items/{common,upgrades,
 //! weapons,pickups,lavasuit,index}.ts` (`registerMg3Items` composition).
 //! Each `register_mg3_*` mirrors one TS `register*` over

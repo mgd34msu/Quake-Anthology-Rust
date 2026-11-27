@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 base-entity live dispatch. Port of the live layer of
 //! `src/content/q2/base/entities/index.ts` (`Q2BaseEntityModule`:

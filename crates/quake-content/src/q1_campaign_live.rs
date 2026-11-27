@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_campaign_live;` to lib.rs (orchestrator step).
 //! Campaign / addon-command / addon-pickup / boss-teleport / species-variant /
 //! gremlin-AI / chthon / lava-man / mission-pack live layer.
 //!

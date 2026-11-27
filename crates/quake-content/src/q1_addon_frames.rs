@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_frames;` to lib.rs (orchestrator step).
 //! Q1 addon monster frame tables generated from the TS generated tables
 //! (`monsters/bosses/frames/*`, `monsters/heavy/tables/*`); do not edit by hand.
 //! Regenerate with `python3 /tmp/gen_frames.py` (TS arrays are the source).

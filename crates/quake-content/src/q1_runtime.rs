@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_runtime;` to lib.rs (orchestrator step).
 //! Q1 foundation runtime: `Q1Foundation` map spawning (`runtime.ts`):
 //! skill/deathmatch inhibition, `info_null` compiler-only skips,
 //! inline-model bounds expansion, monster admission hooks, the spawn

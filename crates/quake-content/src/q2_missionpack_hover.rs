@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 missionpack hover/daedalus kernels. Pure core of
 //! `src/content/q2/missionpacks/monsters/hover.ts`

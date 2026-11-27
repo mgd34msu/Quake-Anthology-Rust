@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_ctf_runtime;` to lib.rs (orchestrator step).
 //! ThreeWave CTF session (`src/content/q1/addons/ctf/index.ts` `Q1Ctf` /
 //! `registerCTF`). The TS session extends `CtfState` (grapple, team/combat/
 //! scoring, flags/runes/drops/arsenal/maps in sibling modules) and owns only

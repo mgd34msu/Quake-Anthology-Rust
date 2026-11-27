@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod q1_combat;` to lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 damage-source-effects registry + Rogue/MG3/CTF pipelines.
 //! Port of `src/content/q1/foundation/entity-services.ts`

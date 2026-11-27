@@ -338,6 +338,73 @@ fn resolve_hook(host: &impl Q2MpHost, pair: (i32, i32)) -> Option<HostActorId> {
 }
 
 impl LmctfGrappleEquipment {
+    /// `fire_hook` / `launch` (`lmctf60/p_weapon.c:1805-1848, 2005-2040`): spawn
+    /// a 59 HP shootable `noclass` hook bolt, bind `lmctf:hook_touch`,
+    /// `lmctf:hook_die`, and `lmctf:Grapple_Bolt_Think`, and transition to state 1.
+    pub fn launch_live(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        owner: &HostActorId,
+        hand: &str,
+    ) -> Option<HostActorId> {
+        let key = (owner.slot() as i32, owner.generation() as i32);
+        if self.states.get(&key).is_some_and(|s| s.hook_state != 0) {
+            return None;
+        }
+        let owner_body = host.entity(owner)?;
+        let view_angles = host.player_view_angles(owner);
+        let axes = quake_core::math::angle_vectors_rule(
+            quake_contracts::math::Vec3 {
+                x: view_angles[0] as f32,
+                y: view_angles[1] as f32,
+                z: view_angles[2] as f32,
+            },
+            quake_core::math::AngleMathRule::Native,
+        );
+        let fwd = [
+            axes.forward.x as f64,
+            axes.forward.y as f64,
+            axes.forward.z as f64,
+        ];
+        let right = [
+            axes.right.x as f64,
+            axes.right.y as f64,
+            axes.right.z as f64,
+        ];
+        let side = fire_side(hand);
+        let start = [
+            owner_body.origin[0] + fwd[0] * 8.0 + right[0] * side,
+            owner_body.origin[1] + fwd[1] * 8.0 + right[1] * side,
+            owner_body.origin[2] + (owner_body.view_height - 8.0),
+        ];
+        let velocity = [
+            fwd[0] * HOOK_SPEED,
+            fwd[1] * HOOK_SPEED,
+            fwd[2] * HOOK_SPEED,
+        ];
+        let hook = host.create(HOOK_CLASSNAME);
+        host.set_owner(&hook, Some(owner));
+        host.set_model(&hook, HOOK_MODEL);
+        host.set_solid(&hook, "box");
+        host.set_motion(&hook, "fly-missile");
+        host.set_clip_mask(&hook, HOOK_CLIP_MASK as i32);
+        host.set_damage(&hook, HOOK_DAMAGE as f64);
+        host.set_health(&hook, HOOK_HEALTH);
+        host.set_combat_traits(&hook, None, true, false);
+        host.set_origin(&hook, start);
+        host.set_velocity(&hook, velocity);
+        host.set_angles(&hook, hook_launch_angles(view_angles));
+        host.set_touch(&hook, Some(HOOK_TOUCH_CALLBACK));
+        host.show(&hook);
+        host.schedule(&hook, HOOK_THINK_AIR, BOLT_THINK_CALLBACK);
+        let state = self.state(key);
+        state.hook = Some((hook.slot() as i32, hook.generation() as i32));
+        state.hook_state = 1;
+        state.hook_length = 0.0;
+        state.hook_held = true;
+        Some(hook)
+    }
+
     /// `abort` over [`Q2MpHost`]: zero the owner's z when grounded,
     /// clear the hook (cancel, enemy clear, remove) and reset state.
     /// Returns whether the grounded z-zero was applied.

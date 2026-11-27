@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_presentation_live;` to lib.rs (orchestrator step).
 //! Q3 presentation live layer.
 //! Port of the missing live layer over the already-ported Q3 kernels:
 //! `src/content/q3/foundation/character.ts` (`Q3CharacterServices`,

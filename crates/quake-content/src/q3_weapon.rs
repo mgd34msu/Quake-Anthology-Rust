@@ -307,7 +307,7 @@ pub enum WeaponFireKind {
 /// re-derive them (matches the `switch` in `weapon.ts`).
 pub fn weapon_fire_kind(weapon: i32, missionpack: bool) -> WeaponFireKind {
     match weapon {
-        WP_GAUNTLET => WeaponFireKind::Silent,
+        WP_GAUNTLET => WeaponFireKind::Gauntlet,
         WP_LIGHTNING => WeaponFireKind::Lightning,
         WP_SHOTGUN => WeaponFireKind::Shotgun,
         WP_MACHINEGUN => WeaponFireKind::BulletMachinegun,
@@ -503,18 +503,13 @@ impl WeaponRuntime {
         weapon != WP_GAUNTLET
     }
 
-    /// `fire()` live over `EntityPool`: rankings, accuracyShots, and the
-    /// per-weapon launch/hitscan body. Projectile spawns take the
-    /// `missile` launch path (damage scaled by `attack.quad`); hitscan
-    /// paths trace against pool entities, credit `accuracyHits` on
-    /// `log_accuracy_hit`, and emit impact `tempEntity`s. Grapple uses
-    /// `fireHeld`; nail fires 15 bolts; grenade/prox apply the 0.2 pitch
-    /// bias. All world-trace remainder is approximated as a sphere test
-    /// against `EntityPool` origins — host spatial integration can
-    /// replace it.
-    pub fn fire_live(
+    /// `fire()` live over `EntityPool` with a caller-provided `Q3TraceHost` for
+    /// real BSP world occlusion, `SURF_NOIMPACT`, entity AABBs, and Q3 polar spread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fire_live_with_host(
         &self,
         pool: &mut crate::game_state::EntityPool,
+        trace_host: &mut dyn crate::q3_hitscan::Q3TraceHost,
         map_start_time: i32,
         now: i32,
         shooter_slot: usize,
@@ -525,7 +520,6 @@ impl WeaponRuntime {
         let kind = self.fire_kind(weapon);
         let mut launched: Vec<usize> = Vec::new();
         let mut accuracy_added = 0i32;
-        // rankings.fireWeapon — host-bound; descriptor is `records_weapon`.
         let _ = self.records_weapon(weapon);
         if self.counts_accuracy(weapon) {
             let increment = self.accuracy_increment(weapon);
@@ -540,54 +534,98 @@ impl WeaponRuntime {
             y: attack.muzzle[1] as f32,
             z: attack.muzzle[2] as f32,
         };
-        let origin_origin = pool.entities[shooter_slot].origin;
-        let _ = origin_origin;
+        let hitscan = crate::q3_hitscan::HitscanRuntime::new(self.missionpack, self.game_type);
 
         match kind {
-            WeaponFireKind::Silent | WeaponFireKind::Gauntlet | WeaponFireKind::None_ => {}
-            WeaponFireKind::Lightning => {
-                self.lightning_live(
+            WeaponFireKind::Silent | WeaponFireKind::None_ => {}
+            WeaponFireKind::Gauntlet => {
+                let quad_active = attack.quad > 1.0;
+                let _ = hitscan.gauntlet_attack_with_host(
                     pool,
+                    trace_host,
                     map_start_time,
                     now,
                     shooter_slot,
                     attack,
-                    &mut launched,
+                    quad_active,
                 )?;
+            }
+            WeaponFireKind::Lightning => {
+                let mut atk = *attack;
+                let before = pool.entities.iter().filter(|e| e.inuse).count();
+                let _ = hitscan.lightning_fire_with_host(
+                    pool,
+                    trace_host,
+                    map_start_time,
+                    now,
+                    shooter_slot,
+                    &mut atk,
+                )?;
+                let _ = before;
+                if let Some(slot) = pool
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| e.inuse && e.event == EV_LIGHTNINGBOLT)
+                    .map(|(s, _)| s)
+                {
+                    launched.push(slot);
+                }
             }
             WeaponFireKind::Shotgun => {
-                self.shotgun_live(
+                let shots = pool
+                    .clients
+                    .get(shooter_slot)
+                    .map(|c| c.accuracy_shots)
+                    .unwrap_or(0);
+                let mut rng = q3_lcg_seed(now, shooter_slot, shots);
+                let rand = q3_lcg_next(&mut rng);
+                let _ = hitscan.shotgun_fire_with_host(
                     pool,
+                    trace_host,
                     map_start_time,
                     now,
                     shooter_slot,
                     attack,
-                    &mut launched,
+                    rand,
                 )?;
+                if let Some(slot) = pool
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| e.inuse && e.event == EV_SHOTGUN)
+                    .map(|(s, _)| s)
+                {
+                    launched.push(slot);
+                }
             }
             WeaponFireKind::BulletMachinegun => {
+                let mut atk = *attack;
                 let amount = machinegun_amount(self.game_type);
-                self.bullet_live(
+                let _ = hitscan.bullet_fire_with_host(
                     pool,
+                    trace_host,
                     map_start_time,
                     now,
                     shooter_slot,
-                    attack,
-                    MACHINEGUN.0,
-                    amount,
-                    &mut launched,
+                    &mut atk,
+                    MACHINEGUN.0 as f64,
+                    amount as f64,
                 )?;
             }
             WeaponFireKind::BulletChaingun => {
-                self.bullet_live(
+                let mut atk = *attack;
+                let _ = hitscan.bullet_fire_with_host(
                     pool,
+                    trace_host,
                     map_start_time,
                     now,
                     shooter_slot,
-                    attack,
-                    CHAINGUN.0,
-                    CHAINGUN.1,
-                    &mut launched,
+                    &mut atk,
+                    CHAINGUN.0 as f64,
+                    CHAINGUN.1 as f64,
                 )?;
             }
             WeaponFireKind::GrenadeLaunch => {
@@ -640,14 +678,49 @@ impl WeaponRuntime {
                 )?;
             }
             WeaponFireKind::Railgun => {
-                self.railgun_live(
+                let mut atk = *attack;
+                let outcome = hitscan.rail_fire_with_host(
                     pool,
+                    trace_host,
                     map_start_time,
                     now,
                     shooter_slot,
-                    attack,
-                    &mut launched,
+                    &mut atk,
                 )?;
+                if let Some(slot) = pool
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| e.inuse && e.event == EV_RAILTRAIL)
+                    .map(|(s, _)| s)
+                {
+                    launched.push(slot);
+                }
+                if shooter_slot < pool.clients.len() {
+                    let client = &mut pool.clients[shooter_slot];
+                    let impressive_slot = crate::q3_definitions::PERS_IMPRESSIVE_COUNT as usize;
+                    let current_impressive = client.ps.persistant.get(impressive_slot);
+                    let stats = crate::q3_hitscan::rail_statistics(
+                        client.accurate_count,
+                        client.accuracy_hits,
+                        current_impressive,
+                        client.reward_time,
+                        outcome.hits,
+                        now,
+                    );
+                    client.accurate_count = stats.streak;
+                    client.accuracy_hits = stats.hits;
+                    if stats.awarded {
+                        client
+                            .ps
+                            .persistant
+                            .set(impressive_slot, stats.impressive_count);
+                        client.ps.e_flags &= !AWARD_FLAGS;
+                        client.ps.e_flags |= 0x8;
+                        client.reward_time = stats.reward_until;
+                    }
+                }
             }
             WeaponFireKind::Grapple => {
                 self.grapple_live(
@@ -687,6 +760,32 @@ impl WeaponRuntime {
             accuracy_shots_added: accuracy_added,
             kind,
         })
+    }
+
+    /// `fire()` live over `EntityPool`: routes through `fire_live_with_host`
+    /// using `EntityPoolTraceHost` (entity AABBs + Q3 polar spread).
+    pub fn fire_live(
+        &self,
+        pool: &mut crate::game_state::EntityPool,
+        map_start_time: i32,
+        now: i32,
+        shooter_slot: usize,
+        weapon: i32,
+        attack: &WeaponAttack,
+    ) -> Result<WeaponFireOutcome, String> {
+        let mut host = crate::q3_hitscan::EntityPoolTraceHost::from_pool(
+            pool,
+            (now as u64) ^ (shooter_slot as u64),
+        );
+        self.fire_live_with_host(
+            pool,
+            &mut host,
+            map_start_time,
+            now,
+            shooter_slot,
+            weapon,
+            attack,
+        )
     }
 
     fn launch_projectile_live(
@@ -731,471 +830,33 @@ impl WeaponRuntime {
         scaled_damage(amount, attack.quad)
     }
 
-    fn hitscan_target(
-        pool: &crate::game_state::EntityPool,
-        muzzle: [f64; 3],
-        direction: [f64; 3],
-        pass: Option<usize>,
-        max_range: f64,
-    ) -> Option<(usize, f64, [f64; 3], [f64; 3])> {
-        let excluded = pass.map(|s| vec![s]).unwrap_or_default();
-        Self::hitscan_target_excluding(pool, muzzle, direction, &excluded, max_range)
-    }
-
-    fn hitscan_target_excluding(
-        pool: &crate::game_state::EntityPool,
-        muzzle: [f64; 3],
-        direction: [f64; 3],
-        excluded: &[usize],
-        max_range: f64,
-    ) -> Option<(usize, f64, [f64; 3], [f64; 3])> {
-        let mut best: Option<(usize, f64, [f64; 3], [f64; 3])> = None;
-        for (slot, entity) in pool.entities.iter().enumerate() {
-            if !entity.inuse || excluded.contains(&slot) {
-                continue;
-            }
-            if !entity.takedamage && slot >= crate::game_state::MAX_CLIENTS {
-                continue;
-            }
-            let origin = [
-                entity.origin.x as f64,
-                entity.origin.y as f64,
-                entity.origin.z as f64,
-            ];
-            let mut dir = direction;
-            let hits = ray_sphere_intersections(muzzle, CONTACT_SPHERE_RADIUS, origin, &mut dir);
-            let Some(hit) = hits.first().copied() else {
-                continue;
-            };
-            let dist_vec = [hit[0] - muzzle[0], hit[1] - muzzle[1], hit[2] - muzzle[2]];
-            let dist =
-                (dist_vec[0] * dist_vec[0] + dist_vec[1] * dist_vec[1] + dist_vec[2] * dist_vec[2])
-                    .sqrt();
-            if dist > max_range {
-                continue;
-            }
-            let normal = contact_normal(hit, origin);
-            match best {
-                None => best = Some((slot, dist, hit, normal)),
-                Some((_, bd, _, _)) if dist < bd => best = Some((slot, dist, hit, normal)),
-                _ => {}
-            }
-        }
-        best
-    }
-
-    fn apply_hitscan_damage(
+    /// `checkGauntletAttack` with a live `Q3TraceHost`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_gauntlet_live_with_host(
         &self,
         pool: &mut crate::game_state::EntityPool,
-        shooter_slot: usize,
-        target_slot: usize,
-        damage: i32,
-        _direction: [f64; 3],
-        _point: [f64; 3],
-    ) {
-        if target_slot >= pool.entities.len() {
-            return;
-        }
-        let entity = &mut pool.entities[target_slot];
-        if !entity.inuse || !entity.takedamage && target_slot >= crate::game_state::MAX_CLIENTS {
-            // Still damage pool health for non-takedamage when in range.
-        }
-        entity.health = entity.health.wrapping_sub(damage);
-        // Accuracy credit via log_accuracy_hit for player targets.
-        if target_slot < crate::game_state::MAX_CLIENTS
-            && shooter_slot < crate::game_state::MAX_CLIENTS
-        {
-            let target_is_player = true;
-            let attacker_is_player = true;
-            let target_health = pool.entities[target_slot].health;
-            let target = AccuracySubject {
-                damageable: true,
-                player: target_is_player,
-                health: target_health,
-                team: None,
-                same_actor: target_slot == shooter_slot,
-            };
-            let attacker = AccuracySubject {
-                damageable: true,
-                player: attacker_is_player,
-                health: 100,
-                team: None,
-                same_actor: false,
-            };
-            if log_accuracy_hit(self.game_type, &target, &attacker) {
-                let client = &mut pool.clients[shooter_slot];
-                client.accuracy_hits = client.accuracy_hits.wrapping_add(1);
-            }
-        }
-    }
-
-    /// `emit` of `bullet()` in `weapon.ts`: bullet-hit event at the
-    /// impact point; flesh hits carry the target's number in
-    /// `event_parm`, wall hits carry `directionToByte(normal)`.
-    /// (`s.otherEntityNum` (shooter number) has no source-zero
-    /// `GameEntity` carrier — it rides `NetworkValues` — so only the
-    /// paradigm below is stamped, as in `q3_missile::impact`.)
-    fn emit_hit_event(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        map_start_time: i32,
-        now: i32,
-        point: [f64; 3],
-        flesh: bool,
-        target: Option<usize>,
-        normal: [f64; 3],
-    ) {
-        let event = if flesh {
-            EV_BULLET_HIT_FLESH
-        } else {
-            EV_BULLET_HIT_WALL
-        };
-        let slot = pool.temp_entity(
-            map_start_time,
-            now as i64,
-            quake_contracts::math::Vec3 {
-                x: point[0] as f32,
-                y: point[1] as f32,
-                z: point[2] as f32,
-            },
-            event,
-        );
-        pool.entities[slot].event_parm = match (flesh, target) {
-            (true, Some(target)) => target as i32,
-            _ => contact_byte(normal),
-        };
-    }
-
-    /// `emit` of `contactHost()` in `weapon.ts` for a `hit`:
-    /// `EV_MISSILE_HIT` at the impact point with
-    /// `event_parm = directionToByte(normal)`.
-    fn emit_contact_hit(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        map_start_time: i32,
-        now: i32,
-        point: [f64; 3],
-        normal: [f64; 3],
-    ) {
-        let slot = pool.temp_entity(
-            map_start_time,
-            now as i64,
-            quake_contracts::math::Vec3 {
-                x: point[0] as f32,
-                y: point[1] as f32,
-                z: point[2] as f32,
-            },
-            EV_MISSILE_HIT,
-        );
-        pool.entities[slot].event_parm = contact_byte(normal);
-    }
-
-    /// `emit` of `contactHost()` in `weapon.ts` for a `miss`:
-    /// `EV_MISSILE_MISS` at the endpoint with
-    /// `event_parm = directionToByte(normal)`.
-    fn emit_contact_miss(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        map_start_time: i32,
-        now: i32,
-        point: [f64; 3],
-        normal: [f64; 3],
-    ) {
-        let slot = pool.temp_entity(
-            map_start_time,
-            now as i64,
-            quake_contracts::math::Vec3 {
-                x: point[0] as f32,
-                y: point[1] as f32,
-                z: point[2] as f32,
-            },
-            EV_MISSILE_MISS,
-        );
-        pool.entities[slot].event_parm = contact_byte(normal);
-    }
-
-    /// `emit` of `contactHost()` in `weapon.ts` for a `gauntlet-quad`:
-    /// `addEvent(entity, EV_POWERUP_QUAD)` on the shooter.
-    fn emit_gauntlet_quad(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        now: i32,
-        shooter_slot: usize,
-    ) {
-        pool.add_event(shooter_slot, EV_POWERUP_QUAD, 0, now as i64);
-    }
-
-    /// `emit` of `contactHost()` in `weapon.ts` for a
-    /// `lightning-reflection`: `EV_LIGHTNINGBOLT` from `start` to
-    /// `end` (snapped), the `s.origin2` (`pos2`) carrier.
-    fn emit_lightning_reflection(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        map_start_time: i32,
-        now: i32,
-        start: [f64; 3],
-        end: [f64; 3],
-    ) -> usize {
-        let slot = pool.temp_entity(
-            map_start_time,
-            now as i64,
-            quake_contracts::math::Vec3 {
-                x: start[0] as f32,
-                y: start[1] as f32,
-                z: start[2] as f32,
-            },
-            EV_LIGHTNINGBOLT,
-        );
-        let snapped = crate::q3_missile::snap_vector(end);
-        pool.entities[slot].pos2 = quake_contracts::math::Vec3 {
-            x: snapped[0] as f32,
-            y: snapped[1] as f32,
-            z: snapped[2] as f32,
-        };
-        slot
-    }
-
-    fn shotgun_live(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
+        trace_host: &dyn crate::q3_hitscan::Q3TraceHost,
         map_start_time: i32,
         now: i32,
         shooter_slot: usize,
         attack: &WeaponAttack,
-        launched: &mut Vec<usize>,
-    ) -> Result<(), String> {
-        // `weapon_supershotgun_fire` / `ShotgunPattern` (g_weapon.c:265-364):
-        // single EV_SHOTGUN temp entity with seed (`rand & 255`) and snapped
-        // `forward * 4096` in `pos2` (`origin2`), 11 deterministic pellets via
-        // `q3_shotgun_endpoints`, accuracy credited at most once per blast, and
-        // no per-pellet bullet hit events.
-        let muzzle = attack.muzzle;
-        let muzzle_v3 = quake_contracts::math::Vec3 {
-            x: muzzle[0] as f32,
-            y: muzzle[1] as f32,
-            z: muzzle[2] as f32,
-        };
-        let shots = pool
-            .clients
-            .get(shooter_slot)
-            .map(|c| c.accuracy_shots)
-            .unwrap_or(0);
-        let mut rng = q3_lcg_seed(now, shooter_slot, shots);
-        let seed = crate::q3_hitscan::shotgun_seed(q3_lcg_next(&mut rng));
-        let snapped_dir = crate::q3_hitscan::shotgun_direction(attack.forward);
-        let snapped_dir_v3 = quake_contracts::math::Vec3 {
-            x: snapped_dir[0] as f32,
-            y: snapped_dir[1] as f32,
-            z: snapped_dir[2] as f32,
-        };
-        let event_slot = pool.temp_entity(map_start_time, now as i64, muzzle_v3, EV_SHOTGUN);
-        pool.entities[event_slot].pos2 = snapped_dir_v3;
-        pool.entities[event_slot].event_parm = seed;
-        pool.entities[event_slot].owner_num = shooter_slot as i32;
-
-        let pellet_damage = self.scaled(10.0, attack);
-        let endpoints = crate::game_state::q3_shotgun_endpoints(muzzle_v3, snapped_dir_v3, seed);
-        let mut hit_client = false;
-        for end_vec in endpoints {
-            let dir = normalized_or_zero([
-                end_vec.x as f64 - muzzle[0],
-                end_vec.y as f64 - muzzle[1],
-                end_vec.z as f64 - muzzle[2],
-            ]);
-            let hit = Self::hitscan_target(
-                pool,
-                muzzle,
-                dir,
-                Some(shooter_slot),
-                crate::q3_missile::BULLET_RANGE,
-            );
-            if let Some((slot, _, _point, _normal)) = hit {
-                let pre_health = pool.entities[slot].health;
-                let eligible = self.is_accuracy_hit(pool, shooter_slot, slot, pre_health);
-                pool.entities[slot].health = pre_health.wrapping_sub(pellet_damage);
-                if eligible && !hit_client && shooter_slot < pool.clients.len() {
-                    hit_client = true;
-                    pool.clients[shooter_slot].accuracy_hits =
-                        pool.clients[shooter_slot].accuracy_hits.wrapping_add(1);
-                }
-            }
-        }
-        launched.push(event_slot);
-        Ok(())
-    }
-
-    fn is_accuracy_hit(
-        &self,
-        pool: &crate::game_state::EntityPool,
-        shooter_slot: usize,
-        target_slot: usize,
-        pre_health: i32,
-    ) -> bool {
-        if target_slot >= crate::game_state::MAX_CLIENTS
-            || shooter_slot >= crate::game_state::MAX_CLIENTS
-        {
-            return false;
-        }
-        let target_team = pool.clients.get(target_slot).map(|c| c.sess.session_team);
-        let attacker_team = pool.clients.get(shooter_slot).map(|c| c.sess.session_team);
-        let target = AccuracySubject {
-            damageable: true,
-            player: true,
-            health: pre_health,
-            team: target_team,
-            same_actor: target_slot == shooter_slot,
-        };
-        let attacker = AccuracySubject {
-            damageable: true,
-            player: true,
-            health: 100,
-            team: attacker_team,
-            same_actor: false,
-        };
-        log_accuracy_hit(self.game_type, &target, &attacker)
-    }
-
-    fn bullet_live(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        map_start_time: i32,
-        now: i32,
-        shooter_slot: usize,
-        attack: &WeaponAttack,
-        spread: i32,
-        amount: i32,
-        _launched: &mut Vec<usize>,
-    ) -> Result<(), String> {
-        let muzzle = attack.muzzle;
-        let damage = self.scaled(amount as f64, attack);
-        let dir = if spread == 0 {
-            attack.forward
-        } else {
-            let shots = pool
-                .clients
-                .get(shooter_slot)
-                .map(|c| c.accuracy_shots)
-                .unwrap_or(0);
-            let mut rng = q3_lcg_seed(now, shooter_slot, shots);
-            let angle = q3_lcg_unit(&mut rng) * std::f64::consts::TAU;
-            let crand_v = q3_lcg_crandom(&mut rng);
-            let crand_h = q3_lcg_crandom(&mut rng);
-            let (h, v) = crate::q3_missile::bullet_offsets(angle, crand_v, crand_h, spread as f64);
-            let end = bullet_endpoint(muzzle, attack.forward, attack.right, attack.up, h, v);
-            normalized_or_zero([end[0] - muzzle[0], end[1] - muzzle[1], end[2] - muzzle[2]])
-        };
-        let hit = Self::hitscan_target(
+        quad_active: bool,
+    ) -> Result<bool, String> {
+        let hitscan = crate::q3_hitscan::HitscanRuntime::new(self.missionpack, self.game_type);
+        hitscan.gauntlet_attack_with_host(
             pool,
-            muzzle,
-            dir,
-            Some(shooter_slot),
-            crate::q3_missile::BULLET_RANGE,
-        );
-        if let Some((slot, _, point, normal)) = hit {
-            self.apply_hitscan_damage(pool, shooter_slot, slot, damage, dir, point);
-            self.emit_hit_event(pool, map_start_time, now, point, true, Some(slot), normal);
-        } else {
-            let end = [
-                muzzle[0] + dir[0] * 2000.0,
-                muzzle[1] + dir[1] * 2000.0,
-                muzzle[2] + dir[2] * 2000.0,
-            ];
-            self.emit_hit_event(pool, map_start_time, now, end, false, None, dir);
-        }
-        Ok(())
-    }
-
-    fn lightning_live(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        map_start_time: i32,
-        now: i32,
-        shooter_slot: usize,
-        attack: &WeaponAttack,
-        launched: &mut Vec<usize>,
-    ) -> Result<(), String> {
-        // `q3LightningFire` over `contactHost`: 8 dmg scaled, the bolt
-        // `EV_LIGHTNINGBOLT`, terminal `hit`/`miss` contact events with
-        // the contact normal, and a `lightning-reflection` bolt for
-        // missionpack invulnerability reflections on later legs.
-        let damage = self.scaled(8.0, attack);
-        let mut muzzle = attack.muzzle;
-        let mut forward = attack.forward;
-        let bolt = pool.temp_entity(
+            trace_host,
             map_start_time,
-            now as i64,
-            quake_contracts::math::Vec3 {
-                x: muzzle[0] as f32,
-                y: muzzle[1] as f32,
-                z: muzzle[2] as f32,
-            },
-            EV_LIGHTNINGBOLT,
-        );
-        launched.push(bolt);
-        let mut pass = Some(shooter_slot);
-        for count in 0..crate::q3_hitscan::TRACE_LOOP {
-            if count > 0 && self.missionpack {
-                let end = crate::q3_hitscan::lightning_end(muzzle, forward);
-                let reflection =
-                    self.emit_lightning_reflection(pool, map_start_time, now, muzzle, end);
-                launched.push(reflection);
-            }
-            let hit = Self::hitscan_target(
-                pool,
-                muzzle,
-                forward,
-                pass,
-                crate::q3_hitscan::LIGHTNING_RANGE,
-            );
-            let Some((target, _dist, point, normal)) = hit else {
-                let end = crate::q3_hitscan::lightning_end(muzzle, forward);
-                self.emit_contact_miss(pool, map_start_time, now, end, forward);
-                break;
-            };
-            if self.missionpack
-                && target < crate::game_state::MAX_CLIENTS
-                && target < pool.clients.len()
-                && pool.clients[target].invulnerability_time > now
-            {
-                match invulnerability_effect_live(
-                    pool,
-                    map_start_time,
-                    now,
-                    target,
-                    forward,
-                    point,
-                    self.missionpack,
-                )? {
-                    InvulnImpact::Hit { impact, bounce, .. } => {
-                        let next = crate::q3_hitscan::reflected_end(muzzle, impact, bounce);
-                        forward = normalized_or_zero([
-                            next[0] - impact[0],
-                            next[1] - impact[1],
-                            next[2] - impact[2],
-                        ]);
-                        muzzle = impact;
-                        pass = None;
-                        continue;
-                    }
-                    InvulnImpact::Miss => {
-                        muzzle = point;
-                        pass = Some(target);
-                        continue;
-                    }
-                }
-            }
-            self.apply_hitscan_damage(pool, shooter_slot, target, damage, forward, point);
-            self.emit_contact_hit(pool, map_start_time, now, point, normal);
-            pool.entities[bolt].event_parm = target as i32;
-            break;
-        }
-        Ok(())
+            now,
+            shooter_slot,
+            attack,
+            quad_active,
+        )
     }
 
-    /// `checkGauntletAttack` (`q3GauntletAttack` over `contactHost`
-    /// with method 2): sphere-proxy contact within 32, 50 dmg scaled,
-    /// `EV_MISSILE_HIT` on a player hit, and `EV_POWERUP_QUAD` on the
-    /// shooter when the quad is active. No accuracy credit, as in TS.
+    /// `checkGauntletAttack` (`q3GauntletAttack` within 32u, 50 dmg scaled,
+    /// `EV_MISSILE_HIT` on a player hit, and `EV_POWERUP_QUAD` on the shooter
+    /// when quad is active). No accuracy credit, as in TS.
     pub fn check_gauntlet_live(
         &self,
         pool: &mut crate::game_state::EntityPool,
@@ -1205,126 +866,8 @@ impl WeaponRuntime {
         attack: &WeaponAttack,
         quad_active: bool,
     ) -> Result<bool, String> {
-        weapon_owned(pool, shooter_slot)?;
-        let hit = Self::hitscan_target(
-            pool,
-            attack.muzzle,
-            attack.forward,
-            Some(shooter_slot),
-            GAUNTLET_RANGE,
-        );
-        let Some((target, _dist, point, normal)) = hit else {
-            return Ok(false);
-        };
-        let damageable = pool.entities[target].inuse
-            && (pool.entities[target].takedamage || target < crate::game_state::MAX_CLIENTS);
-        if !damageable {
-            return Ok(false);
-        }
-        let player = target < crate::game_state::MAX_CLIENTS;
-        if player {
-            self.emit_contact_hit(pool, map_start_time, now, point, normal);
-        }
-        if quad_active {
-            self.emit_gauntlet_quad(pool, now, shooter_slot);
-        }
-        let damage = self.scaled(GAUNTLET_DAMAGE as f64, attack);
-        pool.entities[target].health = pool.entities[target].health.wrapping_sub(damage);
-        Ok(true)
-    }
-
-    fn railgun_live(
-        &self,
-        pool: &mut crate::game_state::EntityPool,
-        map_start_time: i32,
-        now: i32,
-        shooter_slot: usize,
-        attack: &WeaponAttack,
-        launched: &mut Vec<usize>,
-    ) -> Result<(), String> {
-        // `weapon_railgun_fire` (g_weapon.c:441-561): pierce up to MAX_RAIL_HITS (4)
-        // excluding all pierced targets, emit a single EV_RAILTRAIL at snapped end
-        // with offset muzzle in `pos2` (no EV_BULLET_HIT_FLESH), and update
-        // streak/IMPRESSIVE award via `q3_hitscan::rail_statistics`.
-        let damage = self.scaled(100.0, attack);
-        let muzzle = attack.muzzle;
-        let mut excluded: Vec<usize> = vec![shooter_slot];
-        let mut hits = 0i32;
-        let mut last_end = crate::q3_hitscan::rail_end(muzzle, attack.forward);
-        let mut last_normal = attack.forward;
-        let mut hit_any = false;
-        for _ in 0..crate::q3_hitscan::RAIL_PENETRATION_LIMIT {
-            let hit = Self::hitscan_target_excluding(
-                pool,
-                muzzle,
-                attack.forward,
-                &excluded,
-                crate::q3_hitscan::REFLECTION_REACH,
-            );
-            if let Some((target, _, point, normal)) = hit {
-                let pre_health = pool.entities[target].health;
-                if self.is_accuracy_hit(pool, shooter_slot, target, pre_health) {
-                    hits = hits.wrapping_add(1);
-                }
-                pool.entities[target].health = pre_health.wrapping_sub(damage);
-                last_end = point;
-                last_normal = normal;
-                hit_any = true;
-                excluded.push(target);
-            } else {
-                break;
-            }
-        }
-        let snapped = crate::q3_missile::snap_vector_towards(last_end, muzzle);
-        let trail_start = crate::q3_hitscan::rail_trail_start(muzzle, attack.right, attack.up);
-        let slot = pool.temp_entity(
-            map_start_time,
-            now as i64,
-            quake_contracts::math::Vec3 {
-                x: snapped[0] as f32,
-                y: snapped[1] as f32,
-                z: snapped[2] as f32,
-            },
-            EV_RAILTRAIL,
-        );
-        pool.entities[slot].pos2 = quake_contracts::math::Vec3 {
-            x: trail_start[0] as f32,
-            y: trail_start[1] as f32,
-            z: trail_start[2] as f32,
-        };
-        pool.entities[slot].owner_num = shooter_slot as i32;
-        pool.entities[slot].event_parm = if hit_any {
-            contact_byte(last_normal)
-        } else {
-            255
-        };
-        launched.push(slot);
-
-        // `q3RailStatistics` award bookkeeping (g_weapon.c:544-559).
-        if shooter_slot < pool.clients.len() {
-            let client = &mut pool.clients[shooter_slot];
-            let impressive_slot = crate::q3_definitions::PERS_IMPRESSIVE_COUNT as usize;
-            let current_impressive = client.ps.persistant.get(impressive_slot);
-            let stats = crate::q3_hitscan::rail_statistics(
-                client.accurate_count,
-                client.accuracy_hits,
-                current_impressive,
-                client.reward_time,
-                hits,
-                now,
-            );
-            client.accurate_count = stats.streak;
-            client.accuracy_hits = stats.hits;
-            client.reward_time = stats.reward_until;
-            if stats.awarded {
-                client
-                    .ps
-                    .persistant
-                    .set(impressive_slot, stats.impressive_count);
-                client.ps.e_flags = (client.ps.e_flags & !AWARD_FLAGS) | 0x8;
-            }
-        }
-        Ok(())
+        let hitscan = crate::q3_hitscan::HitscanRuntime::new(self.missionpack, self.game_type);
+        hitscan.gauntlet_attack(pool, map_start_time, now, shooter_slot, attack, quad_active)
     }
 
     fn grapple_live(

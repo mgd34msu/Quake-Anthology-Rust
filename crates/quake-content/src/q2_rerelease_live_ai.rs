@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_live_ai;` to lib.rs (orchestrator step).
 //! Q2 rerelease monster AI + world-system live layer. Port of the think,
 //! checkAttack, attack, pain, die and enter/update state machines in
 //! `src/content/q2/rerelease/monsters/{medic,guncmdr,berserk,supertank,tank,arachnid,gladiator,guardian,shambler,gunner}.ts`,

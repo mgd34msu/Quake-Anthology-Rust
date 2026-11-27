@@ -8,8 +8,6 @@
 //! `train`, `pathCorner`, `static`, `rotating`, `bobbing`, `pendulum`).
 //! Kernels live in `q3_mover` and `q3_mover_spawn`.
 //!
-//! NEEDS-LIB-REGISTRATION:
-//! `pub mod q3_mover_runtime;` in `crates/quake-content/src/lib.rs`
 
 use crate::q3_mover as mover;
 use crate::q3_mover_spawn as spawn;

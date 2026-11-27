@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 composition inventory + impulse mutation bodies.
 //! Port of the mutation half of `src/content/composition/q1/commands.ts`

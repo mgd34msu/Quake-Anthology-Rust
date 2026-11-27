@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 guest item catalog loader over the mount reader seam.
 //! Port of `src/content/q3/guest-items.ts` (`q3GuestWeapons`,

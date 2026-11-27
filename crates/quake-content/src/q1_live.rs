@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: add `pub mod q1_live;` to lib.rs (orchestrator step).
 //! Q1 foundation live layer: `src/content/q1/foundation/movers.ts`,
 //! `pickups.ts` and `weapons.ts` wired over `Q1EntityServices`.
 //! Pure tables stay in the sibling kernels (`q1_doors`, `q1_movers`,

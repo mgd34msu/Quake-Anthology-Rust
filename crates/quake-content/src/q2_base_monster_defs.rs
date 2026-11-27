@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod q2_base_monster_defs;` to lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 classic base monster definition assembly. Pure data port of
 //! `src/content/q2/base/monsters/*.ts` (`Q2MonsterDefinition` constructors,

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_missionpack_live;` to lib.rs (orchestrator step).
 //! Mission-pack live layer (`src/content/q1/missionpacks/grapple.ts`
 //! `RogueGrapple`, `presentation.ts` character poses/effects,
 //! `monsters/species-variants.ts` rogue/hipnotic overrides). The TS classes

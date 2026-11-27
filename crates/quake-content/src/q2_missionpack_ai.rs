@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_missionpack_ai;` to lib.rs (orchestrator step).
 //! Q2 missionpack + rerelease-variant live AI dispatch.
 //!
 //! Live think/attack/spawn dispatch over the existing pure kernels:

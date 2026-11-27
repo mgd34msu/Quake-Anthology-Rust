@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_equipment_live;` to lib.rs (orchestrator step).
 //! Threewave grapple/weapon live state machines
 //! (`src/content/q1/equipment/threewave-grapple.ts`,
 //! `threewave-weapon.ts`). Pure kernels live in `crate::q1_threewave` and

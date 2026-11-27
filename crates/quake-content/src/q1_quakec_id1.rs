@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_quakec_id1;` to lib.rs (orchestrator step).
 //! ID1 QuakeC program bindings (content side, data only).
 //! Ports the declaration surface of
 //! `src/content/q1/quakec/id1-program.ts`, `id1-attacks.ts`,

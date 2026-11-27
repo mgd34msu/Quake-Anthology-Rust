@@ -4579,24 +4579,12 @@ pub fn tournament_accuracy(hits: i32, shots: i32) -> i32 {
 }
 
 /// `perfect` (won and never killed).
+/// BaseQ3 (`g_arenas.c:117`): `(PERS_RANK == 0 && PERS_KILLED == 0) ? 1 : 0`.
+/// Missionpack (`g_arenas.c:106-110`): `(won && PERS_KILLED == 0) ? 1 : 0`.
 pub fn perfect_score(won: bool, killed: i32, rank: Option<i32>) -> i32 {
     match rank {
-        Some(rank) => {
-            if rank == 0 && killed == 0 {
-                0
-            } else if won && killed == 0 {
-                1
-            } else {
-                0
-            }
-        }
-        None => {
-            if won && killed == 0 {
-                1
-            } else {
-                0
-            }
-        }
+        Some(rank) => i32::from(rank == 0 && killed == 0),
+        None => i32::from(won && killed == 0),
     }
 }
 

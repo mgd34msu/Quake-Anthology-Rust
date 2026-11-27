@@ -8,8 +8,6 @@
 //! (`pickupItem` dispatch). Kernels live in `q3_item_lifecycle`,
 //! `q3_item_motion` and `q3_item_pickup`.
 //!
-//! NEEDS-LIB-REGISTRATION:
-//! `pub mod q3_item_runtime;` in `crates/quake-content/src/lib.rs`
 
 use crate::q3_item_lifecycle as lifecycle;
 use crate::q3_item_motion as motion;

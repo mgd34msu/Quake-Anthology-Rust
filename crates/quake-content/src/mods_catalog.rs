@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod mods_catalog;` to lib.rs (orchestrator step).
 //! Mod discovery catalog.
 //! Port of `src/content/mods/catalog.ts` (`discoverGameplayMods`):
 //! packages explicitly declare independent features in

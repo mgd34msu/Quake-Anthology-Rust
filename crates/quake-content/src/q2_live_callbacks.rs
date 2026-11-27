@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_live_callbacks;` to lib.rs (orchestrator step).
 //! Q2 live callbacks: `src/content/q2/foundation/callbacks.ts`
 //! (`Q2SourceCallbacks`), `src/content/q2/foundation/monsters/gibs.ts`
 //! (`throwGib`/`throwHead`), species live pain/die/attack/sight,

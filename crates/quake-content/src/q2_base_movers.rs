@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 base movers geometry and live state machines. Port of the pure core plus
 //! the executable live layer of `src/content/q2/base/entities/movers.ts`

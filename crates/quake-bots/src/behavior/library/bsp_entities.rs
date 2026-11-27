@@ -123,6 +123,23 @@ impl AasBspEntities {
         self.loaded
     }
 
+    /// Capture this instance's private `BotMemory` alongside its BSP entity table.
+    pub fn checkpoint_self(&self) -> Result<(BotMemoryCapture, serde_json::Value), String> {
+        let capture = self.memory.checkpoint()?;
+        let state = self.checkpoint(&capture);
+        Ok((capture, state))
+    }
+
+    /// Restore this instance's private `BotMemory` and BSP entity table.
+    pub fn restore_self(
+        &mut self,
+        memory_image: &crate::behavior::library::memory::BotMemoryCheckpoint,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        let restore = self.memory.restore(memory_image)?;
+        self.restore(value, &restore)
+    }
+
     pub fn checkpoint(&self, capture: &BotMemoryCapture) -> serde_json::Value {
         let mut allocations = Vec::new();
         for (pointer, allocation) in self.allocations.iter() {

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 radius damage over `EntityPool`. Port of
 //! `src/content/q3/base/game/radius-damage.ts` (`q3CanDamage` +

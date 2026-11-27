@@ -7,35 +7,61 @@
 //! entity/combat reads, occupancy trace, monster spawns, prints,
 //! solid/schedule effects, and saved-actor resolution stay host-side).
 
-/// Wave pools by tier (base Q2 monster classnames).
+/// Wave pools by tier (full KEX Rerelease monster roster including BaseQ2,
+/// Xatrix, Rogue, and MG2 monsters).
 pub const WAVE_POOLS: &[&[&str]] = &[
-    &["monster_soldier", "monster_soldier", "monster_gunner"],
+    &[
+        "monster_soldier",
+        "monster_soldier_light",
+        "monster_soldier_ss",
+        "monster_gunner",
+        "monster_gekk",
+    ],
     &[
         "monster_soldier",
         "monster_infantry",
         "monster_gunner",
         "monster_berserk",
+        "monster_chick",
+        "monster_gekk",
+        "monster_stalker",
     ],
     &[
         "monster_gunner",
+        "monster_guncmdr",
         "monster_infantry",
         "monster_berserk",
         "monster_parasite",
         "monster_flyer",
+        "monster_hover",
+        "monster_daedalus",
+        "monster_stalker",
     ],
     &[
+        "monster_guncmdr",
         "monster_infantry",
         "monster_berserk",
         "monster_gladiator",
+        "monster_gladb",
         "monster_hover",
+        "monster_daedalus",
         "monster_mutant",
+        "monster_arachnid",
+        "monster_shambler",
+        "monster_chick_heat",
     ],
     &[
         "monster_gladiator",
         "monster_tank",
+        "monster_tank_commander",
         "monster_medic",
+        "monster_medic_commander",
         "monster_brain",
         "monster_mutant",
+        "monster_arachnid",
+        "monster_shambler",
+        "monster_carrier",
+        "monster_widow",
     ],
 ];
 

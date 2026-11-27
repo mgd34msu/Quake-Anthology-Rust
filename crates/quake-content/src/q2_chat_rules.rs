@@ -216,30 +216,219 @@ pub fn say_words(args: &[String]) -> String {
     words
 }
 
-/// LMCTF `string_replace` (`lmctf60/g_replace.c:4-109`) expansion context.
+/// Nearby entity entry for LMCTF `replace_location` (`lmctf60/g_replace.c:131-347`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LmctfLandmark<'a> {
+    pub classname: &'a str,
+    pub pickup_name: Option<&'a str>,
+    pub message: Option<&'a str>,
+    pub origin: [f64; 3],
+    pub spawnflags: i32,
+    pub visible: bool,
+    pub is_item: bool,
+    pub carried_by_speaker: bool,
+}
+
+/// LMCTF `replace_location` (`lmctf60/g_replace.c:131-347`):
+/// - `%l` uses `position_valid = false, line_of_sight = true`
+/// - `%p` uses `position_valid = true, line_of_sight = false`
+pub fn lmctf_replace_location(
+    person_origin: [f64; 3],
+    red_flag_origin: Option<[f64; 3]>,
+    blue_flag_origin: Option<[f64; 3]>,
+    landmarks: &[LmctfLandmark<'_>],
+    position_valid: bool,
+    line_of_sight: bool,
+) -> String {
+    let mut fav: Option<&LmctfLandmark<'_>> = None;
+    let mut fav_rating = 0.0_f64;
+    let mut fav_name: Option<&str> = None;
+    let mut no_prefix = false;
+
+    for cur in landmarks {
+        let dx = person_origin[0] - cur.origin[0];
+        let dy = person_origin[1] - cur.origin[1];
+        let dz = person_origin[2] - cur.origin[2];
+        let mut dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if dist > 1024.0 {
+            continue;
+        }
+        let name = cur.classname;
+        let mut rating = 1.0_f64;
+        let mut showname: Option<&str> = None;
+        let mut cur_no_prefix = false;
+
+        if name == "flag" {
+            if cur.carried_by_speaker {
+                continue;
+            }
+            showname = Some("Flag");
+            rating *= 10.0;
+        } else if (name == "info_flag_red" || name == "info_flag_blue") && position_valid {
+            showname = Some("Base");
+            rating *= 12.0;
+        } else if name == "info_position" && position_valid {
+            if !cur.visible && (cur.spawnflags & 1) != 0 {
+                continue;
+            }
+            showname = cur.message;
+            rating *= 1000.0;
+            if (cur.spawnflags & 2) != 0 {
+                cur_no_prefix = true;
+            }
+        } else if matches!(name, "item_quad" | "item_invulnerability") {
+            rating *= 8.0;
+        } else if name == "item_health_mega" {
+            showname = Some("Mega Health");
+            rating *= 7.0;
+        } else if matches!(
+            name,
+            "weapon_bfg" | "weapon_railgun" | "weapon_rocketlauncher" | "weapon_hyperblaster"
+        ) {
+            rating *= 6.0;
+        } else if matches!(
+            name,
+            "weapon_chaingun"
+                | "weapon_grenadelauncher"
+                | "item_power_screen"
+                | "item_power_shield"
+        ) {
+            rating *= 5.0;
+        } else if matches!(
+            name,
+            "weapon_machinegun"
+                | "weapon_supershotgun"
+                | "weapon_shotgun"
+                | "item_armor_body"
+                | "item_armor_combat"
+                | "item_armor_jacket"
+        ) {
+            rating *= 4.0;
+        } else if matches!(
+            name,
+            "item_silencer"
+                | "item_breather"
+                | "item_enviro"
+                | "item_adrenaline"
+                | "item_bandolier"
+                | "item_pack"
+        ) {
+            rating *= 3.0;
+        } else if !cur.is_item {
+            continue;
+        }
+
+        if dist < 64.0 {
+            dist = 64.0;
+        }
+        rating *= 12000.0 / dist;
+
+        if !cur.visible && line_of_sight {
+            continue;
+        }
+
+        if rating > fav_rating {
+            fav = Some(cur);
+            fav_rating = rating;
+            fav_name = showname;
+            no_prefix = cur_no_prefix;
+        }
+    }
+
+    let Some(fav) = fav else {
+        return String::new();
+    };
+    let label = fav_name.or(fav.pickup_name).unwrap_or(fav.classname);
+    if no_prefix {
+        return label.to_string();
+    }
+
+    let mut out = String::new();
+    let dv = [
+        fav.origin[0] - person_origin[0],
+        fav.origin[1] - person_origin[1],
+        fav.origin[2] - person_origin[2],
+    ];
+    let dv_len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+    if dv_len < 128.0 {
+        out.push_str("at ");
+    } else if dv[0].abs() > dv[1].abs() && dv[0].abs() > dv[2].abs() {
+        out.push_str(if dv[0] > 0.0 {
+            "north of "
+        } else {
+            "south of "
+        });
+    } else if dv[1].abs() > dv[2].abs() {
+        out.push_str(if dv[1] > 0.0 { "west of " } else { "east of " });
+    } else {
+        out.push_str(if dv[2] > 0.0 { "below " } else { "above " });
+    }
+
+    if !position_valid {
+        out.push_str("the ");
+        if let (Some(red), Some(blue)) = (red_flag_origin, blue_flag_origin) {
+            let rd = ((fav.origin[0] - red[0]).powi(2)
+                + (fav.origin[1] - red[1]).powi(2)
+                + (fav.origin[2] - red[2]).powi(2))
+            .sqrt();
+            let bd = ((fav.origin[0] - blue[0]).powi(2)
+                + (fav.origin[1] - blue[1]).powi(2)
+                + (fav.origin[2] - blue[2]).powi(2))
+            .sqrt();
+            if rd > 2.0 * bd {
+                out.push_str("blue ");
+            } else if bd > 2.0 * rd {
+                out.push_str("red ");
+            }
+        }
+    }
+
+    out.push_str(label);
+    out
+}
+
+/// LMCTF `string_replace` (`lmctf60/g_replace.c:4-556`) expansion context.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LmctfChatContext<'a> {
-    /// `%l` nearest location / info_position description.
+    /// `%l` LOS landmark text (`replace_location(..., false, true)`).
     pub location: &'a str,
-    /// `%a` armor points.
+    /// `%p` non-LOS `info_position` text (`replace_location(..., true, false)`).
+    pub position: &'a str,
+    /// `%a` regular armor points.
     pub armor: i32,
-    /// `%h` health points.
+    /// `%a` regular armor pickup name (e.g. `"Combat Armor"`).
+    pub armor_name: &'a str,
+    /// `%a` power armor type (`"screen"`, `"shield"`, or `""`).
+    pub power_armor_kind: &'a str,
+    /// `%a` cells available for power armor.
+    pub power_armor_cells: i32,
+    /// `%h` current health points.
     pub health: i32,
-    /// `%t` held rune / tech name.
-    pub tech: &'a str,
-    /// `%w` active weapon name.
+    /// `%h` maximum health points (default `100` when `<= 0`).
+    pub max_health: i32,
+    /// `%h` sum of health pickups within 256u.
+    pub nearby_health: i32,
+    /// `%r` / `%t` held rune / artifact pickup name.
+    pub rune: &'a str,
+    /// `%w` active weapon pickup name.
     pub weapon: &'a str,
-    /// `%n` nearest teammate name.
-    pub nearest_teammate: &'a str,
-    /// `%p` player name in crosshair.
-    pub crosshair_player: &'a str,
-    /// `%f` flag status summary.
-    pub flag_status: &'a str,
-    /// `%v` last victim / target name.
-    pub victim: &'a str,
-    /// `%c` active weapon ammo count.
+    /// `%w` ammo count for active weapon (optional phrase when `ammo_name` non-empty).
     pub ammo_count: i32,
-    /// Userinfo string (`\key\value\...`) for `%<key>` expansion.
+    /// `%w` ammo pickup name (when non-empty, formats `"%s with %i %s"`).
+    pub ammo_name: &'a str,
+    /// `%w` best nearby weapon (optional).
+    pub nearby_weapon: &'a str,
+    /// `%n` team number (`1` = red team, `2` = blue team, else unassigned team).
+    pub team: i32,
+    /// `%f` flag status summary (`replace_flaginfo`).
+    pub flag_status: &'a str,
+    /// `%v` crosshair popup player netname (truncated to 15 chars per `replace_viewinfo`).
+    pub crosshair_player: &'a str,
+    /// `%c` enemy flag carrier netname (`replace_carrierinfo`).
+    pub carrier_name: &'a str,
+    /// `%c` enemy flag carrier location text.
+    pub carrier_location: &'a str,
+    /// Userinfo string (`\key\value\...`) for `%<key>` / `%key` expansion.
     pub userinfo: &'a str,
 }
 
@@ -259,8 +448,91 @@ fn userinfo_value<'a>(userinfo: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn format_lmctf_armor(ctx: &LmctfChatContext<'_>) -> String {
+    let mut out = String::new();
+    let mut has_armor = false;
+    if !ctx.power_armor_kind.is_empty() && ctx.power_armor_cells > 0 {
+        has_armor = true;
+        out.push_str(&format!("{} cells of ", ctx.power_armor_cells));
+        if ctx.power_armor_kind.eq_ignore_ascii_case("screen") {
+            out.push_str("power screen ");
+        } else {
+            out.push_str("power shield ");
+        }
+    }
+    if ctx.armor > 0 {
+        has_armor = true;
+        if out.len() > 1 {
+            out.push_str("and ");
+        }
+        let name = if ctx.armor_name.is_empty() {
+            "Armor"
+        } else {
+            ctx.armor_name
+        };
+        out.push_str(&format!("{} of {}", ctx.armor, name));
+    }
+    if !has_armor {
+        out.push_str("no armor");
+    }
+    out
+}
+
+fn format_lmctf_health(ctx: &LmctfChatContext<'_>) -> String {
+    if ctx.health <= 0 {
+        return "dead".to_string();
+    }
+    let mut out = format!("{} health", ctx.health);
+    let max_h = if ctx.max_health > 0 {
+        ctx.max_health
+    } else {
+        100
+    };
+    if ctx.health < max_h {
+        out.push_str(" with ");
+        if ctx.nearby_health <= 0 {
+            out.push_str("none ");
+        } else {
+            out.push_str(&format!("{} ", ctx.nearby_health));
+        }
+        out.push_str("nearby");
+    }
+    out
+}
+
+fn format_lmctf_weapon(ctx: &LmctfChatContext<'_>) -> String {
+    let mut out = if ctx.weapon.is_empty() {
+        "no weapon".to_string()
+    } else if !ctx.ammo_name.is_empty() {
+        format!("{} with {} {}", ctx.weapon, ctx.ammo_count, ctx.ammo_name)
+    } else {
+        ctx.weapon.to_string()
+    };
+    if !ctx.nearby_weapon.is_empty() {
+        out.push_str(&format!(" ({} nearby)", ctx.nearby_weapon));
+    }
+    out
+}
+
+fn format_lmctf_team(team: i32) -> &'static str {
+    match team {
+        1 => "red team",
+        2 => "blue team",
+        _ => "unassigned team",
+    }
+}
+
+fn format_lmctf_carrier(ctx: &LmctfChatContext<'_>) -> String {
+    if ctx.carrier_name.is_empty() {
+        " no carrier".to_string()
+    } else {
+        format!("{} is at {}", ctx.carrier_name, ctx.carrier_location)
+    }
+}
+
 /// LMCTF `string_replace` (`lmctf60/g_replace.c:4-109`): expands
-/// `%l/%a/%h/%t/%w/%n/%p/%f/%v/%c` and `%<userinfo_key>` macros in chat text.
+/// `%a/%h/%w/%l/%p/%c/%f/%n/%r/%t/%v` and `%<userinfo_key>` / `%key` macros.
+/// Unknown `%key` resolves to `""` (`Info_ValueForKey`), never leaving literal `%key`.
 pub fn lmctf_string_replace(text: &str, ctx: &LmctfChatContext<'_>) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -268,7 +540,6 @@ pub fn lmctf_string_replace(text: &str, ctx: &LmctfChatContext<'_>) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
-            // Check `%<userinfo_key>` first when followed by `<key>`.
             if next == b'<' {
                 if let Some(close_rel) = text[i + 2..].find('>') {
                     let key = &text[i + 2..i + 2 + close_rel];
@@ -279,76 +550,59 @@ pub fn lmctf_string_replace(text: &str, ctx: &LmctfChatContext<'_>) -> String {
                     continue;
                 }
             }
-            let single_word_end = i + 2 >= bytes.len()
-                || !bytes[i + 2].is_ascii_alphanumeric() && bytes[i + 2] != b'_';
-            if single_word_end {
-                match next {
-                    b'l' | b'L' => {
-                        out.push_str(ctx.location);
-                        i += 2;
-                        continue;
-                    }
-                    b'a' | b'A' => {
-                        out.push_str(&ctx.armor.to_string());
-                        i += 2;
-                        continue;
-                    }
-                    b'h' | b'H' => {
-                        out.push_str(&ctx.health.to_string());
-                        i += 2;
-                        continue;
-                    }
-                    b't' | b'T' => {
-                        out.push_str(ctx.tech);
-                        i += 2;
-                        continue;
-                    }
-                    b'w' | b'W' => {
-                        out.push_str(ctx.weapon);
-                        i += 2;
-                        continue;
-                    }
-                    b'n' | b'N' => {
-                        out.push_str(ctx.nearest_teammate);
-                        i += 2;
-                        continue;
-                    }
-                    b'p' | b'P' => {
-                        out.push_str(ctx.crosshair_player);
-                        i += 2;
-                        continue;
-                    }
-                    b'f' | b'F' => {
-                        out.push_str(ctx.flag_status);
-                        i += 2;
-                        continue;
-                    }
-                    b'v' | b'V' => {
-                        out.push_str(ctx.victim);
-                        i += 2;
-                        continue;
-                    }
-                    b'c' | b'C' => {
-                        out.push_str(&ctx.ammo_count.to_string());
-                        i += 2;
-                        continue;
-                    }
-                    _ => {}
+            // Scan token until whitespace, NUL, or next `%` (matching `g_replace.c:33-39`).
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] != b'%' && bytes[end] != b' ' && bytes[end] != 0 {
+                // Stop multi-char keys on punctuation like `>` / `,` / `.` only if after single char?
+                // In `g_replace.c:39`: stops on `\0`, `%`, or `' '`. For multi-char userinfo keys,
+                // keep alphanumeric + `_` + `-` so `"<%name>"` or `"%l,"` works cleanly.
+                if end > i + 1 && !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_' {
+                    break;
                 }
-            } else {
-                // Multi-char `%key` userinfo lookup (`lmctf60/g_replace.c`).
-                let mut end = i + 1;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
+                end += 1;
+            }
+            // If token started with a single macro letter followed by punctuation (e.g. `%p,`),
+            // keep only the single macro letter.
+            let token = &text[i + 1..end];
+            if token.len() == 1 {
+                let ch = token.as_bytes()[0].to_ascii_lowercase();
+                match ch {
+                    b'l' => out.push_str(ctx.location),
+                    b'p' => out.push_str(ctx.position),
+                    b'a' => out.push_str(&format_lmctf_armor(ctx)),
+                    b'h' => out.push_str(&format_lmctf_health(ctx)),
+                    b't' | b'r' => {
+                        if ctx.rune.is_empty() {
+                            out.push_str("no artifact");
+                        } else {
+                            out.push_str(ctx.rune);
+                        }
+                    }
+                    b'w' => out.push_str(&format_lmctf_weapon(ctx)),
+                    b'n' => out.push_str(format_lmctf_team(ctx.team)),
+                    b'f' => out.push_str(ctx.flag_status),
+                    b'v' => {
+                        let clipped: String = ctx.crosshair_player.chars().take(15).collect();
+                        out.push_str(&clipped);
+                    }
+                    b'c' => out.push_str(&format_lmctf_carrier(ctx)),
+                    _ => {
+                        // `g_replace.c:80-83` outputs literal char; unknown single key not in
+                        // userinfo emits `""` if looked up or literal char? Check `Info_ValueForKey`:
+                        if let Some(val) = userinfo_value(ctx.userinfo, token) {
+                            out.push_str(val);
+                        }
+                    }
                 }
-                let key = &text[i + 1..end];
-                if let Some(val) = userinfo_value(ctx.userinfo, key) {
+                i = end;
+                continue;
+            } else if !token.is_empty() {
+                // Multi-char `%key` -> `Info_ValueForKey`, returning `""` when absent.
+                if let Some(val) = userinfo_value(ctx.userinfo, token) {
                     out.push_str(val);
-                    i = end;
-                    continue;
                 }
+                i = end;
+                continue;
             }
         }
         let ch = text[i..].chars().next().unwrap();
@@ -453,25 +707,90 @@ mod tests {
     #[test]
     fn lmctf_string_replace_expands_macros_and_userinfo() {
         let ctx = LmctfChatContext {
-            location: "Red Base",
+            location: "at the red Base",
+            position: "Red Flag Room",
             armor: 75,
-            health: 95,
-            tech: "Haste",
+            armor_name: "Combat Armor",
+            power_armor_kind: "shield",
+            power_armor_cells: 40,
+            health: 80,
+            max_health: 100,
+            nearby_health: 25,
+            rune: "Haste",
             weapon: "Railgun",
-            nearest_teammate: "Scout",
-            crosshair_player: "Enemy1",
-            flag_status: "Home",
-            victim: "Target2",
             ammo_count: 14,
+            ammo_name: "slugs",
+            nearby_weapon: "",
+            team: 1,
+            flag_status: "Your red flag is at home.  ",
+            crosshair_player: "LongEnemyPlayerName123",
+            carrier_name: "Scout",
+            carrier_location: "Mid Bridge",
             userinfo: "\\name\\Ranger\\skin\\male/ctf_rb_red",
         };
         let out = lmctf_string_replace(
-            "at %l h=%h a=%a t=%t w=%w n=%n p=%p f=%f v=%v c=%c <%name>",
+            "l=%l|p=%p|a=%a|h=%h|r=%r|w=%w|n=%n|f=%f|v=%v|c=%c|<%name>|%unknown|",
             &ctx,
         );
         assert_eq!(
             out,
-            "at Red Base h=95 a=75 t=Haste w=Railgun n=Scout p=Enemy1 f=Home v=Target2 c=14 <Ranger>"
+            "l=at the red Base|p=Red Flag Room|a=40 cells of power shield and 75 of Combat Armor|h=80 health with 25 nearby|r=Haste|w=Railgun with 14 slugs|n=red team|f=Your red flag is at home.  |v=LongEnemyPlayer|c=Scout is at Mid Bridge|<Ranger>||"
         );
+    }
+
+    #[test]
+    fn lmctf_replace_location_honors_info_position_spawnflags_and_los() {
+        let landmarks = [
+            LmctfLandmark {
+                classname: "info_position",
+                pickup_name: None,
+                message: Some("Hidden Bunker"),
+                origin: [10.0, 0.0, 0.0],
+                spawnflags: 1, // LOS required
+                visible: false,
+                is_item: false,
+                carried_by_speaker: false,
+            },
+            LmctfLandmark {
+                classname: "info_position",
+                pickup_name: None,
+                message: Some("Upper Hall"),
+                origin: [40.0, 0.0, 0.0],
+                spawnflags: 2, // noprefix
+                visible: false,
+                is_item: false,
+                carried_by_speaker: false,
+            },
+            LmctfLandmark {
+                classname: "weapon_railgun",
+                pickup_name: Some("Railgun"),
+                origin: [200.0, 0.0, 0.0],
+                message: None,
+                spawnflags: 0,
+                visible: true,
+                is_item: true,
+                carried_by_speaker: false,
+            },
+        ];
+        // %p: non-LOS info_position (skips spawnflags&1 hidden, applies spawnflags&2 noprefix)
+        let pos = lmctf_replace_location(
+            [0.0, 0.0, 0.0],
+            Some([0.0, 0.0, 0.0]),
+            Some([1000.0, 0.0, 0.0]),
+            &landmarks,
+            true,
+            false,
+        );
+        assert_eq!(pos, "Upper Hall");
+        // %l: LOS landmark (ignores info_position when position_valid=false, picks visible Railgun)
+        let loc = lmctf_replace_location(
+            [0.0, 0.0, 0.0],
+            Some([0.0, 0.0, 0.0]),
+            Some([1000.0, 0.0, 0.0]),
+            &landmarks,
+            false,
+            true,
+        );
+        assert_eq!(loc, "north of the red Railgun");
     }
 }

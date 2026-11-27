@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_weapon_profile;` to lib.rs (orchestrator step).
 //! Q3 primary weapon profile.
 //! Port of `src/content/q3/equipment/weapon-profile.ts`
 //! (`q3PrimaryWeaponProfile`): the Threewave PM_Weapon attack

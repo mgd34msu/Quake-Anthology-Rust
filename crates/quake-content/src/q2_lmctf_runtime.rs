@@ -562,6 +562,50 @@ pub struct LmctfDroppedRecord {
     pub statistics: HashMap<String, i32>,
 }
 
+/// `CTF_EXTRAFLAGS_RADIO_SOUND` / `CTF_EXTRAFLAGS_RADIO_TEXT` (`lmctf60/g_ctffunc.h`).
+pub const CTF_EXTRAFLAGS_RADIO_SOUND: i32 = 16;
+pub const CTF_EXTRAFLAGS_RADIO_TEXT: i32 = 32;
+/// `CTF_OFFHAND_HOOK` flag bit (`lmctf60`: `(ctf_flags & 16) != 0` disables offhand hook).
+pub const CTF_NO_OFFHAND_HOOK: i32 = 16;
+
+/// Spam-control constants (`lmctf60/g_ctffunc.c:1288-1325`).
+pub const CTF_SPAM_BAND_START: i32 = 1000;
+pub const CTF_SPAM_BAND_WARN_LEVEL: i32 = 250;
+pub const CTF_SPAM_BAND_RADIO: i32 = 75;
+pub const CTF_SPAM_BAND_VOICE: i32 = 75;
+pub const CTF_SPAM_BAND_SAY: i32 = 50;
+pub const CTF_SPAM_FREQ_MAX_ALLOWED: i32 = 10;
+pub const CTF_SPAM_LOCKOUT_TIME: f64 = 10.0;
+
+/// Per-player spam-control buckets (`ctf_SpamCheck`, `lmctf60/g_ctffunc.c:1288-1325`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LmctfSpamState {
+    pub band_count: i32,
+    pub freq_count: i32,
+    pub freq_time: f64,
+    pub lock_time: f64,
+}
+
+impl Default for LmctfSpamState {
+    fn default() -> Self {
+        Self {
+            band_count: CTF_SPAM_BAND_START,
+            freq_count: 0,
+            freq_time: -100.0,
+            lock_time: -100.0,
+        }
+    }
+}
+
+/// Authored `info_position` map landmark (`lmctf60/g_misc.c:1260`, `g_replace.c:169-178`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LmctfInfoPosition {
+    pub actor: ActorId,
+    pub origin: [f64; 3],
+    pub message: String,
+    pub spawnflags: i32,
+}
+
 /// Carried player row (`LmctfTravel.players`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LmctfCarriedPlayer {
@@ -605,6 +649,14 @@ pub struct Q2Lmctf {
     pub native_grapple: bool,
     /// Shared grapple selection disabled (hook-item suppression).
     pub grapple_disabled: bool,
+    /// Compass display mode per player (`0=off, 1=facing, 2=on, 3=flag`, `g_cmds.c:1739`).
+    pub compass_mode: HashMap<ActorId, i32>,
+    /// Spam control state per player (`ctf_SpamCheck`, `g_ctffunc.c:1288`).
+    pub spam_state: HashMap<ActorId, LmctfSpamState>,
+    /// Last crosshair `id` popup entity per player (`replace_viewinfo`, `g_cmds.c:1197`).
+    pub popup_target: HashMap<ActorId, ActorId>,
+    /// Spawned `info_position` map landmarks (`SP_info_position`, `g_misc.c:1260`).
+    pub info_positions: Vec<LmctfInfoPosition>,
 }
 
 impl Q2Lmctf {
@@ -630,6 +682,10 @@ impl Q2Lmctf {
             travel_countdown: false,
             native_grapple: false,
             grapple_disabled: false,
+            compass_mode: HashMap::new(),
+            spam_state: HashMap::new(),
+            popup_target: HashMap::new(),
+            info_positions: Vec::new(),
         }
     }
 
@@ -758,6 +814,15 @@ impl Q2Lmctf {
             }
             "info_position" => {
                 host.set_solid(actor, "none");
+                if let Some(ent) = host.entity(actor) {
+                    let message = host.entity_message(actor);
+                    self.info_positions.push(LmctfInfoPosition {
+                        actor: actor.clone(),
+                        origin: ent.origin,
+                        message,
+                        spawnflags: ent.spawnflags,
+                    });
+                }
                 return true;
             }
             "misc_ctf_banner" | "misc_ctf_small_banner" => {
@@ -878,13 +943,36 @@ impl Q2Lmctf {
             }
             "lmctf:hook_touch" => {
                 let raw = host.touch_contact(actor, other);
+                let owner = host.entity(actor).and_then(|e| e.owner);
+                let other_snap = host.entity(other);
+                let other_class = other_snap
+                    .as_ref()
+                    .map(|e| e.classname.as_str())
+                    .unwrap_or("worldspawn");
+                let is_world = other_class == "worldspawn" || other_snap.is_none();
+                let class_ok = crate::q2_lmctf_grapple::LmctfGrapple::can_attach_classname(
+                    other_class,
+                    host.is_player(other),
+                    is_world,
+                );
+                let owner_team = owner
+                    .as_ref()
+                    .and_then(|o| self.states.get(o))
+                    .map(|s| s.team);
+                let target_team = self.states.get(other).map(|s| s.team);
+                let team_ok =
+                    crate::q2_lmctf_grapple::LmctfGrapple::team_can_attach(owner_team, target_team);
+                let grounded = owner.as_ref().is_some_and(|o| host.is_grounded(o));
                 let contact = HookTouchContact {
                     crush_surface: (raw.surface_flags & 4) != 0,
-                    can_attach: true,
-                    can_damage: (self.rules.ctf_flags & 64) == 0 || !host.is_player(other),
+                    can_attach: class_ok && team_ok,
+                    can_damage: crate::q2_lmctf_grapple::LmctfGrapple::can_damage(
+                        self.rules.ctf_flags as i64,
+                        host.is_player(other),
+                    ),
                     player_hit: host.is_player(other),
                     normal: raw.normal_or_zero(),
-                    grounded: false,
+                    grounded,
                 };
                 self.grapple.hook_touch(host, actor, other, &contact);
             }
@@ -908,7 +996,11 @@ impl Q2Lmctf {
     /// Die dispatch (`callbacks.die`): routes `lmctf:hook_die` to grapple hook death.
     pub fn die_dispatch(&mut self, host: &mut impl Q2MpHost, name: &str, actor: &ActorId) -> bool {
         if name == "lmctf:hook_die" {
-            self.grapple.hook_die(host, actor, false);
+            let grounded = host
+                .entity(actor)
+                .and_then(|e| e.owner)
+                .is_some_and(|owner| host.is_grounded(&owner));
+            self.grapple.hook_die(host, actor, grounded);
             return true;
         }
         false
@@ -1331,13 +1423,272 @@ impl Q2Lmctf {
         true
     }
 
-    /// `canMove` (pause gate) / `gravityScale` (grapple-owned: neutral here).
+    /// `canMove` (pause gate) / `gravityScale` (0 when latched `< 50` units, else 1).
     pub fn can_move(&self, actor: &ActorId) -> bool {
         !self.match_.paused
             || ((self.states.get(actor).map(|s| s.extra_flags).unwrap_or(0) & 2) != 0)
     }
-    pub fn gravity_scale(&self) -> i32 {
-        1
+
+    pub fn gravity_scale(&self, actor: &ActorId) -> i32 {
+        let key = (actor.slot() as i32, actor.generation() as i32);
+        self.grapple.gravity_scale(key)
+    }
+
+    /// `ctf_SpamCheck` (`lmctf60/g_ctffunc.c:1288-1325`): returns `true` when allowed.
+    pub fn spam_check(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
+        let extra = self.states.get(actor).map(|s| s.extra_flags).unwrap_or(0);
+        if (extra & 1) != 0 {
+            return true; // Referee bypasses spam control
+        }
+        let now = host.now();
+        let entry = self.spam_state.entry(actor.clone()).or_default();
+        let allowed = if entry.band_count <= 0
+            || entry.freq_count > CTF_SPAM_FREQ_MAX_ALLOWED
+            || (now - entry.lock_time) < CTF_SPAM_LOCKOUT_TIME
+        {
+            entry.lock_time = now;
+            lmctf_print(
+                host,
+                "That action has been blocked by spam control.\n",
+                Some(actor),
+            );
+            false
+        } else {
+            if entry.band_count < CTF_SPAM_BAND_WARN_LEVEL {
+                lmctf_print(
+                    host,
+                    "Warning: Approaching spam bandwidth limits.\n",
+                    Some(actor),
+                );
+            }
+            true
+        };
+        if (now - entry.freq_time) < 1.0 {
+            entry.freq_count += 1;
+            if entry.band_count < 500 {
+                entry.freq_count += 1;
+            }
+        }
+        entry.freq_time = now;
+        allowed
+    }
+
+    /// Sanitize radio/voice sound name (`ValidateSoundName`, `lmctf60/g_cmds.c:255-266`).
+    fn validate_sound_name(raw: &str) -> String {
+        raw.chars()
+            .take_while(|c| {
+                !matches!(
+                    c,
+                    ';' | '\\'
+                        | '/'
+                        | ':'
+                        | '*'
+                        | '?'
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '|'
+                        | ' '
+                        | '\t'
+                        | '\n'
+                        | '\r'
+                )
+            })
+            .collect()
+    }
+
+    fn gender_prefix(skin: &str) -> &'static str {
+        if skin.starts_with('f') || skin.starts_with('F') {
+            "fem"
+        } else {
+            "male"
+        }
+    }
+
+    /// `replace_flaginfo` (`lmctf60/g_replace.c:491-525`).
+    pub fn format_flag_status(&self, host: &impl Q2MpHost, actor: &ActorId) -> String {
+        let my_team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        if my_team != 1 && my_team != 2 {
+            return String::new();
+        }
+        let mut out = String::new();
+        for team in [1i32, 2i32] {
+            if team == my_team {
+                out.push_str("Your ");
+            } else {
+                out.push_str("The enemy ");
+            }
+            out.push_str(crate::q2_lmctf_match::lmctf_team_string(team));
+            out.push_str(" flag ");
+            match self.flags.flag(host, team) {
+                None => out.push_str("is missing.  "),
+                Some(flag_id) => {
+                    let snap = host.entity(&flag_id).unwrap_or_default();
+                    if let Some(carrier) = snap.owner.as_ref() {
+                        out.push_str("is held by ");
+                        out.push_str(&host.player_name(carrier));
+                        out.push_str(".  ");
+                    } else if (snap.spawnflags & 0x30000) != 0 {
+                        out.push_str("is sitting around.  ");
+                    } else {
+                        out.push_str("is at home.  ");
+                    }
+                }
+            }
+        }
+        out.push('\n');
+        out
+    }
+
+    /// Build `LmctfLandmark` list and expand `%l` / `%p` via `lmctf_replace_location`.
+    fn expand_location(
+        &self,
+        host: &impl Q2MpHost,
+        actor: &ActorId,
+        position_valid: bool,
+        line_of_sight: bool,
+    ) -> String {
+        let Some(body) = host.entity(actor) else {
+            return String::new();
+        };
+        let red_origin = host
+            .find_classname("info_flag_red")
+            .into_iter()
+            .next()
+            .and_then(|id| host.entity(&id))
+            .map(|e| e.origin);
+        let blue_origin = host
+            .find_classname("info_flag_blue")
+            .into_iter()
+            .next()
+            .and_then(|id| host.entity(&id))
+            .map(|e| e.origin);
+        let mut landmarks = Vec::new();
+        for pos in &self.info_positions {
+            let tr = host.trace(body.origin, pos.origin, Some(actor), 1);
+            landmarks.push(crate::q2_chat_rules::LmctfLandmark {
+                classname: "info_position",
+                pickup_name: None,
+                message: Some(pos.message.as_str()),
+                origin: pos.origin,
+                spawnflags: pos.spawnflags,
+                visible: tr.fraction >= 1.0,
+                is_item: false,
+                carried_by_speaker: false,
+            });
+        }
+        if let Some(ro) = red_origin {
+            let tr = host.trace(body.origin, ro, Some(actor), 1);
+            landmarks.push(crate::q2_chat_rules::LmctfLandmark {
+                classname: "info_flag_red",
+                pickup_name: Some("Base"),
+                message: None,
+                origin: ro,
+                spawnflags: 0,
+                visible: tr.fraction >= 1.0,
+                is_item: false,
+                carried_by_speaker: false,
+            });
+        }
+        if let Some(bo) = blue_origin {
+            let tr = host.trace(body.origin, bo, Some(actor), 1);
+            landmarks.push(crate::q2_chat_rules::LmctfLandmark {
+                classname: "info_flag_blue",
+                pickup_name: Some("Base"),
+                message: None,
+                origin: bo,
+                spawnflags: 0,
+                visible: tr.fraction >= 1.0,
+                is_item: false,
+                carried_by_speaker: false,
+            });
+        }
+        crate::q2_chat_rules::lmctf_replace_location(
+            body.origin,
+            red_origin,
+            blue_origin,
+            &landmarks,
+            position_valid,
+            line_of_sight,
+        )
+    }
+
+    /// Expand `%` macros in `text` for `actor` using `lmctf_string_replace` (`lmctf60/g_replace.c`).
+    pub fn expand_chat_macros(&self, host: &impl Q2MpHost, actor: &ActorId, text: &str) -> String {
+        let location = self.expand_location(host, actor, false, true);
+        let position = self.expand_location(host, actor, true, false);
+        let (armor_kind, armor) = host.armor(actor);
+        let armor_name = if armor > 0 {
+            match armor_kind.as_str() {
+                "body" => "Body Armor",
+                "combat" => "Combat Armor",
+                "jacket" => "Jacket Armor",
+                _ => armor_kind.as_str(),
+            }
+        } else {
+            ""
+        };
+        let (power_armor_kind, power_armor_cells) = host
+            .powered_armor(actor)
+            .unwrap_or_else(|| (String::new(), 0));
+        let health = host.health(actor);
+        let max_health = host
+            .entity(actor)
+            .map(|e| e.max_health as i32)
+            .filter(|&m| m > 0)
+            .unwrap_or(100);
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        let rune = self
+            .states
+            .get(actor)
+            .and_then(|s| s.rune.as_ref())
+            .and_then(|r| host.entity(r))
+            .and_then(|e| rune_definition(&e.classname))
+            .map(|d| d.name)
+            .unwrap_or("");
+        let weapon = host.selected_weapon(actor).unwrap_or_default();
+        let flag_status = self.format_flag_status(host, actor);
+        let crosshair_player = self
+            .popup_target
+            .get(actor)
+            .map(|t| host.player_name(t))
+            .unwrap_or_default();
+        let enemy_team = if team == 1 { 2 } else { 1 };
+        let (carrier_name, carrier_location) = self
+            .flags
+            .flag(host, enemy_team)
+            .and_then(|fid| host.entity(&fid))
+            .and_then(|e| e.owner)
+            .filter(|owner| self.states.get(owner).map(|s| s.team) == Some(team))
+            .map(|owner| {
+                let loc = self.expand_location(host, &owner, true, true);
+                (host.player_name(&owner), loc)
+            })
+            .unwrap_or_default();
+        let userinfo = host.player_userinfo(actor);
+        let ctx = crate::q2_chat_rules::LmctfChatContext {
+            location: &location,
+            position: &position,
+            armor,
+            armor_name,
+            power_armor_kind: &power_armor_kind,
+            power_armor_cells,
+            health,
+            max_health,
+            nearby_health: 0,
+            rune,
+            weapon: &weapon,
+            ammo_count: 0,
+            ammo_name: "",
+            nearby_weapon: "",
+            team,
+            flag_status: &flag_status,
+            crosshair_player: &crosshair_player,
+            carrier_name: &carrier_name,
+            carrier_location: &carrier_location,
+            userinfo: &userinfo,
+        };
+        crate::q2_chat_rules::lmctf_string_replace(text, &ctx)
     }
 
     /// `playerFrame`: match/vote clocks, countdown/victory audio, MVPs, Railgun Shootout,
@@ -1403,19 +1754,25 @@ impl Q2Lmctf {
                 })
                 .collect();
             let awards = compute_lmctf_mvps(&candidates);
-            if let Some((name, score)) = awards.defense_mvp {
-                lmctf_print(host, &format!("Defense MVP: {name} ({score} pts)\n"), None);
+            if let Some((name, _score)) = awards.defense_mvp {
+                let team_str =
+                    crate::q2_lmctf_match::lmctf_team_string(awards.defense_mvp_team.unwrap_or(0));
+                lmctf_print(host, &format!("Defense MVP: {name} ({team_str})!\n"), None);
             }
-            if let Some((name, score)) = awards.offense_mvp {
-                lmctf_print(host, &format!("Offense MVP: {name} ({score} pts)\n"), None);
+            if let Some((name, _score)) = awards.offense_mvp {
+                let team_str =
+                    crate::q2_lmctf_match::lmctf_team_string(awards.offense_mvp_team.unwrap_or(0));
+                lmctf_print(host, &format!("Offense MVP: {name} ({team_str})!\n"), None);
             }
             self.stdlog.game_end(host.now());
         }
         if outcome.reset_players {
+            let mut active_count = 0usize;
             for player in host.players() {
                 if host.player_spectator(&player) || host.entity(&player).is_none() {
                     continue;
                 }
+                active_count += 1;
                 let victim = player.clone();
                 if outcome.railgun_equip_players {
                     host.set_health(&player, 100);
@@ -1439,13 +1796,53 @@ impl Q2Lmctf {
                 }
                 host.set_score(&player, 0);
             }
+            if let Some(play_secs) = outcome.railgun_play_seconds {
+                lmctf_print(
+                    host,
+                    &format!("{play_secs} seconds. {active_count} men enter 1 man leaves \n"),
+                    None,
+                );
+            }
         }
         if outcome.railgun_reveal_positions {
-            for player in host.players() {
-                if host.player_spectator(&player) || host.health(&player) <= 0 {
-                    continue;
+            let players = host.players();
+            if !players.is_empty() {
+                let n = players.len();
+                let mut picked = None;
+                for offset in 0..n {
+                    let idx = (self.match_.last_guy + offset) % n;
+                    let candidate = &players[idx];
+                    if !host.player_spectator(candidate) && host.health(candidate) > 0 {
+                        self.match_.last_guy = (idx + 1) % n;
+                        picked = Some(candidate.clone());
+                        break;
+                    }
                 }
-                host.entity_sound(&player, "weapons/bfg__l1a.wav", 5, 1.0, 0);
+                if let Some(target) = picked {
+                    host.stuff_command(&target, "say I am %p\n");
+                    let expanded = self.expand_chat_macros(host, &target, "I am %p");
+                    let line = crate::q2_chat_rules::say_message(
+                        &host.player_name(&target),
+                        &expanded,
+                        false,
+                    );
+                    lmctf_print(host, &line, None);
+                }
+            }
+        }
+        if self.match_.phase == LmctfPhase::RailgunInPlay {
+            let living: Vec<ActorId> = host
+                .players()
+                .into_iter()
+                .filter(|p| !host.player_spectator(p) && host.health(p) > 0)
+                .collect();
+            if LmctfMatch::one_man_left(living.len()) {
+                let victor = living
+                    .first()
+                    .map(|p| host.player_name(p))
+                    .unwrap_or_else(|| "Nobody".to_string());
+                let msg = self.match_.finish_railgun_shootout(&victor);
+                lmctf_print(host, &msg, None);
             }
         }
         self.vote.frame_host(host, &self.states);
@@ -1519,7 +1916,7 @@ impl Q2Lmctf {
                 let secs = args
                     .first()
                     .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(10.0);
+                    .unwrap_or(300.0);
                 self.match_.start_railgun_shootout(secs, host.now());
                 lmctf_print(host, "Railgun Shootout countdown started.\n", None);
             }
@@ -1580,20 +1977,262 @@ impl Q2Lmctf {
             }
             "voteyes" => self.vote.ballot_host(host, &mut self.states, actor, true),
             "voteno" => self.vote.ballot_host(host, &mut self.states, actor, false),
-            "lmctf-vote" => {
-                if args.first() == Some(&"skip") {
-                    self.vote.start_host(host, &mut self.states, actor);
-                } else {
-                    self.vote.menu_host(host, &self.states, actor);
-                }
-            }
+            "lmctf-vote" => match args.first().copied() {
+                Some("skip") => self.vote.start_host(host, &mut self.states, actor),
+                Some("jump") => self
+                    .vote
+                    .start_jump_level_host(host, &mut self.states, actor),
+                Some("ref") => self
+                    .vote
+                    .start_ref_player_host(host, &mut self.states, actor),
+                _ => self.vote.menu_host(host, &self.states, actor),
+            },
             "score" => self.scoreboard(host, actor),
             "hook" | "+hook" | "unhook" | "-hook" => {
-                let key = (actor.slot() as i32, actor.generation() as i32);
                 if matches!(name.as_str(), "unhook" | "-hook") {
-                    self.grapple.abort_live(host, actor, false);
+                    let grounded = host.is_grounded(actor);
+                    self.grapple.abort_live(host, actor, grounded);
                 } else {
-                    self.grapple.state(key).hook_held = true;
+                    let offhand_blocked = (self.rules.ctf_flags & CTF_NO_OFFHAND_HOOK) != 0;
+                    let holding_hook = host
+                        .selected_weapon(actor)
+                        .is_some_and(|w| w == "lmctf:hook" || w == "weapon_hook");
+                    if offhand_blocked && !holding_hook {
+                        let key = (actor.slot() as i32, actor.generation() as i32);
+                        self.grapple.state(key).hook_held = true;
+                    } else {
+                        let _ = self.grapple.launch_live(host, actor, "right");
+                    }
+                }
+            }
+            "play_team" => {
+                let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+                if team <= 0 {
+                    lmctf_print(host, "Observers have no radio.\n", Some(actor));
+                } else if (extra_flags & (CTF_EXTRAFLAGS_RADIO_TEXT | CTF_EXTRAFLAGS_RADIO_SOUND))
+                    == 0
+                {
+                    lmctf_print(host, "Your radio is off!\n", Some(actor));
+                } else if self.spam_check(host, actor) {
+                    let sound = Self::validate_sound_name(&args.join(" "));
+                    if !sound.is_empty() {
+                        let skin = host.player_skin(actor);
+                        let cmd = if sound.starts_with('_')
+                            || sound.starts_with("male_")
+                            || sound.starts_with("fem_")
+                        {
+                            format!("play radio/{sound}\n")
+                        } else {
+                            let gender = Self::gender_prefix(&skin);
+                            format!("play radio/{gender}_{sound}\n")
+                        };
+                        let sender_name = host.player_name(actor);
+                        let radio_line = format!("{sender_name} (radiotext): {sound}\n");
+                        for other in host.players() {
+                            let other_state = match self.states.get(&other) {
+                                Some(st) if st.team == team => st,
+                                _ => continue,
+                            };
+                            let flags = other_state.extra_flags;
+                            if (flags & (CTF_EXTRAFLAGS_RADIO_TEXT | CTF_EXTRAFLAGS_RADIO_SOUND))
+                                == 0
+                            {
+                                continue;
+                            }
+                            if (flags & CTF_EXTRAFLAGS_RADIO_SOUND) != 0 {
+                                host.stuff_command(&other, &cmd);
+                            }
+                            if (flags & CTF_EXTRAFLAGS_RADIO_TEXT) != 0 {
+                                lmctf_print(host, &radio_line, Some(&other));
+                            }
+                        }
+                        self.spam_state.entry(actor.clone()).or_default().band_count -=
+                            CTF_SPAM_BAND_RADIO;
+                    }
+                }
+            }
+            "play_voice" => {
+                let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+                if team <= 0 {
+                    lmctf_print(host, "Observers can't use voice.\n", Some(actor));
+                } else if self.spam_check(host, actor) {
+                    let sound = Self::validate_sound_name(&args.join(" "));
+                    if !sound.is_empty() {
+                        let skin = host.player_skin(actor);
+                        let path = if sound.starts_with('_')
+                            || sound.starts_with("male_")
+                            || sound.starts_with("fem_")
+                        {
+                            format!("voice/{sound}.wav")
+                        } else {
+                            let gender = Self::gender_prefix(&skin);
+                            format!("voice/{gender}_{sound}.wav")
+                        };
+                        host.entity_sound(actor, &path, 0, 1.0, 2);
+                        self.spam_state.entry(actor.clone()).or_default().band_count -=
+                            CTF_SPAM_BAND_VOICE;
+                    }
+                }
+            }
+            "radio" => {
+                let arg = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+                let mask = CTF_EXTRAFLAGS_RADIO_TEXT | CTF_EXTRAFLAGS_RADIO_SOUND;
+                if arg == "0" || arg == "off" {
+                    if let Some(st) = self.states.get_mut(actor) {
+                        st.extra_flags &= !mask;
+                    }
+                    lmctf_print(host, "Your radio is now off.\n", Some(actor));
+                } else if arg == "1" || arg == "on" {
+                    if let Some(st) = self.states.get_mut(actor) {
+                        st.extra_flags = (st.extra_flags & !mask) | CTF_EXTRAFLAGS_RADIO_SOUND;
+                    }
+                    lmctf_print(host, "Your radio is now on for sound.\n", Some(actor));
+                } else if arg == "2" || arg == "text" {
+                    if let Some(st) = self.states.get_mut(actor) {
+                        st.extra_flags = (st.extra_flags & !mask) | CTF_EXTRAFLAGS_RADIO_TEXT;
+                    }
+                    lmctf_print(host, "Your radio is now text.\n", Some(actor));
+                } else if arg == "3" || arg == "both" {
+                    if let Some(st) = self.states.get_mut(actor) {
+                        st.extra_flags = (st.extra_flags & !mask) | mask;
+                    }
+                    lmctf_print(
+                        host,
+                        "Your radio is now on for text and sound.\n",
+                        Some(actor),
+                    );
+                } else {
+                    lmctf_print(host, "Format: radio <off/text/on/both>\n", Some(actor));
+                }
+            }
+            "radiomenu" => {
+                let entries = vec![
+                    ("Attack".to_string(), Some("play_team attack".to_string())),
+                    ("Defend".to_string(), Some("play_team defend".to_string())),
+                    (
+                        "Incoming".to_string(),
+                        Some("play_team incoming".to_string()),
+                    ),
+                    ("Cover me".to_string(), Some("play_team cover".to_string())),
+                    (
+                        "Got flag".to_string(),
+                        Some("play_team gotflag".to_string()),
+                    ),
+                    ("Need help".to_string(), Some("play_team help".to_string())),
+                ];
+                host.emit_menu_lmctf(actor, "LMCTF Radio Menu", &entries);
+            }
+            "compass" => {
+                let arg = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+                if arg == "0" || arg == "off" {
+                    self.compass_mode.insert(actor.clone(), 0);
+                    lmctf_print(host, "Your compass is now off.\n", Some(actor));
+                } else if arg == "1" || arg == "facing" {
+                    self.compass_mode.insert(actor.clone(), 1);
+                    lmctf_print(host, "Your compass is now in facing mode.\n", Some(actor));
+                } else if arg == "2" || arg == "on" {
+                    self.compass_mode.insert(actor.clone(), 2);
+                    lmctf_print(host, "Your compass is now on.\n", Some(actor));
+                } else if arg == "3" || arg == "flag" {
+                    self.compass_mode.insert(actor.clone(), 3);
+                    lmctf_print(
+                        host,
+                        "Your compass is now pointing to the enemy flag.\n",
+                        Some(actor),
+                    );
+                } else {
+                    lmctf_print(host, "Format: compass <on/off/facing/flag>\n", Some(actor));
+                }
+            }
+            "position" => {
+                if let Some(ent) = host.entity(actor) {
+                    let pos = self.expand_chat_macros(host, actor, "%p");
+                    let msg = format!(
+                        "LOC: {{ {:.0}, {:.0}, {:.0} }}\nANGLE: {{ {:.0}, {:.0}, {:.0} }}\nYou are {}\n",
+                        ent.origin[0],
+                        ent.origin[1],
+                        ent.origin[2],
+                        ent.angles[0],
+                        ent.angles[1],
+                        ent.angles[2],
+                        pos,
+                    );
+                    lmctf_print(host, &msg, Some(actor));
+                }
+            }
+            "flagstatus" => {
+                let status = self.format_flag_status(host, actor);
+                lmctf_print(host, &status, Some(actor));
+            }
+            "id" => {
+                if let Some(ent) = host.entity(actor) {
+                    let view = host.player_view_angles(actor);
+                    let axes = quake_core::math::angle_vectors_rule(
+                        quake_contracts::math::Vec3 {
+                            x: view[0] as f32,
+                            y: view[1] as f32,
+                            z: view[2] as f32,
+                        },
+                        quake_core::math::AngleMathRule::Native,
+                    );
+                    let fwd = [
+                        axes.forward.x as f64,
+                        axes.forward.y as f64,
+                        axes.forward.z as f64,
+                    ];
+                    let start = [
+                        ent.origin[0] + fwd[0] * 8.0,
+                        ent.origin[1] + fwd[1] * 8.0,
+                        ent.origin[2] + (ent.view_height - 8.0),
+                    ];
+                    let end = [
+                        start[0] + fwd[0] * 10000.0,
+                        start[1] + fwd[1] * 10000.0,
+                        start[2] + fwd[2] * 10000.0,
+                    ];
+                    let tr = host.trace_box(
+                        start,
+                        end,
+                        [-32.0, -32.0, -32.0],
+                        [32.0, 32.0, 32.0],
+                        Some(actor),
+                        0x6000003,
+                    );
+                    if let Some(hit) = tr.hit_actor {
+                        if host.is_player(&hit) {
+                            self.popup_target.insert(actor.clone(), hit.clone());
+                            self.id_until.insert(actor.clone(), host.now() + 1.0);
+                            host.centerprint(actor, &host.player_name(&hit));
+                        } else if let Some(hit_ent) = host.entity(&hit) {
+                            if let Some(item) = host.item_name(&hit_ent.classname) {
+                                host.centerprint(actor, &item);
+                            }
+                        }
+                    }
+                }
+            }
+            "say" | "say_team" => {
+                if self.spam_check(host, actor) {
+                    let raw = args.join(" ");
+                    let expanded = self.expand_chat_macros(host, actor, &raw);
+                    let team_only = name == "say_team";
+                    let msg = crate::q2_chat_rules::say_message(
+                        &host.player_name(actor),
+                        &expanded,
+                        team_only,
+                    );
+                    if team_only {
+                        let my_team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+                        for other in host.players() {
+                            if self.states.get(&other).map(|s| s.team) == Some(my_team) {
+                                lmctf_print(host, &msg, Some(&other));
+                            }
+                        }
+                    } else {
+                        lmctf_print(host, &msg, None);
+                    }
+                    self.spam_state.entry(actor.clone()).or_default().band_count -=
+                        CTF_SPAM_BAND_SAY;
                 }
             }
             "team" => {

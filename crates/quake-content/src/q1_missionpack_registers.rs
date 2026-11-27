@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_missionpack_registers;` to lib.rs (orchestrator step).
 //! Missionpack world live registers: `src/content/q1/missionpacks/world/` in
 //! TS register order — `campaign.ts`, `hipnotic-hazards.ts`,
 //! `hipnotic-holes.ts`, `hipnotic-misc.ts`, `hipnotic-rotate.ts`,

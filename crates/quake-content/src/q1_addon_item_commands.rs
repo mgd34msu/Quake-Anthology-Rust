@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_item_commands;` to lib.rs (orchestrator step).
 //! MG3 item impulse commands (`src/content/q1/addons/items/commands.ts`
 //! `handleMg3ItemImpulse` over `addons/context.ts` `Q1AddonContext`).
 //!

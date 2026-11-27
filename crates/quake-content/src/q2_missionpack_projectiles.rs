@@ -471,7 +471,7 @@ pub fn tracker_pain_interval(rerelease: bool, frame_seconds: f64) -> f64 {
     }
 }
 
-/// Tracker TODO: fly schedule (0.1).
+/// Tracker fly think interval (`0.1s`, `g_newweap.c:tracker_fly`).
 pub fn tracker_fly_schedule() -> f64 {
     0.1
 }
@@ -2563,5 +2563,569 @@ pub fn heat_beam_plan(
             end: trace.end,
             duration: 0.0,
         },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live `BoltPlan` / `Q2MissionPackMonsterWeapons` execution backed by
+// `Q2BallisticsLive` / `Q2Foundation` seams: wires entity creation, 0.1s
+// `tracker_fly` scheduling, `tracker_pain_daemon_think` `gib_health` checks,
+// `check_dodge`, and `player_noise_for_actor`.
+// ---------------------------------------------------------------------------
+
+/// Live host seam executing missionpack `BoltPlan`s against `Q2Foundation`
+/// and `Q2BallisticsLive`.
+pub trait BoltLiveHost {
+    fn now(&self) -> f64;
+    fn frame_seconds(&self) -> f64;
+    fn rerelease(&self) -> bool;
+    /// Spawn a projectile entity from `ProjectileSpawn` and return its actor id.
+    fn spawn_projectile(&mut self, spawn: &ProjectileSpawn, touch: Option<&str>) -> i32;
+    /// Spawn a non-solid pain-daemon entity (`"pain daemon"`) and return its actor id.
+    fn spawn_pain_daemon(&mut self, owner: i32, enemy: i32, damage: f64, timestamp: f64) -> i32;
+    /// Schedule `think` on `entity` after `delay_seconds`.
+    fn schedule(&mut self, entity: i32, delay_seconds: f64, think: &str);
+    /// Remove `entity` from the world.
+    fn remove(&mut self, entity: i32);
+    /// Update `entity` velocity and angles (for homing `tracker_fly`).
+    fn set_velocity_and_angles(&mut self, entity: i32, velocity: [f64; 3], angles: [f64; 3]);
+    /// Set or clear an effect flag bit on `entity` (e.g. `TRACKER_PAIN_FLAG`).
+    fn set_effect_bit(&mut self, entity: i32, bit: i32, enabled: bool);
+    /// Emit an effect (`q2:tracker_explosion`, etc.).
+    fn emit_effect(&mut self, origin: [f64; 3], plan: &EffectPlan);
+    /// Emit a looping or one-shot sound on `entity`.
+    fn emit_sound(&mut self, entity: i32, sound: &str);
+    /// Deliver direct damage (`game.damage`).
+    fn apply_damage(&mut self, damage: &BoltDamage);
+    /// Deliver radius damage (`game.radiusDamage`).
+    fn apply_radius_damage(&mut self, radius: &BoltRadiusDamage);
+    /// Invoke monster dodge check (`Q2BallisticsLive::check_dodge`).
+    fn check_dodge(&mut self, dodge: &BoltDodge);
+    /// Emit player impact noise (`playerNoiseForActor`).
+    fn player_noise_for_actor(&mut self, shooter: i32, point: [f64; 3]);
+    /// Read entity origin, health, view height, bounds center, player flag, and monster `gib_health`.
+    fn entity_origin(&self, entity: i32) -> Option<[f64; 3]>;
+    fn entity_health(&self, entity: i32) -> Option<f64>;
+    fn entity_is_player(&self, entity: i32) -> bool;
+    fn entity_view_height(&self, entity: i32) -> f64;
+    fn entity_bounds_center(&self, entity: i32) -> [f64; 3];
+    fn monster_gib_health(&self, entity: i32) -> f64;
+    /// Emit a heat beam visual.
+    fn emit_beam(&mut self, beam: &BeamPlan);
+}
+
+/// Active tracker projectile runtime record (`tracker_fly`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveTrackerBolt {
+    pub entity: i32,
+    pub owner: i32,
+    pub enemy: Option<i32>,
+    pub speed: f64,
+    pub damage: f64,
+}
+
+/// Active tracker pain-daemon record (`tracker_pain_daemon_think`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveTrackerPainDaemon {
+    pub entity: i32,
+    pub owner: i32,
+    pub enemy: i32,
+    pub damage: f64,
+    pub timestamp: f64,
+}
+
+/// Live executor for `Q2MissionPackBolts` implementing
+/// [`crate::q2_missionpack_weapons::Q2MissionPackMonsterWeapons`].
+pub struct Q2MissionPackBoltsLive<H: BoltLiveHost> {
+    pub host: H,
+    pub trackers: std::collections::HashMap<i32, LiveTrackerBolt>,
+    pub pain_daemons: std::collections::HashMap<i32, LiveTrackerPainDaemon>,
+}
+
+impl<H: BoltLiveHost> Q2MissionPackBoltsLive<H> {
+    pub fn new(host: H) -> Self {
+        Self {
+            host,
+            trackers: std::collections::HashMap::new(),
+            pain_daemons: std::collections::HashMap::new(),
+        }
+    }
+
+    fn execute_dodge(&mut self, dodge: Option<BoltDodge>) {
+        if let Some(d) = dodge {
+            self.host.check_dodge(&d);
+        }
+    }
+
+    /// Execute `tracker_fly` (`g_newweap.c:tracker_fly`): homes toward the
+    /// tracked target every `0.1s` (`tracker_fly_schedule()`), or explodes
+    /// when the target dies or vanishes.
+    pub fn tracker_fly_think(&mut self, bolt_id: i32) -> TrackerFlyAction {
+        let Some(bolt) = self.trackers.get(&bolt_id).copied() else {
+            return TrackerFlyAction::Explode;
+        };
+        let bolt_origin = self.host.entity_origin(bolt_id);
+        let enemy_id = bolt.enemy;
+        let enemy_health = enemy_id.and_then(|e| self.host.entity_health(e));
+        let enemy_origin = enemy_id.and_then(|e| self.host.entity_origin(e));
+        let action = tracker_fly_step(
+            enemy_id.is_some() && enemy_origin.is_some(),
+            enemy_health.is_some_and(|h| h > 0.0),
+            bolt_origin.is_some(),
+        );
+        match action {
+            TrackerFlyAction::Explode => {
+                if let Some(origin) = bolt_origin {
+                    self.host.emit_effect(
+                        origin,
+                        &EffectPlan {
+                            effect: TRACKER_EXPLOSION_EFFECT.to_string(),
+                            direction: [0.0, 0.0, 0.0],
+                            count: 0,
+                            color: 0,
+                        },
+                    );
+                }
+                self.trackers.remove(&bolt_id);
+                self.host.remove(bolt_id);
+            }
+            TrackerFlyAction::Home => {
+                let origin = bolt_origin.unwrap_or([0.0; 3]);
+                let enemy = enemy_id.unwrap();
+                let dest = tracker_destination(
+                    enemy_origin.unwrap_or([0.0; 3]),
+                    self.host.entity_view_height(enemy),
+                    self.host.entity_bounds_center(enemy),
+                    self.host.entity_is_player(enemy),
+                );
+                let dir = norm3(sub3(dest, origin));
+                let vel = scale3(dir, bolt.speed);
+                let angles = vector_to_angles_native(dir);
+                self.host.set_velocity_and_angles(bolt_id, vel, angles);
+                self.host
+                    .schedule(bolt_id, tracker_fly_schedule(), TRACKER_FLY_NAME);
+            }
+        }
+        action
+    }
+
+    /// Spawn a tracker pain daemon on live-creature impact (`tracker_touch`).
+    pub fn spawn_tracker_pain_daemon(
+        &mut self,
+        owner: i32,
+        enemy: i32,
+        damage: f64,
+        impact_point: [f64; 3],
+    ) -> i32 {
+        let now = self.host.now();
+        let id = self.host.spawn_pain_daemon(owner, enemy, damage, now);
+        self.pain_daemons.insert(
+            id,
+            LiveTrackerPainDaemon {
+                entity: id,
+                owner,
+                enemy,
+                damage,
+                timestamp: now,
+            },
+        );
+        if self.host.entity_is_player(owner) {
+            self.host.player_noise_for_actor(owner, impact_point);
+        }
+        let interval = tracker_pain_interval(self.host.rerelease(), self.host.frame_seconds());
+        self.host.schedule(id, interval, TRACKER_PAIN_THINK);
+        id
+    }
+
+    /// Execute `tracker_pain_daemon_think` (`g_newweap.c`): deals periodic
+    /// tracker pain damage, triggers monster `gib_health` overkill when target
+    /// drops below 1 HP, and clears `TRACKER_PAIN_FLAG` on completion.
+    pub fn tracker_pain_daemon_think(&mut self, daemon_id: i32) -> TrackerPainAction {
+        let Some(daemon) = self.pain_daemons.get(&daemon_id).copied() else {
+            return TrackerPainAction::Remove;
+        };
+        let now = self.host.now();
+        let enemy_health = self.host.entity_health(daemon.enemy);
+        let enemy_alive = enemy_health.is_some_and(|h| h > 0.0);
+        let action = tracker_pain_step(now, daemon.timestamp, enemy_alive);
+        if action == TrackerPainAction::Remove {
+            self.host
+                .set_effect_bit(daemon.enemy, TRACKER_PAIN_FLAG, false);
+            self.pain_daemons.remove(&daemon_id);
+            self.host.remove(daemon_id);
+            return TrackerPainAction::Remove;
+        }
+        let rerelease = self.host.rerelease();
+        let frame_seconds = self.host.frame_seconds();
+        let interval = tracker_pain_interval(rerelease, frame_seconds);
+        let tick_damage = tracker_pain_damage(daemon.damage, frame_seconds, rerelease);
+        let point = self
+            .host
+            .entity_origin(daemon.enemy)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        self.host.apply_damage(&BoltDamage {
+            target: daemon.enemy,
+            inflictor: daemon_id,
+            attacker: Some(daemon.owner),
+            amount: tick_damage,
+            kick: 0.0,
+            direction: [0.0, 0.0, 0.0],
+            point,
+            normal: [0.0, 0.0, 1.0],
+            means: MOD_TRACKER,
+            flags: 8,
+            weapon: Some(WEAPON_DISINTEGRATOR),
+        });
+        let post_health = self.host.entity_health(daemon.enemy).unwrap_or(0.0);
+        if post_health < 1.0 {
+            let gib_health = self.host.monster_gib_health(daemon.enemy);
+            let overkill = if gib_health == 0.0 {
+                500.0
+            } else {
+                -gib_health
+            };
+            self.host.apply_damage(&BoltDamage {
+                target: daemon.enemy,
+                inflictor: daemon_id,
+                attacker: Some(daemon.owner),
+                amount: overkill,
+                kick: 0.0,
+                direction: [0.0, 0.0, 0.0],
+                point,
+                normal: [0.0, 0.0, 1.0],
+                means: MOD_TRACKER,
+                flags: 8,
+                weapon: Some(WEAPON_DISINTEGRATOR),
+            });
+            self.host
+                .set_effect_bit(daemon.enemy, TRACKER_PAIN_FLAG, false);
+            self.pain_daemons.remove(&daemon_id);
+            self.host.remove(daemon_id);
+            return TrackerPainAction::Damage;
+        }
+        if !self.host.entity_is_player(daemon.enemy) {
+            self.host
+                .set_effect_bit(daemon.enemy, TRACKER_PAIN_FLAG, true);
+        }
+        self.host.schedule(daemon_id, interval, TRACKER_PAIN_THINK);
+        TrackerPainAction::Damage
+    }
+}
+
+impl<H: BoltLiveHost> crate::q2_missionpack_weapons::Q2MissionPackMonsterWeapons
+    for Q2MissionPackBoltsLive<H>
+{
+    fn fire_ion_ripper(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        speed: f64,
+        effects: i32,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        let plan = fire_ion_ripper_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            speed,
+            effects,
+            self.host.rerelease(),
+        );
+        let id = self.host.spawn_projectile(&plan.spawn, Some(plan.touch));
+        if let Some(snd) = plan.publish.sound {
+            self.host.emit_sound(id, snd);
+        }
+        self.host
+            .schedule(id, plan.spark_schedule, plan.spark_think);
+        self.execute_dodge(plan.dodge);
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (id, 0),
+            classname: plan.spawn.classname.to_string(),
+        }
+    }
+
+    fn fire_blue_blaster(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        speed: f64,
+        effects: i32,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        let plan = fire_blue_blaster_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            speed,
+            effects,
+            self.host.rerelease(),
+        );
+        let spawn = projectile_spawn(
+            BLASTER2_CLASSNAME,
+            self_actor.0,
+            start,
+            norm3(direction),
+            speed,
+            plan.swap_model,
+            BOLT_MOTION,
+            effects,
+            self.host.rerelease(),
+        );
+        let id = self
+            .host
+            .spawn_projectile(&spawn, Some(BLASTER2_TOUCH_NAME));
+        self.host.schedule(id, 2.0, FREE_PROJECTILE_THINK);
+        self.execute_dodge(Some(BoltDodge {
+            shooter: self_actor.0,
+            start,
+            direction: spawn.movedir,
+            speed,
+        }));
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (id, 0),
+            classname: spawn.classname.to_string(),
+        }
+    }
+
+    fn fire_heat_rocket(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        speed: f64,
+        radius: f64,
+        radius_damage: f64,
+        turn_fraction: f64,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        let plan = fire_heat_rocket_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            speed,
+            radius,
+            radius_damage,
+            turn_fraction,
+            self.host.rerelease(),
+            self.host.frame_seconds(),
+        );
+        let spawn = projectile_spawn(
+            ROCKET_CLASSNAME,
+            self_actor.0,
+            start,
+            norm3(direction),
+            speed,
+            ROCKET_MODEL,
+            BOLT_MOTION,
+            ROCKET_EFFECTS,
+            self.host.rerelease(),
+        );
+        let id = self.host.spawn_projectile(&spawn, Some("rocket_touch"));
+        self.host.schedule(id, plan.schedule, plan.think);
+        self.execute_dodge(Some(BoltDodge {
+            shooter: self_actor.0,
+            start,
+            direction: spawn.movedir,
+            speed,
+        }));
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (id, 0),
+            classname: ROCKET_CLASSNAME.to_string(),
+        }
+    }
+
+    fn fire_plasma(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        speed: f64,
+        radius: f64,
+        radius_damage: f64,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        let plan = fire_plasma_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            speed,
+            radius,
+            radius_damage,
+            self.host.rerelease(),
+        );
+        let id = self.host.spawn_projectile(&plan.spawn, Some(plan.touch));
+        if let Some(snd) = plan.publish.sound {
+            self.host.emit_sound(id, snd);
+        }
+        self.host.schedule(id, plan.lifetime, plan.lifetime_think);
+        self.execute_dodge(plan.dodge);
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (id, 0),
+            classname: plan.spawn.classname.to_string(),
+        }
+    }
+
+    fn fire_blaster2(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        speed: f64,
+        effects: i32,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        let plan = fire_blaster2_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            speed,
+            effects,
+            self.host.rerelease(),
+        );
+        let id = self.host.spawn_projectile(&plan.spawn, Some(plan.touch));
+        self.host.schedule(id, plan.lifetime, plan.lifetime_think);
+        self.execute_dodge(plan.dodge);
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (id, 0),
+            classname: plan.spawn.classname.to_string(),
+        }
+    }
+
+    fn fire_tracker(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        speed: f64,
+        enemy: Option<crate::q2_missionpack_state::ActorId>,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        let plan = fire_tracker_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            speed,
+            enemy.map(|e| e.0),
+            self.host.rerelease(),
+        );
+        let id = self.host.spawn_projectile(&plan.spawn, Some(plan.touch));
+        if let Some(snd) = plan.publish.sound {
+            self.host.emit_sound(id, snd);
+        }
+        self.host.schedule(id, plan.schedule, plan.schedule_think);
+        self.trackers.insert(
+            id,
+            LiveTrackerBolt {
+                entity: id,
+                owner: self_actor.0,
+                enemy: plan.enemy,
+                speed,
+                damage,
+            },
+        );
+        self.execute_dodge(plan.dodge);
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (id, 0),
+            classname: plan.spawn.classname.to_string(),
+        }
+    }
+
+    fn fire_flechette(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        speed: f64,
+        kick: f64,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        let plan = fire_flechette_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            speed,
+            kick,
+            self.host.rerelease(),
+        );
+        let id = self.host.spawn_projectile(&plan.spawn, Some(plan.touch));
+        self.host.schedule(id, plan.lifetime, plan.lifetime_think);
+        self.execute_dodge(plan.dodge);
+        crate::q2_missionpack_state::Q2Entity {
+            actor: (id, 0),
+            classname: plan.spawn.classname.to_string(),
+        }
+    }
+
+    fn fire_heat_beam(
+        &mut self,
+        self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        start: crate::q2_missionpack_state::Vec3,
+        direction: crate::q2_missionpack_state::Vec3,
+        _offset: crate::q2_missionpack_state::Vec3,
+        damage: f64,
+        kick: f64,
+    ) {
+        let end = heatbeam_end(start, direction);
+        let trace = BoltTrace {
+            fraction: 1.0,
+            end,
+            contents: 0,
+            kind: TRACE_Q2,
+            hit: None,
+            plane: false,
+            plane_normal: [0.0; 3],
+            surface: false,
+            surface_name: String::new(),
+            surface_flags: 0,
+            surface_value: 0,
+            q3_surface_flags: 0,
+        };
+        let plan = heat_beam_plan(
+            self_actor.0,
+            start,
+            direction,
+            damage,
+            kick,
+            self.host.rerelease(),
+            self.host.entity_is_player(self_actor.0),
+            true,
+            false,
+            &trace,
+            None,
+            0,
+            end,
+            false,
+        );
+        if let Some(dmg) = plan.damage_leg {
+            self.host.apply_damage(&dmg);
+        }
+        if let Some(steam) = plan.steam {
+            self.host.emit_effect(plan.trace_end, &steam);
+        }
+        if plan.impact_noise && self.host.entity_is_player(self_actor.0) {
+            self.host
+                .player_noise_for_actor(self_actor.0, plan.trace_end);
+        }
+        if let Some(bubble) = plan.bubble_beam {
+            self.host.emit_beam(&bubble);
+        }
+        self.host.emit_beam(&plan.main_beam);
     }
 }

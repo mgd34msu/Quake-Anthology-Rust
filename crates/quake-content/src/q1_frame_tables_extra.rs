@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: add `pub mod q1_frame_tables_extra;` to lib.rs (orchestrator step).
 //! Extra Q1 addon frame tables and heavy definition specs. Port of
 //! `src/content/q1/addons/monsters/ordinary/{chthon,classic,nightmare,rocket-ogre}.ts`,
 //! `src/content/q1/addons/monsters/{demodog-frames,infected/frames,ordinary/army}.ts`,

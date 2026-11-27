@@ -605,7 +605,8 @@ impl Q2Ctf {
         host.schedule(actor, BANNER_INTERVAL, "misc_ctf_banner_think");
     }
 
-    /// `old_teleporter_touch`: fling the toucher to its destination and reset grapple.
+    /// `old_teleporter_touch` (`ctf/g_ctf.c:3365-3416`): zero velocity, set
+    /// `pm_time = 20` (`160 >> 3`) + `PMF_TIME_TELEPORT`, and reset grapple.
     pub fn teleport_touch(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, other: &ActorId) {
         if host.entity(other).is_none() || !host.is_player(other) {
             return;
@@ -617,10 +618,15 @@ impl Q2Ctf {
             return;
         };
         let body = host.entity(&destination).unwrap_or_default();
-        let velocity = vscale(crate::q2_entities::movedir(body.angles), 200.0);
+        let velocity = [0.0, 0.0, 0.0];
         host.unlink(other);
         host.set_origin(other, body.origin);
         host.set_velocity(other, velocity);
+        host.set_pm_time(
+            other,
+            crate::q2_ctf::CTF_TELEPORT_PM_TIME,
+            crate::q2_ctf::PMF_TIME_TELEPORT,
+        );
         host.set_angles(other, [0.0, body.angles[1], 0.0]);
         host.teleport(other, body.origin, body.angles, velocity);
         if let Some(snapshot) = host.entity(actor) {
@@ -1904,21 +1910,60 @@ impl Q2Ctf {
         }
     }
 
-    /// `stats`: ghost score table.
+    /// `stats` (`CTFStats`, `ctf/g_ctf.c:3822-3882`): emits `MATCH_SETUP`
+    /// `"%s is not ready.\n"` lines, `"No statistics available.\n"` when no
+    /// ghosts exist, and the `#|Name|Score|Kills|Death|BasDf|CarDf|Effcy|` table.
     pub fn stats(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
-        let mut text = "Name             Frags Deaths Caps Base Carrier\n".to_string();
-        for ghost in &self.match_.state.ghosts {
-            text.push_str(&format!(
-                "{:<16} {} {} {} {} {}\n",
-                ghost.name.chars().take(16).collect::<String>(),
+        let mut text = String::new();
+        if self.match_.state.phase == MatchPhase::Setup {
+            for player in host.players() {
+                if let Some(st) = self.states.get(&player) {
+                    if !st.ready && st.team != 0 {
+                        let line = format!("{} is not ready.\n", host.player_name(&player));
+                        if text.len() + line.len() < PLAYERLIST_CAP.saturating_sub(50) {
+                            text.push_str(&line);
+                        }
+                    }
+                }
+            }
+        }
+        let has_active_ghost = self.match_.state.ghosts.iter().any(|g| !g.name.is_empty());
+        if !has_active_ghost {
+            if !text.is_empty() {
+                host.print(&text, Some(actor), "high");
+            }
+            host.print("No statistics available.\n", Some(actor), "high");
+            return;
+        }
+        text.push_str("  #|Name            |Score|Kills|Death|BasDf|CarDf|Effcy|\n");
+        for (idx, ghost) in self.match_.state.ghosts.iter().enumerate() {
+            if ghost.name.is_empty() {
+                continue;
+            }
+            let eff = if ghost.deaths + ghost.kills == 0 {
+                50
+            } else {
+                (ghost.kills * 100) / (ghost.kills + ghost.deaths)
+            };
+            let name: String = ghost.name.chars().take(16).collect();
+            let row = format!(
+                "{:3}|{:<16}|{:5}|{:5}|{:5}|{:5}|{:5}|{:4}%|\n",
+                idx + 1,
+                name,
+                ghost.score,
                 ghost.kills,
                 ghost.deaths,
-                ghost.captures,
                 ghost.base_defense,
-                ghost.carrier_defense
-            ));
+                ghost.carrier_defense,
+                eff,
+            );
+            if text.len() + row.len() > PLAYERLIST_CAP.saturating_sub(50) {
+                text.push_str("And more...\n");
+                host.print(&text, Some(actor), "high");
+                return;
+            }
+            text.push_str(&row);
         }
-        let text = text.chars().take(PLAYERLIST_CAP).collect::<String>();
         host.print(&text, Some(actor), "high");
     }
 
