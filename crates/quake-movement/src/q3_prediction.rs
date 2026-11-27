@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 predicted-actor stepping and snapshot interpolation.
 //! Port of `src/movement/q3/prediction.ts`: `Q3PredictionRuntime`

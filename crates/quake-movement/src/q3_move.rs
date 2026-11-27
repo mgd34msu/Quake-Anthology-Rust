@@ -68,7 +68,7 @@ impl<'a> Q3MotionOptions<'a> {
             trace_mask,
             fixed_msec: None,
             no_footsteps: false,
-            ladders: true,
+            ladders: false,
             hooks,
         }
     }

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod actors; in crates/quake-world/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! World actors live legs. Port of `src/world/actors/*.ts` execution that
 //! the shape-only modules leave out:

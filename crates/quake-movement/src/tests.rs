@@ -1259,3 +1259,185 @@ fn q3_swept_step_reports_bumped_and_gates_gravity() {
     );
     assert!(bumped2, "wall collision must report bumped == true");
 }
+
+#[test]
+fn audited_physics_presets_and_walk_kernels_match_qsrc() {
+    use crate::constants::PhysicsPreset;
+    use crate::walk::{accelerate, friction};
+
+    let q1 = PhysicsPreset::q1();
+    assert_eq!(q1.air_accelerate, 10.0);
+    assert_eq!(q1.air_wish_speed_cap, Some(30.0));
+
+    let qw = PhysicsPreset::quakeworld();
+    assert_eq!(qw.air_accelerate, 10.0);
+    assert_eq!(qw.air_wish_speed_cap, Some(30.0));
+    assert_eq!(qw.friction, 4.0);
+
+    let q3 = PhysicsPreset::q3();
+    assert_eq!(q3.friction, 6.0);
+    assert_eq!(q3.air_accelerate, 1.0);
+    assert_eq!(q3.air_wish_speed_cap, None);
+
+    // Friction snaps XY to zero when speed < 1.0 while preserving Z.
+    let snapped = friction(
+        Vec3 {
+            x: 0.4,
+            y: -0.3,
+            z: -0.2,
+        },
+        &q3,
+        0.05,
+        1.0,
+    );
+    assert_eq!(snapped.x, 0.0);
+    assert_eq!(snapped.y, 0.0);
+    assert!((snapped.z - (-0.2)).abs() < 1e-6);
+
+    // Air accelerate with Q1/QW preset caps wishspeed at 30.0 while using accel=10.0.
+    let v_air = accelerate(
+        Vec3::default(),
+        Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        320.0,
+        &qw,
+        0.05,
+        true,
+    );
+    assert!(
+        (v_air.x - 30.0).abs() < 1e-5,
+        "QW air accel must cap wishspd at 30.0, got {}",
+        v_air.x
+    );
+}
+
+#[test]
+fn q3_motion_options_default_ladders_false() {
+    let options = Q3MotionOptions::new_hooks(
+        Box::new(|_start, end, _bounds, _actor, _mask| q3_clear_trace(end)),
+        Box::new(|_pt, _actor| 0),
+        player_bounds_q1(),
+        default_q3_postures(),
+        1,
+        Q3MotionHooks {
+            event: Box::new(|_, _| {}),
+            animation: Box::new(|_, _| {}),
+            weapon: Box::new(|_| true),
+            torso: Box::new(|_| {}),
+            firing: Box::new(|_| false),
+            contact: Box::new(|_, _| {}),
+        },
+    );
+    assert!(!options.ladders, "vanilla Q3 bg_pmove.c has no ladders");
+}
+
+#[test]
+fn netquake_walk_move_sets_onground_for_slidebox_stepping_onto_bsp_stair() {
+    let scene = MockScene {
+        trace_fn: Box::new(|q| {
+            // Vertical step wall at x = 4 when z < 36; stair top at z = 36 when x >= 4.
+            if q.end.z < q.start.z {
+                // Step-down trace hits BSP world floor at z = 36.
+                q1_hit_trace(
+                    0.5,
+                    Vec3 {
+                        x: q.start.x,
+                        y: q.start.y,
+                        z: 36.0,
+                    },
+                    Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 1.0,
+                    },
+                )
+            } else if q.start.z < 36.0 && q.end.x > 4.0 {
+                // Horizontal blocked by vertical stair riser (normal.z == 0 -> clip & 2).
+                q1_hit_trace(
+                    0.2,
+                    Vec3 {
+                        x: 4.0,
+                        y: q.start.y,
+                        z: q.start.z,
+                    },
+                    Vec3 {
+                        x: -1.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                )
+            } else {
+                q1_clear_trace(q.end)
+            }
+        }),
+        contents_fn: Box::new(|_| PointContentsResult::Q1 {
+            contents: Q1_CONTENTS_EMPTY,
+        }),
+    };
+    let services = MockServices {
+        scene,
+        numeric: Binary32Numeric,
+    };
+    let context = MovementContext::new(
+        &services,
+        test_actor(),
+        test_environment(),
+        TraceShape::Box {
+            bounds: player_bounds_q1(),
+        },
+        None,
+        Q1_MOVE_WALK as i32,
+        MovementOptions::default(),
+    );
+    let mut step = NetQuakeStep {
+        context,
+        state: Q1MovementState {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 24.0,
+            },
+            velocity: Vec3 {
+                x: 200.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            angles: Vec3::default(),
+            old_origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 24.0,
+            },
+            angular_velocity: Vec3::default(),
+            view_angles: Vec3::default(),
+            punch_angles: Vec3::default(),
+            move_type: Q1_MOVE_WALK as i32,
+            flags: Q1_FLAG_ONGROUND as i32,
+            ground: TraceHit::World { model: 0 },
+            water_level: 0,
+            water_type: Q1_CONTENTS_EMPTY,
+            teleport_time_seconds: 0.0,
+            water_jump_direction: Vec3::default(),
+            ideal_pitch: 0.0,
+            fix_angle: false,
+            health: 100,
+        },
+        frame_seconds: 0.1,
+        solid: "slidebox",
+        time: SourceTime::Seconds(1.0),
+        ladder: false,
+        time_seconds: 1.0,
+        max_velocity: None,
+        no_step: false,
+    };
+    step.walk_move(false);
+    assert_ne!(
+        step.state.flags & (Q1_FLAG_ONGROUND as i32),
+        0,
+        "slidebox player stepping onto BSP stair must set FL_ONGROUND"
+    );
+    assert_eq!(step.state.ground, TraceHit::World { model: 0 });
+}

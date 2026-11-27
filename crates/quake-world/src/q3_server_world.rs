@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod q3_server_world; in crates/quake-world/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 server world over `quake-world`. Port of
 //! `src/content/q3/base/world.ts` (`ServerWorld`, `LinkState`) and the

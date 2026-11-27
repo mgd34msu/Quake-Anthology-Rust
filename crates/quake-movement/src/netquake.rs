@@ -217,7 +217,7 @@ impl<'a> NetQuakeStep<'a> {
             return;
         }
         if source_plane_normal(&down).z > 0.7 {
-            if self.solid == "bsp" {
+            if self.context.is_bsp(&down.fields().hit) {
                 self.state.flags |= crate::constants::Q1_FLAG_ONGROUND as i32;
                 self.state.ground = down.fields().hit.clone();
             }

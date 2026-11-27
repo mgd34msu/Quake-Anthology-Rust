@@ -8,6 +8,7 @@ members = [
     "crates/quake-content",
     "crates/quake-world",
     "crates/quake-movement",
+    "crates/quake-engine",
     "crates/quake-persistence",
     "crates/quake-network",
     "crates/quake-guest",

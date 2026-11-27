@@ -21,7 +21,7 @@ pub fn friction(
 ) -> Vec3 {
     let speed = length3(velocity);
     if speed < 1.0 {
-        return velocity;
+        return vec3(0.0, 0.0, velocity.z);
     }
     let control = speed.max(preset.stop_speed);
     let drop = frame_seconds * control * preset.friction * edge_friction;
@@ -35,7 +35,7 @@ pub fn friction(
 }
 
 /// Accelerate `velocity` toward `wish_dir * wish_speed`.
-/// Ground and air variants share the Q3 air cap.
+/// Applies `preset.air_wish_speed_cap` (e.g. Q1/QW `30.0`) when `air` is set.
 pub fn accelerate(
     velocity: Vec3,
     wish_dir: Vec3,
@@ -47,16 +47,25 @@ pub fn accelerate(
     if wish_speed <= 0.0 {
         return velocity;
     }
+    let capped_wish = if air {
+        match preset.air_wish_speed_cap {
+            Some(cap) => wish_speed.min(cap),
+            None => wish_speed,
+        }
+    } else {
+        wish_speed
+    };
     let current = dot3(velocity, wish_dir);
-    let add = wish_speed - current;
+    let add = capped_wish - current;
     if add <= 0.0 {
         return velocity;
     }
-    let accel_speed = if air {
-        (preset.air_accelerate * wish_speed * frame_seconds).min(add)
+    let accel_rate = if air {
+        preset.air_accelerate
     } else {
-        (preset.accelerate * wish_speed * frame_seconds).min(add)
+        preset.accelerate
     };
+    let accel_speed = (accel_rate * wish_speed * frame_seconds).min(add);
     vec3(
         velocity.x + wish_dir.x * accel_speed,
         velocity.y + wish_dir.y * accel_speed,

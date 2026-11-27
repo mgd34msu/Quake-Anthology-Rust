@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 live movement factories over the existing kernels.
 //! Port of `createQ1MonsterMovement` in
