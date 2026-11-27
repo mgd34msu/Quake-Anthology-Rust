@@ -2198,8 +2198,7 @@ const CONNECTION_TIMEOUT_MILLISECONDS: u64 = 30000;
 /// One authenticated peer (`Peer` in `unified-server.ts`).
 pub struct UnifiedServerPeer {
     address: NetworkAddress,
-    #[allow(dead_code)]
-    token: String,
+    pub token: String,
     nonce: String,
     channel: UnifiedChannel,
     player: Option<UnifiedApplicationPlayer>,
@@ -2247,7 +2246,6 @@ pub struct UnifiedServerNetwork {
     host: UnifiedApplicationServerHost,
     composition: CompositionIdentity,
     epoch: u32,
-    #[allow(dead_code)]
     now: u64,
     secret: Vec<u8>,
     peers: HashMap<String, UnifiedServerPeer>,

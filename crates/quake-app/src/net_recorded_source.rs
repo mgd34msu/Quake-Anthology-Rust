@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod net_recorded_source;` to lib.rs (breadth-first: host remainder wires via lib.rs in Wire step)
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Recorded remote source: one rendered-frame lifecycle over the
 //! four demo families plus timedemo.

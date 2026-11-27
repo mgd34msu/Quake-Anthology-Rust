@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_startup_saves; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Startup save listing live layer.
 //! Port of `src/app/bootstrap/startup-saves.ts` (`StartupSaves`,

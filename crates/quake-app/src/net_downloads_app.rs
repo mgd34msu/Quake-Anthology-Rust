@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod net_downloads_app; in crates/quake-app/src/lib.rs
 //! Application download policy, Q2 client/server downloads and Q3
 //! package downloads.
 //! Port of `src/app/bootstrap/network/client-download-policy.ts`

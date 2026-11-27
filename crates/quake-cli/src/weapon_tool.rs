@@ -1,34 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `mod weapon_tool;` to crates/quake-cli/src/main.rs
-//! (orchestrator-owned; this task must not edit main.rs). Call-site swap:
-//! replace the fails-closed `weapon-behavior` error in
-//! `parse_args` with `weapon_tool::parse_weapon_behavior_tool(&argv[1..])
-//! .map(weapon_tool::run_weapon_behavior_tool)` and route
-//! `Command::WeaponBehavior(command)` to `command.run(|text| println!("{}", text))`.
-//! Requires adding to crates/quake-cli/Cargo.toml (orchestrator-owned):
-//! `quake-guest = { path = "../quake-guest" }`,
-//! `quake-persistence = { path = "../quake-persistence" }`, and `serde_json = "1"`,
-//! because the tool drives the QC / QVM / PE kernels that live in `quake-guest`
-//! and the behavior-document readers in `quake-persistence`.
 //! Weapon behavior authoring tool.
 //! Port of `src/app/bootstrap/weapon-behavior-tool.ts` (+
 //! `weapon-behavior-tool-options.ts`) over the existing Rust kernels:
 //! `quake-guest` (`load_qc_program`, `parse_qvm`, `parse_pe` /
 //! `parse_pe_full`, QVM/native profile validation), `quake-content`
-//! (`weapon_behavior_catalog`, `catalog_products`, `user_data`),
-//! `quake-persistence` (behavior-document readers), and `quake-contracts`
-//! (roles, module identity). No canned success: every action validates
-//! against real program bytes, and document writes are atomic file writes.
+//! (`weapon_behavior_catalog`, `catalog_products`, `user_data`, `archive_open`),
+//! `quake-formats` (`PakReader`), `quake-persistence` (behavior-document readers),
+//! and `quake-contracts` (roles, module identity). Supports loose files AND
+//! mounted `.pak` / `.pk3` / `.kpf` archives in reverse override order.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use quake_content::archive_open::open_archive_file;
 use quake_content::catalog_products::EXPECTED_PRODUCTS;
 use quake_content::user_data::user_product_directory;
 use quake_content::weapon_behavior_catalog::{
     read_weapon_behavior_document, weapon_behavior_entry_id,
 };
 use quake_contracts::weapon_behaviors::ProjectileRole;
+use quake_formats::PakReader;
 use quake_guest::pe::{parse_pe, parse_pe_full};
 use quake_guest::qc_program::{load_qc_program, QcProgram};
 use quake_guest::qvm_image::{parse_qvm, QvmOpcode};
@@ -303,13 +294,128 @@ fn resolve_user_root(command: &WeaponBehaviorCommand) -> PathBuf {
     quake_content::user_data::default_user_content_root(&home)
 }
 
+/// Read an artifact from a single `.pak` archive byte buffer using `quake_formats::PakReader`.
+pub fn read_from_pak_bytes(
+    pak_bytes: &[u8],
+    relative_path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let reader = PakReader::parse(pak_bytes)?;
+    let normalized = relative_path.replace('\\', "/");
+    let Some(entry) = reader.find(&normalized) else {
+        return Ok(None);
+    };
+    reader.read(pak_bytes, entry).map(Some)
+}
+
+/// Read an artifact from a `.pak`, `.pk3`, `.kpf`, or `.zip` archive file on disk.
+pub fn read_from_archive_file(
+    archive_path: &Path,
+    relative_path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let normalized = relative_path.replace('\\', "/");
+    let lower_target = normalized.to_ascii_lowercase();
+    let ext = archive_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "pak" {
+        let bytes = std::fs::read(archive_path)
+            .map_err(|err| format!("Failed to read archive {}: {err}", archive_path.display()))?;
+        return read_from_pak_bytes(&bytes, &normalized);
+    }
+    let path_str = archive_path.to_string_lossy();
+    let archive = open_archive_file(&path_str, Some(&ext)).map_err(|err| err.message)?;
+    for entry in archive.entries() {
+        if entry.is_directory {
+            continue;
+        }
+        let entry_norm = entry.path.replace('\\', "/").to_ascii_lowercase();
+        if entry_norm == lower_target {
+            let bytes = archive
+                .read_entry(entry.ordinal)
+                .map_err(|err| err.message)?;
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// Read a mounted artifact from `content_dir`, checking loose files first and
+/// then all `.pak`, `.pk3`, and `.kpf` archives in reverse lexicographical
+/// override order (`pak9` before `pak0`, matching Quake/Q2/Q3 search order).
+pub fn read_mounted_from_dir(content_dir: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let normalized = path.replace('\\', "/");
+    let loose = content_dir.join(&normalized);
+    if loose.is_file() {
+        return std::fs::read(&loose)
+            .map(Some)
+            .map_err(|err| format!("Failed to read {}: {err}", loose.display()));
+    }
+    let Ok(entries) = std::fs::read_dir(content_dir) else {
+        return Ok(None);
+    };
+    let mut archives: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("pak")
+                            || ext.eq_ignore_ascii_case("pk3")
+                            || ext.eq_ignore_ascii_case("kpf")
+                    })
+        })
+        .collect();
+    // Higher-numbered pak/pk3 overrides lower-numbered archives (id Tech convention).
+    archives.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let b_name = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        b_name.cmp(&a_name)
+    });
+    for archive_path in archives {
+        if let Ok(Some(bytes)) = read_from_archive_file(&archive_path, &normalized) {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
 fn read_mounted(
     corpus_root: &Path,
     content_directory: &str,
     path: &str,
 ) -> Result<Vec<u8>, String> {
-    let full = corpus_root.join(content_directory).join(path);
-    std::fs::read(&full).map_err(|_| format!("Mounted behavior artifact is missing: {path}"))
+    let dir = corpus_root.join(content_directory);
+    if let Some(bytes) = read_mounted_from_dir(&dir, path)? {
+        return Ok(bytes);
+    }
+    // Support standard direct game-root layouts (e.g. `<root>/id1` when `content_directory` is `q1/id1`).
+    if let Some(leaf) = Path::new(content_directory).file_name() {
+        let leaf_dir = corpus_root.join(leaf);
+        if leaf_dir != dir {
+            if let Some(bytes) = read_mounted_from_dir(&leaf_dir, path)? {
+                return Ok(bytes);
+            }
+        }
+    }
+    // Also support corpus_root directly containing the loose file or pak/pk3 archives
+    // when users pass the product directory itself as `--content`.
+    if let Some(bytes) = read_mounted_from_dir(corpus_root, path)? {
+        return Ok(bytes);
+    }
+    Err(format!("Mounted behavior artifact is missing: {path}"))
 }
 
 fn read_optional_mounted(
@@ -317,11 +423,19 @@ fn read_optional_mounted(
     content_directory: &str,
     path: &str,
 ) -> Result<Option<Vec<u8>>, String> {
-    let full = corpus_root.join(content_directory).join(path);
-    match std::fs::read(&full) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(_) => Ok(None),
+    let dir = corpus_root.join(content_directory);
+    if let Some(bytes) = read_mounted_from_dir(&dir, path)? {
+        return Ok(Some(bytes));
     }
+    if let Some(leaf) = Path::new(content_directory).file_name() {
+        let leaf_dir = corpus_root.join(leaf);
+        if leaf_dir != dir {
+            if let Some(bytes) = read_mounted_from_dir(&leaf_dir, path)? {
+                return Ok(Some(bytes));
+            }
+        }
+    }
+    read_mounted_from_dir(corpus_root, path)
 }
 
 /// Atomic document write (`writeBehaviorDocument` in TS).

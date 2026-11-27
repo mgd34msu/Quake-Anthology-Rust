@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3client_cvars; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 client cvars live layer.
 //! Port of `src/app/bootstrap/q3-client/cvars.ts` (`Q3ClientCvars`):

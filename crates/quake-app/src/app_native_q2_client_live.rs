@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_native_q2_client_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native Q2 client presentation live layer.
 //! Port of `NativeQ2ClientPresentation` in

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_session_progress; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Session player-progress store and library host.
 //!

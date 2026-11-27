@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod sound_captions; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Seat sound caption timing.
 //!

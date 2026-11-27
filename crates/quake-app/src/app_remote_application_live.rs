@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_remote_application_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Remote application graphical legs.
 //! Port of the graphical staging of

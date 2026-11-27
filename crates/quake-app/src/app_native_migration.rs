@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_native_migration; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native migration host.
 //! Port of `src/app/bootstrap/native-migration.ts`

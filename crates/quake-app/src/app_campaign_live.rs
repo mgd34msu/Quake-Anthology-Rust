@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_campaign_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Campaign stage attach/restore execution.
 //! Port of the application-level execution glue of

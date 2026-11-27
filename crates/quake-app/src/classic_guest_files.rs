@@ -85,7 +85,6 @@ enum NativeOpen {
 
 /// Native-open failure: a message the TS `openFile` throws, or a host
 /// I/O failure subject to the missing-file mapping above.
-#[allow(dead_code)]
 enum OpenFailure {
     Message(String),
     Io(std::io::Error),

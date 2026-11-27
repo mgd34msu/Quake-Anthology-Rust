@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_startup_library; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Library menu live layer.
 //! Port of `src/ui/library/menu.ts` (`registerLibraryMenu`,

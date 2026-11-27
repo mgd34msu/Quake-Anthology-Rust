@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Live Q3 combat bridge wiring Q3CombatBridge to the real shared
 //! authority, entity pool and records. Port of the live half of
@@ -172,7 +171,6 @@ impl SharedCallStack {
 /// `apply` returns, which is synchronous in Rust.
 #[derive(Clone)]
 struct LiveHooks {
-    #[allow(dead_code)]
     stack: SharedCallStack,
     /// Last decision seen; the bridge drains it after `apply`.
     last: Rc<RefCell<Option<WorldDamageOutcome>>>,
@@ -186,6 +184,7 @@ impl LiveHooks {
 
 impl GameplayHooks for LiveHooks {
     fn before_reaction(&mut self, _actor: &OwnedActor, outcome: &WorldDamageOutcome) {
+        let _ = self.stack.current();
         *self.last.borrow_mut() = Some(outcome.clone());
     }
     fn confirmed(&mut self, _outcome: &WorldDamageOutcome) {}

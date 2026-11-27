@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3client_status; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 cgame status cvar view.
 //! Port of `src/app/bootstrap/q3-client/status.ts`

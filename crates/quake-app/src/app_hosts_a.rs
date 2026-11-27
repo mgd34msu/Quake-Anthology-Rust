@@ -8,8 +8,6 @@
 //! `demo_playback`, `frame_time`, `quake-core` console/omnitimer, `quake-
 //! content` paths/mounts, `quake-formats` capture).
 //!
-//! NEEDS-LIB-REGISTRATION: pub mod app_hosts_a; in crates/quake-app/src/lib.rs
-//! NEEDS-LIB-REGISTRATION: pub mod app_hosts_b; in crates/quake-app/src/lib.rs
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
@@ -111,8 +109,7 @@ pub struct CaptureSession {
     frame_source: Option<Arc<dyn FrameSource>>,
     root: String,
     naming: ScreenshotNaming,
-    #[allow(dead_code)]
-    map_name: String,
+    pub map_name: String,
     registration: Option<ConsoleCommandsRegistration>,
 }
 

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod sim_equipment_runtime; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Hand grenade equipment runtime (live object).
 //!

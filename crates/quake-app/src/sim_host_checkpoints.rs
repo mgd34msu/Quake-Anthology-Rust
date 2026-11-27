@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Checkpoint simulation hosts (app-level registration + capture).
-//! NEEDS-LIB-REGISTRATION: pub mod sim_host_checkpoints; in crates/quake-app/src/lib.rs
 //!
 //! Ports the live registration/host/dispatch layer for the
 //! simulation checkpoints that had no Rust counterpart under
@@ -682,7 +681,6 @@ pub fn read_actor_animation_state(
     quake_persistence::player_checkpoint::read_actor_animation(reader)
 }
 
-#[allow(dead_code)]
 fn _read_animation_keep(reader: &SaveReader<'_>) -> Result<AnimationState, SaveFormatError> {
     read_animation(reader)
 }

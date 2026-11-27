@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod sim_foreign_strategies;` to lib.rs (breadth-first: host remainder wires via lib.rs in Wire step)
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Foreign-match strategy state machines ported from
 //! `foreign-deathball-rules.ts`, `foreign-lmctf-rules.ts`,

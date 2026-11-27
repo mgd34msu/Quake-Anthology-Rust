@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_effects_particles; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Live effects world (ApplicationEffects host).
 //!

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_startup_menu_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Startup menu live layer.
 //! Port of `src/app/bootstrap/startup-menu.ts` (`StartupMenu`,

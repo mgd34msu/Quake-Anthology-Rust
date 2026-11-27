@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bot knowledge simulation hosts.
-//! NEEDS-LIB-REGISTRATION: pub mod sim_host_bot_knowledge; in crates/quake-app/src/lib.rs
 //!
 //! Ports the live registration/host/dispatch layer for the bot
 //! simulation hosts that had no Rust counterpart under

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3client_visibility; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 snapshot visibility live layer.
 //! Port of `src/app/bootstrap/q3-client/visibility.ts`

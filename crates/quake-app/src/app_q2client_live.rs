@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q2client_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 application-client live layer.
 //! Port of `Q2ClientNetwork` (`src/app/bootstrap/network/q2.ts`

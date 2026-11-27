@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_startup_uicommon; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Common UI module index live layer.
 //! Port of `src/ui/common/index.ts`: the barrel re-export list

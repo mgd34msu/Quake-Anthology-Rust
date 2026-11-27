@@ -52,8 +52,7 @@ pub const TEAM_ARENA_SERVER_OVERRIDES: [(&str, &str); 6] = [
     ("g_friendlyFire", "ui_friendlyFire"),
 ];
 
-#[allow(dead_code)]
-const SCHEMA: &str = "world:team-arena-overrides";
+pub const SCHEMA: &str = "world:team-arena-overrides";
 
 fn require_seats(state: &TeamArenaOverrides, expected: &[OverrideSeat]) -> Result<(), String> {
     let seats_ok = state.seats.len() == expected.len()

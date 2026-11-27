@@ -454,6 +454,12 @@ pub struct ApplicationOptions {
     pub weapon_behavior: Option<WeaponBehavior>,
     pub extra_weapon_behaviors: Vec<WeaponBehavior>,
     pub mods: Vec<ModSelection>,
+    /// Repeatable/comma-separated filesystem mod directories, `.pak`/`.pk3`
+    /// archives, or loose guest binary paths supplied via `--mod`.
+    pub mod_paths: Vec<String>,
+    pub playdemo: Option<String>,
+    pub timedemo: Option<String>,
+    pub record_demo: Option<String>,
     pub movement: GameFamily,
     pub movement_product: Option<String>,
     pub character: GameFamily,
@@ -514,6 +520,10 @@ impl Default for ApplicationOptions {
             weapon_behavior: None,
             extra_weapon_behaviors: Vec::new(),
             mods: Vec::new(),
+            mod_paths: Vec::new(),
+            playdemo: None,
+            timedemo: None,
+            record_demo: None,
             movement: GameFamily::Q1,
             movement_product: None,
             character: GameFamily::Q3,
@@ -1081,7 +1091,72 @@ pub fn parse_application_command_with_search(
                 options.product = value;
             }
             "--mod" => {
-                options.mods.push(read_mod_selection(&value)?);
+                let mut parsed_any = false;
+                for item in value.split(',') {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() || trimmed.contains('\0') {
+                        return Err(
+                            "Mod selection must be PRODUCT/COMPONENT_ID or a mod path/archive"
+                                .to_string(),
+                        );
+                    }
+                    parsed_any = true;
+                    let lower = trimmed.to_ascii_lowercase();
+                    let looks_like_file_or_dir = trimmed.starts_with('/')
+                        || trimmed.starts_with("./")
+                        || trimmed.starts_with("../")
+                        || trimmed.starts_with('~')
+                        || lower.ends_with(".pak")
+                        || lower.ends_with(".pk3")
+                        || lower.ends_with(".kpf")
+                        || lower.ends_with(".dat")
+                        || lower.ends_with(".dll")
+                        || lower.ends_with(".so")
+                        || lower.ends_with(".dylib")
+                        || lower.ends_with(".qvm")
+                        || Path::new(trimmed).exists();
+                    if !looks_like_file_or_dir {
+                        if let Ok(selection) = read_mod_selection(trimmed) {
+                            options.mods.push(selection);
+                            continue;
+                        }
+                    }
+                    if looks_like_file_or_dir || !trimmed.contains('/') {
+                        if trimmed.split('/').any(|part| part == "..") {
+                            return Err(format!("Invalid mod path: {trimmed}"));
+                        }
+                        if looks_like_file_or_dir {
+                            options.mod_paths.push(trimmed.to_string());
+                        } else {
+                            // Preserve strict PRODUCT/COMPONENT_ID error for bare invalid tokens
+                            // unless they name a real directory or archive extension.
+                            return Err(read_mod_selection(trimmed).unwrap_err());
+                        }
+                    } else {
+                        return Err(read_mod_selection(trimmed).unwrap_err());
+                    }
+                }
+                if !parsed_any {
+                    return Err("Mod selection must be PRODUCT/COMPONENT_ID".to_string());
+                }
+            }
+            "--playdemo" => {
+                if value.trim().is_empty() || value.contains('\0') || value.contains("..") {
+                    return Err(format!("Invalid demo name: {value}"));
+                }
+                options.playdemo = Some(value);
+            }
+            "--timedemo" => {
+                if value.trim().is_empty() || value.contains('\0') || value.contains("..") {
+                    return Err(format!("Invalid demo name: {value}"));
+                }
+                options.timedemo = Some(value);
+            }
+            "--record" => {
+                if value.trim().is_empty() || value.contains('\0') || value.contains("..") {
+                    return Err(format!("Invalid demo name: {value}"));
+                }
+                options.record_demo = Some(value);
             }
             "--map" => {
                 options.map = map_resource_path(&value)?;

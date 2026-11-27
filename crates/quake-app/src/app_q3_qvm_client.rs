@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3_qvm_client; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 QVM client orchestrator (live class).
 //! Port of `src/app/bootstrap/q3-client/qvm.ts`

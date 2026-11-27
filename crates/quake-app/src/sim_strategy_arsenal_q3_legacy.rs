@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod sim_strategy_arsenal_q3_legacy;` to lib.rs (breadth-first: host remainder wires via lib.rs in Wire step)
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Legacy Q3 source migration ported from `arsenal/q3-source-legacy.ts`.
 //!

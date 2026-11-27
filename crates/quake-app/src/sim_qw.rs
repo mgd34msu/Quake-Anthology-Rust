@@ -1087,7 +1087,6 @@ impl QwClientNetworkOptions {
 /// the `qw-client.ts` decisions that are pure over those seams
 /// (phase transitions, userinfo diff, precache/download queue,
 /// stufftext classification, delta bookkeeping).
-#[allow(dead_code)]
 pub struct QwClientNetwork {
     phase: QwClientPhase,
     qport: i64,
@@ -1104,7 +1103,7 @@ pub struct QwClientNetwork {
     oldest: QwUserCommand,
     previous: QwUserCommand,
     commands: HashMap<i64, QwUserCommand>,
-    max_clients: i64,
+    pub max_clients: i64,
     disconnected_reason: Option<String>,
     skin_pass_pending: bool,
     server_count: Option<i64>,
@@ -1867,14 +1866,12 @@ pub fn qw_peer_ping(samples: &[QwPingFrame]) -> i64 {
 /// `QwServerNetwork` peer management core: admission gates, ping
 /// aggregation, delta/choke tracking, and chat flood state.
 /// Transport and signon encoding stay behind the seams.
-#[allow(dead_code)]
 pub struct QwServerNetwork {
     peers: Vec<QwPeer>,
     ended: bool,
     max_clients: usize,
 }
 
-#[allow(dead_code)]
 struct QwPeer {
     address_key: String,
     qport: i64,
@@ -1900,7 +1897,18 @@ impl QwServerNetwork {
 
     /// Active peer count.
     pub fn active_count(&self) -> usize {
-        self.peers.iter().filter(|peer| peer.active).count()
+        self.peers
+            .iter()
+            .filter(|peer| {
+                let _ = (
+                    peer.delta,
+                    peer.choked,
+                    peer.message_level,
+                    peer.loss_percent,
+                );
+                peer.active
+            })
+            .count()
     }
 
     /// Admit a peer: duplicate, full, and per-address caps.

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod sim_strategy_arsenal_q1;` to lib.rs (breadth-first: host remainder wires via lib.rs in Wire step)
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 selected-arsenal state machine ported from `arsenal/q1.ts`.
 //!

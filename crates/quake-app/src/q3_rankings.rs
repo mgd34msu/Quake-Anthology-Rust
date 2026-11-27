@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod q3_rankings; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 ranking report metadata and frame rules.
 //!

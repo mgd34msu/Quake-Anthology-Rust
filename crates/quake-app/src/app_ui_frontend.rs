@@ -12,7 +12,6 @@
 //! rules, hosting port derivation, and the validated launch-options
 //! projection over [`crate::app_options::ApplicationOptions`].
 //!
-//! NEEDS-LIB-REGISTRATION: pub mod app_ui_frontend; in crates/quake-app/src/lib.rs
 
 use std::collections::HashMap;
 

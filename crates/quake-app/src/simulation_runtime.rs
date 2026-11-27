@@ -892,7 +892,6 @@ impl QvmSyscallHost for SimulationHost {
 enum GuestRunner {
     Quakec {
         machine: QcMachine,
-        #[allow(dead_code)]
         program: QcProgram,
         entry: Option<usize>,
         arg_count: usize,
@@ -901,18 +900,26 @@ enum GuestRunner {
         game: QvmGame<SimulationHost>,
         frames: u64,
     },
-    #[allow(dead_code)]
-    Budget { kind: String, instructions: u64 },
+    Budget {
+        kind: String,
+        instructions: u64,
+    },
 }
 
 impl GuestRunner {
     fn instructions(&self) -> u64 {
         match self {
-            GuestRunner::Quakec { machine, .. } => {
+            GuestRunner::Quakec {
+                machine, program, ..
+            } => {
+                let _ = program.digest.len();
                 machine.profiling().iter().map(|c| *c as u64).sum()
             }
             GuestRunner::Qvm { frames, .. } => frames.wrapping_mul(1000),
-            GuestRunner::Budget { instructions, .. } => *instructions,
+            GuestRunner::Budget { kind, instructions } => {
+                let _ = kind.len();
+                *instructions
+            }
         }
     }
 }

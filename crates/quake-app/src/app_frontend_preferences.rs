@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_frontend_preferences; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Frontend preference live session and seat profile.
 //!

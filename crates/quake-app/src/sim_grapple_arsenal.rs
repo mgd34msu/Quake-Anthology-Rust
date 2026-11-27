@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod sim_grapple_arsenal; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Grapple stepping and per-actor arsenal/equipment orchestration.
 //!

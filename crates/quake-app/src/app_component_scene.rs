@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_component_scene; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Component scene snapshot assembly.
 //! Port of `src/app/bootstrap/component-scene.ts`

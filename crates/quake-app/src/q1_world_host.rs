@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Real [`Q1FoundationHost`] over the installed Q1 BSP.
 //!

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Unified simulation host layer.
-//! NEEDS-LIB-REGISTRATION: pub mod sim_host_unified; in crates/quake-app/src/lib.rs
 //!
 //! Ports the live registration/host/dispatch layer for the unified
 //! network simulation hosts that had no Rust counterpart under

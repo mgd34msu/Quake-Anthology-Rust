@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3client_q2view; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 effect view live layer.
 //! Port of `src/app/bootstrap/effects/q2-view.ts` (`Q2EffectViews`,

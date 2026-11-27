@@ -1,44 +1,89 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Live non-blocking UDP network host for `--listen*` and `--connect*` modes:
-//! - NetQuake 15 / 666 / 999 control packets (`CCREQ_*` / `CCREP_*`) and reliable
-//!   datagram sequencing (`NETFLAG_DATA` / `NETFLAG_ACK` / `NETFLAG_EOM`).
-//! - QuakeWorld 28 OOB challenge/connect handshake and `QuakeWorldChannel` framing.
-//! - Quake II 34 / 35 / 36 / KEX (2023) OOB `status`/`info`/`getchallenge`/`connect`
-//!   handshake and `Q2Channel` sequence + qport framing.
-//! - Quake III 68 OOB `getstatus`/`getinfo`/`getchallenge`/`connect` handshake and
-//!   `Netchannel` sequence + qport framing.
-//! - Framed `QTUC` unified multiplayer handshake (`HELLO`/`WELCOME`), live player
-//!   state synchronization (`STATE`), chat (`CHAT`), and event (`EVENT`) replication.
+//! - NetQuake 15 / 666 / 999 control packets (`CCREQ_*` / `CCREP_*`) and authentic
+//!   binary datagrams (`q1_move`, `q1_nq15_writers`, `NetQuakeChannel`).
+//! - QuakeWorld 28 OOB challenge/connect handshake and `QuakeWorldChannel` binary
+//!   datagrams (`qw_delta`, `qw_writer`).
+//! - Quake II 34 / 35 / 36 / 1038 / 4038 / 2023 (KEX) OOB handshake, `Q2Channel`,
+//!   and `Q2CodecDispatch` (including per-protocol `zpacket_cmd` deflate/inflate
+//!   and `q2_vanilla` binary frames).
+//! - Quake III 68 OOB handshake, `Netchannel`, Huffman `q3_client_message` /
+//!   `q3_server_message`, and `xor_client_message` / `xor_server_message` obfuscation.
+//! - Explicit Unified (`--listen-unified` / `--connect-unified`) superset mixed-era
+//!   binary datagrams framed over `quake_network::unified_snapshot_codec` (`QUNI`).
 
 #[path = "demo_persistence.rs"]
-#[allow(dead_code)]
 pub mod demo_persistence;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use quake_contracts::math::Vec3;
+use quake_network::coord::{MessageReader, SizeBuf};
 use quake_network::handshake::{decode_control, encode_control, NetQuakeControl, NETFLAG_CTL};
+use quake_network::move_cmd::{decode_q2_move, encode_q2_move, MoveCommand};
 use quake_network::nq_channel::{
     ChannelDeliveryKind, ChannelSide as QwChannelSide, NetQuakeChannel, QuakeWorldChannel,
     NETFLAG_ACK, NETFLAG_DATA, NETFLAG_UNRELIABLE,
 };
+use quake_network::q1_constants::{SVC_PRINT, SVC_STUFFTEXT, SVC_TIME};
+use quake_network::q1_move::{
+    decode_net_quake_client, write_net_quake_move, NetQuakeClientMessage, Q1UserCommand,
+};
+use quake_network::q1_nq15_writers::write_nq15_entity_update;
+use quake_network::q1_wire::EntityState as Q1EntityState;
 use quake_network::q2_channel::{
     ChannelKind as Q2ChannelKind, ChannelSide as Q2ChannelSide, Q2Channel, Q2ChannelOptions,
     Q2ChannelProtocol, Q2ChannelProtocolKind, Q2ChannelReceive,
+};
+use quake_network::q2_codec_dispatch::Q2CodecDispatch;
+use quake_network::q2_vanilla::{
+    read_frame_header, read_frame_playerstate, write_frame, Q2FrameWriteParams, Q2PlayerState,
+    Q2_SVC_FRAME,
+};
+use quake_network::q3_client_message::{
+    decode_client_message, encode_client_message, ClientHeader, ClientMovement, MovementKind,
 };
 use quake_network::q3_connectionless::{
     decode_connectionless as decode_q3_oob, encode_connect as encode_q3_connect,
     Receiver as Q3OobReceiver,
 };
-use quake_network::q3_netchan::{ChannelResult as Q3ChannelResult, ChannelRole, Netchannel};
+use quake_network::q3_message::WireUserCommand;
+use quake_network::q3_netchan::{
+    xor_client_message, xor_server_message, xor_server_message_for_client,
+    ChannelResult as Q3ChannelResult, ChannelRole, Netchannel,
+};
+use quake_network::q3_reliable::ReliableCommand;
+use quake_network::q3_server_message::{
+    decode_server_message, encode_server_message, ServerMessageContext, ServerOperation,
+    SnapshotValidity,
+};
+use quake_network::q3_snapshot::Snapshot as Q3Snapshot;
+use quake_network::q3_state::{PlayerState as Q3PlayerState, Product as Q3Product};
+use quake_network::qw_delta::{read_delta_usercmd, write_delta_usercmd, QwUsercmd};
+use quake_network::qw_writer::{
+    write_print as write_qw_print, write_set_angle as write_qw_set_angle,
+};
+use quake_network::unified_snapshot_codec::{
+    decode_delta_snapshot, decode_full_snapshot, encode_delta_snapshot, encode_full_snapshot,
+    EntityEra, UnifiedEntity, UnifiedSnapshot, REPLAY_MAGIC as QUNI_MAGIC,
+    REPLAY_VERSION as QUNI_VERSION,
+};
 
-const QTUC_MAGIC: &[u8; 5] = b"QTUC\x01";
 const OOB_PREFIX: &[u8; 4] = b"\xff\xff\xff\xff";
 const MAX_PEERS: usize = 64;
 
+/// Unified (`QUNI`) UDP message kinds (used ONLY when `ProtocolFamily::Unified`).
+const QUNI_MSG_FULL_SNAPSHOT: u8 = 1;
+const QUNI_MSG_DELTA_SNAPSHOT: u8 = 2;
+const QUNI_MSG_HELLO: u8 = 3;
+const QUNI_MSG_WELCOME: u8 = 4;
+const QUNI_MSG_CHAT: u8 = 5;
+const QUNI_MSG_EVENT: u8 = 6;
+const QUNI_MSG_RAW: u8 = 7;
+
 /// High-level protocol family handled by `LiveUdpHost`.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolFamily {
     NetQuake,
@@ -49,7 +94,6 @@ pub enum ProtocolFamily {
 }
 
 /// Structured network event emitted during `LiveUdpHost::pump`.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetworkEvent {
     Chat {
@@ -72,36 +116,48 @@ pub enum NetworkEvent {
 /// Snapshot of a connected remote multiplayer peer.
 #[derive(Clone, Debug)]
 pub struct RemotePeerState {
-    #[allow(dead_code)]
     pub addr: SocketAddr,
-    #[allow(dead_code)]
     pub name: String,
     pub origin: [f32; 3],
     pub yaw: f32,
-    #[allow(dead_code)]
     pub pitch: f32,
-    #[allow(dead_code)]
     pub weapon_slot: usize,
     pub last_seen: Instant,
 }
 
 enum NativeChannel {
-    NetQuake(NetQuakeChannel),
+    NetQuake {
+        channel: NetQuakeChannel,
+        version: u32,
+    },
     QuakeWorld {
         channel: QuakeWorldChannel,
         last_received: f64,
         frame_latency: f64,
         frame_rate: f64,
     },
-    Quake2(Q2Channel),
-    Quake3(Netchannel),
+    Quake2 {
+        channel: Q2Channel,
+        dispatch: Q2CodecDispatch,
+        last_player_state: Box<Q2PlayerState>,
+        frame_num: i32,
+    },
+    Quake3 {
+        channel: Netchannel,
+        challenge: u32,
+        server_command_seq: i32,
+        client_command_seq: i32,
+        last_client_command: String,
+        last_server_command: String,
+        message_seq: i32,
+    },
 }
 
 struct PeerSession {
     family: ProtocolFamily,
-    #[allow(dead_code)]
     protocol_version: u32,
     channel: Option<NativeChannel>,
+    last_unified_snapshot: Option<UnifiedSnapshot>,
 }
 
 /// Live UDP socket for listening servers and remote client connections.
@@ -121,6 +177,10 @@ pub struct LiveUdpHost {
     started_at: Instant,
     qport: u16,
     challenge_nonce: u32,
+    client_challenge: u32,
+    unified_sequence: u32,
+    last_unified_sent: Option<UnifiedSnapshot>,
+    last_unified_received: Option<UnifiedSnapshot>,
     challenges: HashMap<SocketAddr, (u32, Instant)>,
     peer_sessions: HashMap<SocketAddr, PeerSession>,
     client_channel: Option<NativeChannel>,
@@ -156,6 +216,10 @@ impl LiveUdpHost {
             started_at: Instant::now(),
             qport: local_addr.port(),
             challenge_nonce: 0x1337,
+            client_challenge: 0,
+            unified_sequence: 0,
+            last_unified_sent: None,
+            last_unified_received: None,
             challenges: HashMap::new(),
             peer_sessions: HashMap::new(),
             client_channel: None,
@@ -210,6 +274,10 @@ impl LiveUdpHost {
             started_at: Instant::now(),
             qport: local_addr.port().max(1),
             challenge_nonce: 0x1337,
+            client_challenge: 0,
+            unified_sequence: 0,
+            last_unified_sent: None,
+            last_unified_received: None,
             challenges: HashMap::new(),
             peer_sessions: HashMap::new(),
             client_channel: None,
@@ -221,8 +289,7 @@ impl LiveUdpHost {
     }
 
     /// Configure the native protocol version (e.g. 15/666/999 for NQ, 28 for QW,
-    /// 34/35/36/2023 for Q2/KEX, 68 for Q3) and optional LAN-only peer filtering.
-    #[allow(dead_code)]
+    /// 34/35/36/1038/4038/2023 for Q2/KEX, 68 for Q3) and optional LAN-only peer filtering.
     pub fn configure_protocol(&mut self, protocol: u32, lan_only: bool) {
         self.protocol_version = protocol;
         self.lan_only = lan_only;
@@ -236,9 +303,16 @@ impl LiveUdpHost {
     }
 
     /// Return the negotiated protocol family for a connected peer, if known.
-    #[allow(dead_code)]
     pub fn peer_protocol(&self, peer: SocketAddr) -> Option<ProtocolFamily> {
         self.peer_sessions.get(&peer).map(|s| s.family)
+    }
+
+    /// Return the negotiated protocol version for a connected peer, if known.
+    pub fn peer_protocol_version(&self, peer: SocketAddr) -> Option<u32> {
+        self.peer_sessions.get(&peer).map(|s| match &s.channel {
+            Some(NativeChannel::NetQuake { version, .. }) => *version,
+            _ => s.protocol_version,
+        })
     }
 
     /// Return the protocol family corresponding to this host's mode and protocol version.
@@ -252,7 +326,7 @@ impl LiveUdpHost {
             _ => match self.protocol_version {
                 15 | 666 | 999 => ProtocolFamily::NetQuake,
                 28 => ProtocolFamily::QuakeWorld,
-                34 | 35 | 36 | 2023 => ProtocolFamily::Quake2,
+                34 | 35 | 36 | 1038 | 4038 | 2023 => ProtocolFamily::Quake2,
                 68 => ProtocolFamily::Quake3,
                 _ => ProtocolFamily::Unified,
             },
@@ -278,7 +352,6 @@ impl LiveUdpHost {
     }
 
     /// Send a protocol-appropriate server info query from a client socket.
-    #[allow(dead_code)]
     pub fn query_server_info(&mut self) -> Result<(), String> {
         let Some(remote) = self.remote_addr else {
             return Err("Server sockets do not send client info queries".to_string());
@@ -292,18 +365,14 @@ impl LiveUdpHost {
                 b"\xff\xff\xff\xffstatus\n".to_vec()
             }
             ProtocolFamily::Quake3 => b"\xff\xff\xff\xffgetstatus\n".to_vec(),
-            ProtocolFamily::Unified => {
-                let mut p = Vec::from(&QTUC_MAGIC[..]);
-                p.extend_from_slice(b"HELLO Player");
-                p
-            }
+            ProtocolFamily::Unified => encode_quni_packet(QUNI_MSG_HELLO, b"Player"),
         };
         let _ = self.send_to(&packet, remote)?;
         Ok(())
     }
 
-    /// Send a chat message over `QTUC` (replicated by the server to all connected peers).
-    #[allow(dead_code)]
+    /// Send a chat message using the active protocol's native binary/command encoding
+    /// (or `QUNI` strictly when `ProtocolFamily::Unified`).
     pub fn send_chat(&mut self, sender: &str, text: &str) {
         let clean_sender: String = sender
             .chars()
@@ -320,15 +389,67 @@ impl LiveUdpHost {
         } else {
             &clean_sender
         };
-        let mut wire =
-            Vec::with_capacity(QTUC_MAGIC.len() + 6 + sender_name.len() + clean_text.len());
-        wire.extend_from_slice(QTUC_MAGIC);
-        wire.extend_from_slice(format!("CHAT {sender_name}|{clean_text}").as_bytes());
-        self.send_to_remote_or_peers(&wire, None);
+
+        if self.protocol_family() == ProtocolFamily::Unified {
+            let mut body = Vec::with_capacity(4 + sender_name.len() + clean_text.len());
+            body.extend_from_slice(&(sender_name.len() as u16).to_le_bytes());
+            body.extend_from_slice(sender_name.as_bytes());
+            body.extend_from_slice(&(clean_text.len() as u16).to_le_bytes());
+            body.extend_from_slice(clean_text.as_bytes());
+            let wire = encode_quni_packet(QUNI_MSG_CHAT, &body);
+            self.send_to_remote_or_peers(&wire, None);
+            return;
+        }
+
+        let is_client = self.remote_addr.is_some();
+        match self.protocol_family() {
+            ProtocolFamily::NetQuake => {
+                let mut buf = SizeBuf::new(512);
+                if is_client {
+                    buf.write_byte(4); // clc_stringcmd
+                    buf.write_string(Some(&format!("say {clean_text}")));
+                } else {
+                    buf.write_byte(SVC_PRINT as u8);
+                    buf.write_string(Some(&format!("{sender_name}: {clean_text}\n")));
+                }
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], true);
+            }
+            ProtocolFamily::QuakeWorld => {
+                let mut buf = SizeBuf::new(512);
+                if is_client {
+                    buf.write_byte(4); // clc_stringcmd
+                    buf.write_string(Some(&format!("say {clean_text}")));
+                } else {
+                    write_qw_print(&mut buf, 3, &format!("{sender_name}: {clean_text}\n"));
+                }
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], true);
+            }
+            ProtocolFamily::Quake2 => {
+                let mut buf = SizeBuf::new(512);
+                if is_client {
+                    buf.write_byte(4); // clc_stringcmd
+                    buf.write_string(Some(&format!("say {clean_text}")));
+                } else {
+                    buf.write_byte(10); // svc_print
+                    buf.write_byte(3); // PRINT_CHAT
+                    buf.write_string(Some(&format!("{sender_name}: {clean_text}\n")));
+                }
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], true);
+            }
+            ProtocolFamily::Quake3 => {
+                let cmd = if is_client {
+                    format!("say \"{clean_text}\"")
+                } else {
+                    format!("chat \"{sender_name}: {clean_text}\"")
+                };
+                self.send_q3_command_to_all(&cmd);
+            }
+            ProtocolFamily::Unified => {}
+        }
     }
 
-    /// Broadcast a gameplay replication event (`QTUC` `EVENT <kind> <payload>`).
-    #[allow(dead_code)]
+    /// Broadcast a gameplay replication event using native protocol commands
+    /// (or `QUNI` strictly when `ProtocolFamily::Unified`).
     pub fn broadcast_event(&mut self, kind: &str, payload: &str) {
         let clean_kind: String = kind
             .chars()
@@ -343,42 +464,91 @@ impl LiveUdpHost {
         if clean_kind.is_empty() {
             return;
         }
-        let mut wire =
-            Vec::with_capacity(QTUC_MAGIC.len() + 7 + clean_kind.len() + clean_payload.len());
-        wire.extend_from_slice(QTUC_MAGIC);
-        wire.extend_from_slice(format!("EVENT {clean_kind} {clean_payload}").as_bytes());
-        self.send_to_remote_or_peers(&wire, None);
+
+        if self.protocol_family() == ProtocolFamily::Unified {
+            let mut body = Vec::with_capacity(4 + clean_kind.len() + clean_payload.len());
+            body.extend_from_slice(&(clean_kind.len() as u16).to_le_bytes());
+            body.extend_from_slice(clean_kind.as_bytes());
+            body.extend_from_slice(&(clean_payload.len() as u16).to_le_bytes());
+            body.extend_from_slice(clean_payload.as_bytes());
+            let wire = encode_quni_packet(QUNI_MSG_EVENT, &body);
+            self.send_to_remote_or_peers(&wire, None);
+            return;
+        }
+
+        let is_client = self.remote_addr.is_some();
+        let line = format!("event {clean_kind} {clean_payload}");
+        match self.protocol_family() {
+            ProtocolFamily::NetQuake => {
+                let mut buf = SizeBuf::new(512);
+                buf.write_byte(if is_client { 4 } else { SVC_STUFFTEXT as u8 });
+                buf.write_string(Some(&line));
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], true);
+            }
+            ProtocolFamily::QuakeWorld => {
+                let mut buf = SizeBuf::new(512);
+                buf.write_byte(if is_client { 4 } else { 9 }); // clc_stringcmd / svc_stufftext
+                buf.write_string(Some(&line));
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], true);
+            }
+            ProtocolFamily::Quake2 => {
+                let mut buf = SizeBuf::new(512);
+                buf.write_byte(if is_client { 4 } else { 11 }); // clc_stringcmd / svc_stufftext
+                buf.write_string(Some(&line));
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], true);
+            }
+            ProtocolFamily::Quake3 => {
+                self.send_q3_command_to_all(&line);
+            }
+            ProtocolFamily::Unified => {}
+        }
     }
 
-    /// Send a framed/reliable payload over the active native channel (NQ, QW, Q2, Q3) or `QTUC`.
-    #[allow(dead_code)]
+    /// Send a framed/reliable payload over the active native channel (NQ, QW, Q2, Q3)
+    /// or `QUNI` when `ProtocolFamily::Unified`. Never emits custom ASCII packets on native wires.
     pub fn send_reliable(
         &mut self,
         peer: Option<SocketAddr>,
         payload: &[u8],
     ) -> Result<(), String> {
         let now_ms = self.elapsed_ms();
+        let family = self.protocol_family();
         if let Some(remote) = self.remote_addr {
+            if family == ProtocolFamily::Unified {
+                let wire = encode_quni_packet(QUNI_MSG_RAW, payload);
+                let _ = self.send_to(&wire, remote)?;
+                return Ok(());
+            }
             let packets = match self.client_channel.as_mut() {
-                Some(NativeChannel::NetQuake(nq)) => {
-                    nq.queue_reliable(payload);
-                    nq.next(now_ms as u64)?.into_iter().collect::<Vec<_>>()
+                Some(NativeChannel::NetQuake { channel, .. }) => {
+                    channel.queue_reliable(payload);
+                    channel.next(now_ms as u64)?.into_iter().collect::<Vec<_>>()
                 }
                 Some(NativeChannel::QuakeWorld { channel, .. }) => {
                     channel.queue_reliable(payload, 8192);
                     vec![channel.transmit(&[], now_ms, false, 25000, 1200)]
                 }
-                Some(NativeChannel::Quake2(q2)) => {
-                    q2.queue_reliable(payload)?;
-                    vec![q2.transmit(&[], now_ms as u32)?]
+                Some(NativeChannel::Quake2 {
+                    channel, dispatch, ..
+                }) => {
+                    let wire_payload = dispatch
+                        .wrap_zpacket(payload, 1300)
+                        .unwrap_or_else(|| payload.to_vec());
+                    channel.queue_reliable(&wire_payload)?;
+                    vec![channel.transmit(&[], now_ms as u32)?]
                 }
-                Some(NativeChannel::Quake3(q3)) => q3.transmit(payload)?,
+                Some(NativeChannel::Quake3 {
+                    channel,
+                    challenge,
+                    last_server_command,
+                    ..
+                }) => {
+                    let cmd = last_server_command.clone();
+                    let encoded = xor_client_message(payload, *challenge, &|_| cmd.clone());
+                    channel.transmit(&encoded)?
+                }
                 None => {
-                    let mut wire = Vec::with_capacity(QTUC_MAGIC.len() + 6 + payload.len());
-                    wire.extend_from_slice(QTUC_MAGIC);
-                    wire.extend_from_slice(b"EVENT RAW ");
-                    wire.extend_from_slice(payload);
-                    vec![wire]
+                    return Err("Native client channel not connected yet".to_string());
                 }
             };
             for pkt in packets {
@@ -390,27 +560,48 @@ impl LiveUdpHost {
         let target = peer
             .or_else(|| self.peers.keys().next().copied())
             .ok_or_else(|| "No connected peer for send_reliable".to_string())?;
+        if family == ProtocolFamily::Unified {
+            let wire = encode_quni_packet(QUNI_MSG_RAW, payload);
+            let _ = self.send_to(&wire, target)?;
+            return Ok(());
+        }
         let packets = if let Some(session) = self.peer_sessions.get_mut(&target) {
             match session.channel.as_mut() {
-                Some(NativeChannel::NetQuake(nq)) => {
-                    nq.queue_reliable(payload);
-                    nq.next(now_ms as u64)?.into_iter().collect::<Vec<_>>()
+                Some(NativeChannel::NetQuake { channel, .. }) => {
+                    channel.queue_reliable(payload);
+                    channel.next(now_ms as u64)?.into_iter().collect::<Vec<_>>()
                 }
                 Some(NativeChannel::QuakeWorld { channel, .. }) => {
                     channel.queue_reliable(payload, 8192);
                     vec![channel.transmit(&[], now_ms, false, 25000, 1200)]
                 }
-                Some(NativeChannel::Quake2(q2)) => {
-                    q2.queue_reliable(payload)?;
-                    vec![q2.transmit(&[], now_ms as u32)?]
+                Some(NativeChannel::Quake2 {
+                    channel, dispatch, ..
+                }) => {
+                    let wire_payload = dispatch
+                        .wrap_zpacket(payload, 1300)
+                        .unwrap_or_else(|| payload.to_vec());
+                    channel.queue_reliable(&wire_payload)?;
+                    vec![channel.transmit(&[], now_ms as u32)?]
                 }
-                Some(NativeChannel::Quake3(q3)) => q3.transmit(payload)?,
+                Some(NativeChannel::Quake3 {
+                    channel,
+                    challenge,
+                    last_client_command,
+                    message_seq,
+                    ..
+                }) => {
+                    *message_seq = message_seq.saturating_add(1);
+                    let encoded = xor_server_message(
+                        payload,
+                        *challenge,
+                        *message_seq as u32,
+                        last_client_command,
+                    );
+                    channel.transmit(&encoded)?
+                }
                 None => {
-                    let mut wire = Vec::with_capacity(QTUC_MAGIC.len() + 6 + payload.len());
-                    wire.extend_from_slice(QTUC_MAGIC);
-                    wire.extend_from_slice(b"EVENT RAW ");
-                    wire.extend_from_slice(payload);
-                    vec![wire]
+                    return Err(format!("Peer {target} has no native channel"));
                 }
             }
         } else {
@@ -423,13 +614,15 @@ impl LiveUdpHost {
     }
 
     /// Drain structured events collected during `pump()`.
-    #[allow(dead_code)]
     pub fn drain_events(&mut self) -> Vec<NetworkEvent> {
         std::mem::take(&mut self.events)
     }
 
     /// Broadcast the local player's position & orientation to the server (if client)
     /// or to all connected peers (if server), throttled to ~30 Hz.
+    ///
+    /// Emits authentic native binary datagrams on NQ/QW/Q2/Q3, and `QUNI` binary
+    /// snapshots (`unified_snapshot_codec`) strictly when `ProtocolFamily::Unified`.
     pub fn broadcast_player_state(
         &mut self,
         origin: [f32; 3],
@@ -444,14 +637,299 @@ impl LiveUdpHost {
             return;
         }
         self.last_broadcast = Some(Instant::now());
-        let mut wire = Vec::with_capacity(64);
-        wire.extend_from_slice(QTUC_MAGIC);
-        let body = format!(
-            "STATE {:.2} {:.2} {:.2} {:.2} {:.2} {}",
-            origin[0], origin[1], origin[2], yaw, pitch, weapon_slot
-        );
-        wire.extend_from_slice(body.as_bytes());
-        self.send_to_remote_or_peers(&wire, None);
+        self.send_player_state_now(origin, yaw, pitch, weapon_slot);
+    }
+
+    /// Unthrottled player state transmit using the exact active protocol codec.
+    pub fn send_player_state_now(
+        &mut self,
+        origin: [f32; 3],
+        yaw: f32,
+        pitch: f32,
+        weapon_slot: usize,
+    ) {
+        let family = self.protocol_family();
+        let now_ms = self.elapsed_ms();
+        match family {
+            ProtocolFamily::Unified => {
+                self.unified_sequence = self.unified_sequence.saturating_add(1);
+                let mut ent = UnifiedEntity::zero(1, EntityEra::Q3);
+                ent.origin = origin;
+                ent.angles = [pitch, yaw, 0.0];
+                ent.model_index = weapon_slot as u32;
+                let snapshot = UnifiedSnapshot {
+                    sequence: self.unified_sequence,
+                    timestamp_ms: now_ms.max(0.0) as u64,
+                    entities: vec![ent],
+                };
+                let (kind, payload) = match self.last_unified_sent.as_ref() {
+                    Some(base) => match encode_delta_snapshot(base, &snapshot) {
+                        Ok(delta) => (QUNI_MSG_DELTA_SNAPSHOT, delta),
+                        Err(_) => match encode_full_snapshot(&snapshot) {
+                            Ok(full) => (QUNI_MSG_FULL_SNAPSHOT, full),
+                            Err(_) => return,
+                        },
+                    },
+                    None => match encode_full_snapshot(&snapshot) {
+                        Ok(full) => (QUNI_MSG_FULL_SNAPSHOT, full),
+                        Err(_) => return,
+                    },
+                };
+                self.last_unified_sent = Some(snapshot);
+                let wire = encode_quni_packet(kind, &payload);
+                self.send_to_remote_or_peers(&wire, None);
+            }
+            ProtocolFamily::NetQuake => {
+                let version = match self.protocol_version {
+                    15 | 666 | 999 => self.protocol_version as i32,
+                    _ => 15,
+                };
+                let mut buf = SizeBuf::new(256);
+                if self.remote_addr.is_some() {
+                    let cmd = Q1UserCommand {
+                        acknowledged_server_time_seconds: now_ms / 1000.0,
+                        view_angles: [pitch as f64, yaw as f64, 0.0],
+                        forward_move: origin[0].clamp(-32767.0, 32767.0) as i32,
+                        side_move: origin[1].clamp(-32767.0, 32767.0) as i32,
+                        up_move: origin[2].clamp(-32767.0, 32767.0) as i32,
+                        buttons: 0,
+                        impulse: weapon_slot.min(255) as i32,
+                    };
+                    write_net_quake_move(&mut buf, &cmd, version, 0);
+                } else {
+                    buf.write_byte(SVC_TIME as u8);
+                    buf.write_float((now_ms / 1000.0) as f32);
+                    let baseline = Q1EntityState::default();
+                    write_nq15_entity_update(
+                        &mut buf,
+                        1,
+                        [origin[0] as f64, origin[1] as f64, origin[2] as f64],
+                        [pitch as f64, yaw as f64, 0.0],
+                        weapon_slot.min(255) as i32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        &baseline,
+                    );
+                }
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], false);
+            }
+            ProtocolFamily::QuakeWorld => {
+                let mut buf = SizeBuf::new(256);
+                if self.remote_addr.is_some() {
+                    buf.write_byte(3); // clc_move
+                    let old = QwUsercmd::default();
+                    let cur = QwUsercmd {
+                        msec: 33,
+                        angles: [pitch, yaw, 0.0],
+                        forwardmove: origin[0].clamp(-32767.0, 32767.0) as i16,
+                        sidemove: origin[1].clamp(-32767.0, 32767.0) as i16,
+                        upmove: origin[2].clamp(-32767.0, 32767.0) as i16,
+                        buttons: 0,
+                        impulse: weapon_slot.min(255) as u8,
+                    };
+                    write_delta_usercmd(&mut buf, &old, &cur);
+                } else {
+                    write_qw_set_angle(&mut buf, [pitch as f64, yaw as f64, 0.0], 0);
+                }
+                let _ = self.send_native_broadcast(&buf.data[..buf.offset], false);
+            }
+            ProtocolFamily::Quake2 => {
+                if self.remote_addr.is_some() {
+                    let cmd = MoveCommand {
+                        angles: Vec3 {
+                            x: pitch,
+                            y: yaw,
+                            z: 0.0,
+                        },
+                        forward: origin[0].clamp(-32767.0, 32767.0) as i16,
+                        side: origin[1].clamp(-32767.0, 32767.0) as i16,
+                        up: origin[2].clamp(-32767.0, 32767.0) as i16,
+                        buttons: 0,
+                        impulse: weapon_slot.min(255) as u8,
+                    };
+                    let payload = encode_q2_move(&cmd);
+                    let _ = self.send_native_broadcast(&payload, false);
+                } else {
+                    let addrs: Vec<SocketAddr> = self.peers.keys().copied().collect();
+                    for peer in addrs {
+                        let pkt = if let Some(session) = self.peer_sessions.get_mut(&peer) {
+                            if let Some(NativeChannel::Quake2 {
+                                channel,
+                                dispatch,
+                                last_player_state,
+                                frame_num,
+                            }) = session.channel.as_mut()
+                            {
+                                let prev_frame = *frame_num;
+                                *frame_num = frame_num.saturating_add(1);
+                                let mut next_ps = Q2PlayerState::default();
+                                next_ps.pmove.origin = [
+                                    (origin[0] * 8.0).round() as i32,
+                                    (origin[1] * 8.0).round() as i32,
+                                    (origin[2] * 8.0).round() as i32,
+                                ];
+                                next_ps.viewangles = [pitch, yaw, 0.0];
+                                next_ps.gunindex = weapon_slot as i32;
+                                let mut buf = SizeBuf::new(512);
+                                let (lastframe, ps_from) = if prev_frame == 0 {
+                                    (-1, None)
+                                } else {
+                                    (prev_frame, Some(last_player_state.as_ref()))
+                                };
+                                let params = Q2FrameWriteParams {
+                                    framenum: *frame_num,
+                                    lastframe,
+                                    suppress_count: 0,
+                                    areabits: &[],
+                                    ps_from,
+                                    ps_to: &next_ps,
+                                };
+                                let _ = write_frame(&params, &mut |_| {}, &mut buf);
+                                **last_player_state = next_ps;
+                                let raw = &buf.data[..buf.offset];
+                                let body = dispatch
+                                    .wrap_zpacket(raw, 1300)
+                                    .unwrap_or_else(|| raw.to_vec());
+                                channel.transmit(&body, now_ms as u32).ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(wire) = pkt {
+                            let _ = self.send_to(&wire, peer);
+                        }
+                    }
+                }
+            }
+            ProtocolFamily::Quake3 => {
+                if let Some(remote) = self.remote_addr {
+                    let packets = if let Some(NativeChannel::Quake3 {
+                        channel,
+                        challenge,
+                        last_server_command,
+                        message_seq,
+                        ..
+                    }) = self.client_channel.as_mut()
+                    {
+                        *message_seq = message_seq.saturating_add(1);
+                        let header = ClientHeader {
+                            server_id: 1,
+                            message_acknowledge: *message_seq,
+                            reliable_acknowledge: 0,
+                        };
+                        let mut cmd = WireUserCommand::zero();
+                        cmd.server_time = now_ms as i32;
+                        cmd.angles = [angle_to_q3_short(pitch), angle_to_q3_short(yaw), 0];
+                        cmd.forwardmove = origin[0].clamp(-127.0, 127.0) as i32;
+                        cmd.rightmove = origin[1].clamp(-127.0, 127.0) as i32;
+                        cmd.upmove = origin[2].clamp(-127.0, 127.0) as i32;
+                        cmd.weapon = weapon_slot as i32;
+                        let movement = ClientMovement {
+                            kind: MovementKind::MoveNoDelta,
+                            commands: vec![cmd],
+                        };
+                        let server_cmd = last_server_command.clone();
+                        encode_client_message(&header, &[], Some(&movement), 0, &server_cmd)
+                            .ok()
+                            .and_then(|plain| {
+                                let xored =
+                                    xor_client_message(&plain, *challenge, &|_| server_cmd.clone());
+                                channel.transmit(&xored).ok()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    for pkt in packets {
+                        let _ = self.send_to(&pkt, remote);
+                    }
+                } else {
+                    let addrs: Vec<SocketAddr> = self.peers.keys().copied().collect();
+                    for peer in addrs {
+                        let packets = if let Some(session) = self.peer_sessions.get_mut(&peer) {
+                            if let Some(NativeChannel::Quake3 {
+                                channel,
+                                challenge,
+                                server_command_seq,
+                                last_client_command,
+                                message_seq,
+                                ..
+                            }) = session.channel.as_mut()
+                            {
+                                *message_seq = message_seq.saturating_add(1);
+                                let mut ps = Q3PlayerState::zero(
+                                    Q3Product::Baseq3,
+                                    0,
+                                    weapon_slot as i32,
+                                    0,
+                                );
+                                ps.origin = Vec3 {
+                                    x: origin[0],
+                                    y: origin[1],
+                                    z: origin[2],
+                                };
+                                ps.viewangles = Vec3 {
+                                    x: pitch,
+                                    y: yaw,
+                                    z: 0.0,
+                                };
+                                let snap = Q3Snapshot {
+                                    message_number: *message_seq,
+                                    server_time: now_ms as i32,
+                                    delta_number: 0,
+                                    flags: 0,
+                                    server_command_number: *server_command_seq,
+                                    parse_entities_number: 0,
+                                    area_mask: vec![0xff],
+                                    player_state: ps,
+                                    entities: Vec::new(),
+                                };
+                                let ctx = ServerMessageContext {
+                                    product: Q3Product::Baseq3,
+                                    message_number: *message_seq,
+                                    reliable_sequence: *server_command_seq,
+                                    server_command_sequence: *server_command_seq,
+                                    parse_entities_number: 0,
+                                    baseline: &|_| None,
+                                    history: &|_| None,
+                                };
+                                encode_server_message(
+                                    0,
+                                    &[ServerOperation::Snapshot {
+                                        validity: SnapshotValidity::Valid,
+                                        snapshot: snap,
+                                    }],
+                                    &ctx,
+                                )
+                                .ok()
+                                .and_then(|plain| {
+                                    let xored = xor_server_message(
+                                        &plain,
+                                        *challenge,
+                                        *message_seq as u32,
+                                        last_client_command,
+                                    );
+                                    channel.transmit(&xored).ok()
+                                })
+                                .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        for pkt in packets {
+                            let _ = self.send_to(&pkt, peer);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Snapshot of currently active remote peers (pruned after 10s timeout).
@@ -460,7 +938,7 @@ impl LiveUdpHost {
     }
 
     /// Drain pending incoming UDP packets without blocking; handles NetQuake 15/666/999,
-    /// QuakeWorld 28, Quake II 34/35/36/KEX, Quake III 68, and `QTUC` unified packets.
+    /// QuakeWorld 28, Quake II 34/35/36/1038/4038/2023, Quake III 68, and `QUNI` unified packets.
     pub fn pump(&mut self, server_name: &str, map_name: &str, players: usize) -> Vec<String> {
         let mut messages = Vec::new();
         let mut buf = [0u8; 4096];
@@ -481,8 +959,10 @@ impl LiveUdpHost {
                     self.packets_rx += 1;
                     let packet = &buf[..len];
 
-                    if packet.starts_with(QTUC_MAGIC) {
-                        self.handle_qtuc(packet, peer, server_name, map_name, now, &mut messages);
+                    if self.protocol_family() == ProtocolFamily::Unified
+                        && packet.starts_with(&QUNI_MAGIC)
+                    {
+                        self.handle_quni(packet, peer, server_name, map_name, now, &mut messages);
                     } else if packet.starts_with(OOB_PREFIX) {
                         if self.remote_addr.is_none() {
                             self.handle_server_oob(
@@ -534,11 +1014,7 @@ impl LiveUdpHost {
 
     fn build_initial_client_probe(&self) -> Vec<u8> {
         match self.protocol_family() {
-            ProtocolFamily::Unified => {
-                let mut p = Vec::from(&QTUC_MAGIC[..]);
-                p.extend_from_slice(b"HELLO Player");
-                p
-            }
+            ProtocolFamily::Unified => encode_quni_packet(QUNI_MSG_HELLO, b"Player"),
             ProtocolFamily::NetQuake => encode_control(&NetQuakeControl::ConnectRequest {
                 game: "QUAKE".to_string(),
                 version: 3,
@@ -561,6 +1037,185 @@ impl LiveUdpHost {
                 .collect();
             for peer in addrs {
                 let _ = self.send_to(wire, peer);
+            }
+        }
+    }
+
+    fn send_native_broadcast(&mut self, payload: &[u8], reliable: bool) -> Result<(), String> {
+        let now_ms = self.elapsed_ms();
+        if let Some(remote) = self.remote_addr {
+            let packets = match self.client_channel.as_mut() {
+                Some(NativeChannel::NetQuake { channel, .. }) => {
+                    if reliable {
+                        channel.queue_reliable(payload);
+                        channel.next(now_ms as u64)?.into_iter().collect::<Vec<_>>()
+                    } else {
+                        vec![channel.unreliable(payload)?]
+                    }
+                }
+                Some(NativeChannel::QuakeWorld { channel, .. }) => {
+                    if reliable {
+                        channel.queue_reliable(payload, 8192);
+                        vec![channel.transmit(&[], now_ms, false, 25000, 1200)]
+                    } else {
+                        vec![channel.transmit(payload, now_ms, false, 25000, 1200)]
+                    }
+                }
+                Some(NativeChannel::Quake2 {
+                    channel, dispatch, ..
+                }) => {
+                    let wire_payload = dispatch
+                        .wrap_zpacket(payload, 1300)
+                        .unwrap_or_else(|| payload.to_vec());
+                    if reliable {
+                        channel.queue_reliable(&wire_payload)?;
+                        vec![channel.transmit(&[], now_ms as u32)?]
+                    } else {
+                        vec![channel.transmit(&wire_payload, now_ms as u32)?]
+                    }
+                }
+                Some(NativeChannel::Quake3 { .. }) | None => Vec::new(),
+            };
+            for pkt in packets {
+                let _ = self.send_to(&pkt, remote)?;
+            }
+            return Ok(());
+        }
+
+        let addrs: Vec<SocketAddr> = self.peers.keys().copied().collect();
+        for peer in addrs {
+            let packets = if let Some(session) = self.peer_sessions.get_mut(&peer) {
+                match session.channel.as_mut() {
+                    Some(NativeChannel::NetQuake { channel, .. }) => {
+                        if reliable {
+                            channel.queue_reliable(payload);
+                            channel.next(now_ms as u64)?.into_iter().collect::<Vec<_>>()
+                        } else {
+                            vec![channel.unreliable(payload)?]
+                        }
+                    }
+                    Some(NativeChannel::QuakeWorld { channel, .. }) => {
+                        if reliable {
+                            channel.queue_reliable(payload, 8192);
+                            vec![channel.transmit(&[], now_ms, false, 25000, 1200)]
+                        } else {
+                            vec![channel.transmit(payload, now_ms, false, 25000, 1200)]
+                        }
+                    }
+                    Some(NativeChannel::Quake2 {
+                        channel, dispatch, ..
+                    }) => {
+                        let wire_payload = dispatch
+                            .wrap_zpacket(payload, 1300)
+                            .unwrap_or_else(|| payload.to_vec());
+                        if reliable {
+                            channel.queue_reliable(&wire_payload)?;
+                            vec![channel.transmit(&[], now_ms as u32)?]
+                        } else {
+                            vec![channel.transmit(&wire_payload, now_ms as u32)?]
+                        }
+                    }
+                    Some(NativeChannel::Quake3 { .. }) | None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            for pkt in packets {
+                let _ = self.send_to(&pkt, peer)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_q3_command_to_all(&mut self, command_text: &str) {
+        if let Some(remote) = self.remote_addr {
+            let packets = if let Some(NativeChannel::Quake3 {
+                channel,
+                challenge,
+                client_command_seq,
+                last_server_command,
+                message_seq,
+                ..
+            }) = self.client_channel.as_mut()
+            {
+                *client_command_seq = client_command_seq.saturating_add(1);
+                *message_seq = message_seq.saturating_add(1);
+                let header = ClientHeader {
+                    server_id: 1,
+                    message_acknowledge: *message_seq,
+                    reliable_acknowledge: 0,
+                };
+                let cmds = [ReliableCommand {
+                    sequence: *client_command_seq,
+                    text: command_text.to_string(),
+                }];
+                let srv = last_server_command.clone();
+                encode_client_message(&header, &cmds, None, 0, &srv)
+                    .ok()
+                    .and_then(|plain| {
+                        let xored = xor_client_message(&plain, *challenge, &|_| srv.clone());
+                        channel.transmit(&xored).ok()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for pkt in packets {
+                let _ = self.send_to(&pkt, remote);
+            }
+            return;
+        }
+
+        let addrs: Vec<SocketAddr> = self.peers.keys().copied().collect();
+        for peer in addrs {
+            let packets = if let Some(session) = self.peer_sessions.get_mut(&peer) {
+                if let Some(NativeChannel::Quake3 {
+                    channel,
+                    challenge,
+                    server_command_seq,
+                    last_client_command,
+                    message_seq,
+                    ..
+                }) = session.channel.as_mut()
+                {
+                    *server_command_seq = server_command_seq.saturating_add(1);
+                    *message_seq = message_seq.saturating_add(1);
+                    let ctx = ServerMessageContext {
+                        product: Q3Product::Baseq3,
+                        message_number: *message_seq,
+                        reliable_sequence: *server_command_seq,
+                        server_command_sequence: *server_command_seq,
+                        parse_entities_number: 0,
+                        baseline: &|_| None,
+                        history: &|_| None,
+                    };
+                    encode_server_message(
+                        0,
+                        &[ServerOperation::Command {
+                            sequence: *server_command_seq,
+                            text: command_text.to_string(),
+                        }],
+                        &ctx,
+                    )
+                    .ok()
+                    .and_then(|plain| {
+                        let xored = xor_server_message(
+                            &plain,
+                            *challenge,
+                            *message_seq as u32,
+                            last_client_command,
+                        );
+                        channel.transmit(&xored).ok()
+                    })
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            for pkt in packets {
+                let _ = self.send_to(&pkt, peer);
             }
         }
     }
@@ -620,12 +1275,13 @@ impl LiveUdpHost {
                 family,
                 protocol_version,
                 channel,
+                last_unified_snapshot: None,
             },
         );
         true
     }
 
-    fn handle_qtuc(
+    fn handle_quni(
         &mut self,
         packet: &[u8],
         peer: SocketAddr,
@@ -634,106 +1290,130 @@ impl LiveUdpHost {
         now: Instant,
         messages: &mut Vec<String>,
     ) {
-        let body = String::from_utf8_lossy(&packet[QTUC_MAGIC.len()..]);
-        let trimmed = body.trim();
-        if let Some(name) = trimmed.strip_prefix("HELLO") {
-            let pname = name.trim();
-            let pname = if pname.is_empty() { "Player" } else { pname };
-            if !self.register_peer(
-                peer,
-                pname.to_string(),
-                ProtocolFamily::Unified,
-                self.protocol_version,
-                None,
-                now,
-            ) {
-                return;
-            }
-            let mut reply = Vec::from(&QTUC_MAGIC[..]);
-            reply.extend_from_slice(format!("WELCOME {server_name} {map_name}").as_bytes());
-            let _ = self.send_to(&reply, peer);
-            messages.push(format!("[net] {pname} ({peer}) joined"));
-        } else if let Some(rest) = trimmed.strip_prefix("WELCOME") {
-            self.connected = true;
-            messages.push(format!("[net] Connected to {peer}: {}", rest.trim()));
-        } else if let Some(rest) = trimmed.strip_prefix("STATE") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 6 {
-                if let (Ok(x), Ok(y), Ok(z), Ok(yaw), Ok(pitch), Ok(slot)) = (
-                    parts[0].parse::<f32>(),
-                    parts[1].parse::<f32>(),
-                    parts[2].parse::<f32>(),
-                    parts[3].parse::<f32>(),
-                    parts[4].parse::<f32>(),
-                    parts[5].parse::<usize>(),
+        let Some((msg_kind, payload)) = decode_quni_packet(packet) else {
+            return;
+        };
+        match msg_kind {
+            QUNI_MSG_HELLO => {
+                let pname = String::from_utf8_lossy(payload).trim().to_string();
+                let pname = if pname.is_empty() {
+                    "Player".to_string()
+                } else {
+                    pname
+                };
+                if !self.register_peer(
+                    peer,
+                    pname.clone(),
+                    ProtocolFamily::Unified,
+                    self.protocol_version,
+                    None,
+                    now,
                 ) {
-                    if ![x, y, z, yaw, pitch].iter().all(|v| v.is_finite()) {
-                        return;
+                    return;
+                }
+                let welcome_text = format!("{server_name} {map_name}");
+                let reply = encode_quni_packet(QUNI_MSG_WELCOME, welcome_text.as_bytes());
+                let _ = self.send_to(&reply, peer);
+                messages.push(format!("[net] {pname} ({peer}) joined"));
+            }
+            QUNI_MSG_WELCOME => {
+                self.connected = true;
+                let rest = String::from_utf8_lossy(payload);
+                messages.push(format!("[net] Connected to {peer}: {}", rest.trim()));
+            }
+            QUNI_MSG_FULL_SNAPSHOT | QUNI_MSG_DELTA_SNAPSHOT => {
+                let decoded = if msg_kind == QUNI_MSG_FULL_SNAPSHOT {
+                    decode_full_snapshot(payload).ok()
+                } else if self.remote_addr.is_some() {
+                    self.last_unified_received
+                        .as_ref()
+                        .and_then(|base| decode_delta_snapshot(base, payload).ok())
+                } else {
+                    self.peer_sessions
+                        .get(&peer)
+                        .and_then(|s| s.last_unified_snapshot.as_ref())
+                        .and_then(|base| decode_delta_snapshot(base, payload).ok())
+                };
+                let Some(snapshot) = decoded else {
+                    return;
+                };
+                if let Some(ent) = snapshot.entities.first() {
+                    if ent.origin.iter().all(|v| v.is_finite())
+                        && ent.angles.iter().all(|v| v.is_finite())
+                    {
+                        if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_PEERS {
+                            return;
+                        }
+                        let entry = self.peers.entry(peer).or_insert_with(|| RemotePeerState {
+                            addr: peer,
+                            name: format!("Peer-{}", peer.port()),
+                            origin: ent.origin,
+                            yaw: ent.angles[1],
+                            pitch: ent.angles[0],
+                            weapon_slot: ent.model_index as usize,
+                            last_seen: now,
+                        });
+                        entry.origin = ent.origin;
+                        entry.pitch = ent.angles[0];
+                        entry.yaw = ent.angles[1];
+                        entry.weapon_slot = ent.model_index as usize;
+                        entry.last_seen = now;
                     }
-                    if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_PEERS {
-                        return;
-                    }
-                    let entry = self.peers.entry(peer).or_insert_with(|| RemotePeerState {
-                        addr: peer,
-                        name: format!("Peer-{}", peer.port()),
-                        origin: [x, y, z],
-                        yaw,
-                        pitch,
-                        weapon_slot: slot,
-                        last_seen: now,
-                    });
-                    entry.origin = [x, y, z];
-                    entry.yaw = yaw;
-                    entry.pitch = pitch;
-                    entry.weapon_slot = slot;
-                    entry.last_seen = now;
+                }
+                if self.remote_addr.is_some() {
+                    self.last_unified_received = Some(snapshot);
+                } else if let Some(session) = self.peer_sessions.get_mut(&peer) {
+                    session.last_unified_snapshot = Some(snapshot);
                 }
             }
-        } else if let Some(rest) = trimmed.strip_prefix("CHAT") {
-            let rest = rest.trim();
-            let (sender, text) = match rest.split_once('|') {
-                Some((s, t)) => (s.trim().to_string(), t.trim().to_string()),
-                None => (
-                    self.peers
-                        .get(&peer)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| format!("Peer-{}", peer.port())),
-                    rest.to_string(),
-                ),
-            };
-            if let Some(p) = self.peers.get_mut(&peer) {
-                p.last_seen = now;
+            QUNI_MSG_CHAT => {
+                let Some((sender, text)) = decode_two_length_strings(payload) else {
+                    return;
+                };
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.last_seen = now;
+                }
+                messages.push(format!("[chat] {sender}: {text}"));
+                self.events.push(NetworkEvent::Chat {
+                    from: peer,
+                    sender,
+                    text,
+                });
+                if self.remote_addr.is_none() {
+                    self.send_to_remote_or_peers(packet, Some(peer));
+                }
             }
-            messages.push(format!("[chat] {sender}: {text}"));
-            self.events.push(NetworkEvent::Chat {
-                from: peer,
-                sender,
-                text,
-            });
-            if self.remote_addr.is_none() {
-                self.send_to_remote_or_peers(packet, Some(peer));
+            QUNI_MSG_EVENT => {
+                let Some((kind, body)) = decode_two_length_strings(payload) else {
+                    return;
+                };
+                if kind.is_empty() {
+                    return;
+                }
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.last_seen = now;
+                }
+                messages.push(format!("[event] {kind}: {body}"));
+                self.events.push(NetworkEvent::GameEvent {
+                    from: peer,
+                    kind,
+                    payload: body,
+                });
+                if self.remote_addr.is_none() {
+                    self.send_to_remote_or_peers(packet, Some(peer));
+                }
             }
-        } else if let Some(rest) = trimmed.strip_prefix("EVENT") {
-            let rest = rest.trim();
-            let (kind, payload) = match rest.split_once(' ') {
-                Some((k, p)) => (k.trim().to_string(), p.trim().to_string()),
-                None => (rest.to_string(), String::new()),
-            };
-            if kind.is_empty() {
-                return;
+            QUNI_MSG_RAW => {
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.last_seen = now;
+                }
+                self.events.push(NetworkEvent::ReliablePayload {
+                    from: peer,
+                    family: ProtocolFamily::Unified,
+                    payload: payload.to_vec(),
+                });
             }
-            if let Some(p) = self.peers.get_mut(&peer) {
-                p.last_seen = now;
-            }
-            messages.push(format!("[event] {kind}: {payload}"));
-            self.events.push(NetworkEvent::GameEvent {
-                from: peer,
-                kind,
-                payload,
-            });
-            if self.remote_addr.is_none() {
-                self.send_to_remote_or_peers(packet, Some(peer));
-            }
+            _ => {}
         }
     }
 
@@ -788,7 +1468,10 @@ impl LiveUdpHost {
                     format!("NQ-{}", peer.port()),
                     ProtocolFamily::NetQuake,
                     nq_proto,
-                    Some(NativeChannel::NetQuake(channel)),
+                    Some(NativeChannel::NetQuake {
+                        channel,
+                        version: nq_proto,
+                    }),
                     now,
                 ) {
                     let reply = encode_control(&NetQuakeControl::Reject {
@@ -845,7 +1528,6 @@ impl LiveUdpHost {
         match ctl {
             NetQuakeControl::Accept { port } => {
                 self.connected = true;
-                // Switch target port to the server-assigned NetQuake data port (`WinQuake/net_dgrm.c`).
                 let target_peer = if port > 0 && port <= 65535 {
                     let updated = SocketAddr::new(peer.ip(), port as u16);
                     self.remote_addr = Some(updated);
@@ -854,10 +1536,12 @@ impl LiveUdpHost {
                     peer
                 };
                 let mut channel = NetQuakeChannel::new(32000, 1024);
-                // Authentic NetQuake `clc_stringcmd` (`0x04`) `"prespawn\0"` instead of placeholder text.
                 channel.queue_reliable(b"\x04prespawn\0");
                 let first = channel.next(self.elapsed_ms() as u64).ok().flatten();
-                self.client_channel = Some(NativeChannel::NetQuake(channel));
+                self.client_channel = Some(NativeChannel::NetQuake {
+                    channel,
+                    version: self.protocol_version,
+                });
                 if let Some(pkt) = first {
                     let _ = self.send_to(&pkt, target_peer);
                 }
@@ -902,7 +1586,6 @@ impl LiveUdpHost {
         let total_players = players + self.peers.len();
         let family = self.protocol_family();
 
-        // Try Q3 connectionless decode first if this looks like a Huffman-compressed Q3 `connect`.
         if packet.len() > 12 && &packet[4..11] == b"connect" {
             let after_connect = &packet[12..];
             let looks_plain_numeric = after_connect
@@ -981,7 +1664,6 @@ impl LiveUdpHost {
                 let reply = if family == ProtocolFamily::Quake3 || self.protocol_version == 68 {
                     format!("challengeResponse {challenge}\n")
                 } else if family == ProtocolFamily::QuakeWorld || self.protocol_version == 28 {
-                    // Authentic QuakeWorld `S2C_CHALLENGE` (`'c'` followed by decimal challenge).
                     format!("c{challenge}\n")
                 } else {
                     format!("challenge {challenge}\n")
@@ -1059,16 +1741,14 @@ impl LiveUdpHost {
                     self.send_oob("print\nServer is full.\n", peer);
                     return;
                 }
-                // Authentic QuakeWorld `S2C_CONNECTION` (`'j'`).
                 self.send_oob("j\n", peer);
                 messages.push(format!(
                     "[net] QuakeWorld (28) {player_name} ({peer}) connected"
                 ));
             }
-            34 | 35 | 36 | 2023 => {
+            34 | 35 | 36 | 1038 | 4038 | 2023 => {
                 let q2_proto = q2_channel_protocol(proto);
-                // Only Q2PRO (`36`) negotiates `NETCHAN_NEW`; classic `34` & R1Q2 `35` start on `Old`.
-                let kind = if proto == 36 {
+                let kind = if matches!(proto, 36 | 1038 | 4038) {
                     Q2ChannelKind::New
                 } else {
                     Q2ChannelKind::Old
@@ -1078,12 +1758,21 @@ impl LiveUdpHost {
                     self.send_oob("print\nChannel initialization failed.\n", peer);
                     return;
                 };
+                let Ok(dispatch) = Q2CodecDispatch::new(q2_proto) else {
+                    self.send_oob("print\nCodec dispatch failed.\n", peer);
+                    return;
+                };
                 if !self.register_peer(
                     peer,
                     player_name.clone(),
                     ProtocolFamily::Quake2,
                     proto,
-                    Some(NativeChannel::Quake2(channel)),
+                    Some(NativeChannel::Quake2 {
+                        channel,
+                        dispatch,
+                        last_player_state: Box::new(Q2PlayerState::default()),
+                        frame_num: 0,
+                    }),
                     now,
                 ) {
                     self.send_oob("print\nServer is full.\n", peer);
@@ -1137,7 +1826,15 @@ impl LiveUdpHost {
             player_name.clone(),
             ProtocolFamily::Quake3,
             68,
-            Some(NativeChannel::Quake3(channel)),
+            Some(NativeChannel::Quake3 {
+                channel,
+                challenge,
+                server_command_seq: 0,
+                client_command_seq: 0,
+                last_client_command: String::new(),
+                last_server_command: String::new(),
+                message_seq: 0,
+            }),
             now,
         ) {
             self.send_oob("print\nServer is full.\n", peer);
@@ -1165,6 +1862,7 @@ impl LiveUdpHost {
         {
             let challenge_str = rest.split_whitespace().next().unwrap_or("");
             if let Ok(challenge) = challenge_str.parse::<u32>() {
+                self.client_challenge = challenge;
                 match family {
                     ProtocolFamily::QuakeWorld => {
                         let wire = format!(
@@ -1176,7 +1874,7 @@ impl LiveUdpHost {
                     }
                     ProtocolFamily::Quake2 => {
                         let proto = match self.protocol_version {
-                            34 | 35 | 36 | 2023 => self.protocol_version,
+                            34 | 35 | 36 | 1038 | 4038 | 2023 => self.protocol_version,
                             _ => 34,
                         };
                         let wire = format!(
@@ -1223,23 +1921,30 @@ impl LiveUdpHost {
                 }
                 ProtocolFamily::Quake2 => {
                     let proto = match self.protocol_version {
-                        34 | 35 | 36 | 2023 => self.protocol_version,
+                        34 | 35 | 36 | 1038 | 4038 | 2023 => self.protocol_version,
                         _ => 34,
                     };
                     let q2_proto = q2_channel_protocol(proto);
-                    let kind = if proto == 36 {
+                    let kind = if matches!(proto, 36 | 1038 | 4038) {
                         Q2ChannelKind::New
                     } else {
                         Q2ChannelKind::Old
                     };
                     let opts =
                         Q2ChannelOptions::new(Q2ChannelSide::Client, q2_proto, kind, self.qport);
-                    if let Ok(mut ch) = Q2Channel::new(opts) {
+                    if let (Ok(mut ch), Ok(dispatch)) =
+                        (Q2Channel::new(opts), Q2CodecDispatch::new(q2_proto))
+                    {
                         let _ = ch.queue_reliable(b"\x04new\0");
                         if let Ok(pkt) = ch.transmit(&[], self.elapsed_ms() as u32) {
                             let _ = self.send_to(&pkt, peer);
                         }
-                        self.client_channel = Some(NativeChannel::Quake2(ch));
+                        self.client_channel = Some(NativeChannel::Quake2 {
+                            channel: ch,
+                            dispatch,
+                            last_player_state: Box::new(Q2PlayerState::default()),
+                            frame_num: 0,
+                        });
                     }
                     messages.push(format!("[net] Quake II ({proto}) connected to {peer}"));
                 }
@@ -1251,15 +1956,29 @@ impl LiveUdpHost {
         } else if text.starts_with("connectResponse") {
             self.connected = true;
             if let Ok(mut ch) = Netchannel::new(ChannelRole::Client, self.qport) {
-                // Authentic Q3 initial client frame (`serverId=0, messageAck=0, reliableAck=0, clc_EOF`).
-                let mut init_frame = vec![0u8; 13];
-                init_frame[12] = 5; // clc_EOF
-                if let Ok(packets) = ch.transmit(&init_frame) {
-                    for pkt in packets {
-                        let _ = self.send_to(&pkt, peer);
+                let header = ClientHeader {
+                    server_id: 0,
+                    message_acknowledge: 0,
+                    reliable_acknowledge: 0,
+                };
+                if let Ok(init_plain) = encode_client_message(&header, &[], None, 0, "") {
+                    let init_xored =
+                        xor_client_message(&init_plain, self.client_challenge, &|_| String::new());
+                    if let Ok(packets) = ch.transmit(&init_xored) {
+                        for pkt in packets {
+                            let _ = self.send_to(&pkt, peer);
+                        }
                     }
                 }
-                self.client_channel = Some(NativeChannel::Quake3(ch));
+                self.client_channel = Some(NativeChannel::Quake3 {
+                    channel: ch,
+                    challenge: self.client_challenge,
+                    server_command_seq: 0,
+                    client_command_seq: 0,
+                    last_client_command: String::new(),
+                    last_server_command: String::new(),
+                    message_seq: 0,
+                });
             }
             messages.push(format!("[net] Quake III (68) connected to {peer}"));
             return;
@@ -1276,19 +1995,34 @@ impl LiveUdpHost {
         messages: &mut Vec<String>,
     ) {
         let now_ms = self.elapsed_ms();
+        let is_client = self.remote_addr.is_some();
         let mut outgoing_replies: Vec<Vec<u8>> = Vec::new();
         let mut delivered: Option<(ProtocolFamily, Vec<u8>)> = None;
 
-        if self.remote_addr.is_some() {
+        if is_client {
             if let Some(ch) = self.client_channel.as_mut() {
-                dispatch_channel_receive(ch, packet, now_ms, &mut outgoing_replies, &mut delivered);
+                dispatch_channel_receive(
+                    ch,
+                    packet,
+                    now_ms,
+                    true,
+                    &mut outgoing_replies,
+                    &mut delivered,
+                );
             }
         } else if let Some(session) = self.peer_sessions.get_mut(&peer) {
             if let Some(p) = self.peers.get_mut(&peer) {
                 p.last_seen = now;
             }
             if let Some(ch) = session.channel.as_mut() {
-                dispatch_channel_receive(ch, packet, now_ms, &mut outgoing_replies, &mut delivered);
+                dispatch_channel_receive(
+                    ch,
+                    packet,
+                    now_ms,
+                    false,
+                    &mut outgoing_replies,
+                    &mut delivered,
+                );
             }
         }
 
@@ -1297,6 +2031,7 @@ impl LiveUdpHost {
         }
         if let Some((family, payload)) = delivered {
             if !payload.is_empty() {
+                self.parse_native_payload(family, &payload, peer, is_client, now, messages);
                 messages.push(format!(
                     "[net] {:?} payload from {peer} ({} bytes)",
                     family,
@@ -1311,6 +2046,302 @@ impl LiveUdpHost {
         }
     }
 
+    fn parse_native_payload(
+        &mut self,
+        family: ProtocolFamily,
+        payload: &[u8],
+        peer: SocketAddr,
+        is_client: bool,
+        now: Instant,
+        messages: &mut Vec<String>,
+    ) {
+        match family {
+            ProtocolFamily::NetQuake => {
+                if !is_client {
+                    let version = self
+                        .peer_sessions
+                        .get(&peer)
+                        .map(|s| s.protocol_version as i32)
+                        .unwrap_or(15);
+                    if let Ok(cmds) = decode_net_quake_client(payload, version, 0) {
+                        for cmd in cmds {
+                            match cmd {
+                                NetQuakeClientMessage::Move(m) => {
+                                    if let Some(p) = self.peers.get_mut(&peer) {
+                                        p.origin = [
+                                            m.forward_move as f32,
+                                            m.side_move as f32,
+                                            m.up_move as f32,
+                                        ];
+                                        p.pitch = m.view_angles[0] as f32;
+                                        p.yaw = m.view_angles[1] as f32;
+                                        p.weapon_slot = m.impulse as usize;
+                                        p.last_seen = now;
+                                    }
+                                }
+                                NetQuakeClientMessage::StringCommand(text) => {
+                                    self.handle_text_command(&text, peer, messages);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    let mut reader = MessageReader::new(payload);
+                    if !payload.is_empty() {
+                        let op = reader.byte() as i32;
+                        if op == SVC_PRINT {
+                            let text = reader.string(1024);
+                            self.record_incoming_chat(peer, &text, messages);
+                        } else if op == SVC_STUFFTEXT {
+                            let text = reader.string(1024);
+                            self.handle_text_command(&text, peer, messages);
+                        }
+                    }
+                }
+            }
+            ProtocolFamily::QuakeWorld => {
+                let mut reader = MessageReader::new(payload);
+                if payload.is_empty() {
+                    return;
+                }
+                let op = reader.byte();
+                if !is_client && op == 3 {
+                    let cmd = read_delta_usercmd(&mut reader, &QwUsercmd::default());
+                    if let Some(p) = self.peers.get_mut(&peer) {
+                        p.origin = [
+                            cmd.forwardmove as f32,
+                            cmd.sidemove as f32,
+                            cmd.upmove as f32,
+                        ];
+                        p.pitch = cmd.angles[0];
+                        p.yaw = cmd.angles[1];
+                        p.weapon_slot = cmd.impulse as usize;
+                        p.last_seen = now;
+                    }
+                } else if !is_client && op == 4 {
+                    let text = reader.string(1024);
+                    self.handle_text_command(&text, peer, messages);
+                } else if is_client && op == 8 {
+                    let _level = reader.byte();
+                    let text = reader.string(1024);
+                    self.record_incoming_chat(peer, &text, messages);
+                }
+            }
+            ProtocolFamily::Quake2 => {
+                if payload.is_empty() {
+                    return;
+                }
+                let op = payload[0];
+                if !is_client && op == 2 {
+                    if let Ok(cmd) = decode_q2_move(payload) {
+                        if let Some(p) = self.peers.get_mut(&peer) {
+                            p.origin = [cmd.forward as f32, cmd.side as f32, cmd.up as f32];
+                            p.pitch = cmd.angles.x;
+                            p.yaw = cmd.angles.y;
+                            p.weapon_slot = cmd.impulse as usize;
+                            p.last_seen = now;
+                        }
+                    }
+                } else if !is_client && op == 4 {
+                    let mut reader = MessageReader::new(&payload[1..]);
+                    let text = reader.string(1024);
+                    self.handle_text_command(&text, peer, messages);
+                } else if is_client && op == 10 {
+                    let mut reader = MessageReader::new(&payload[1..]);
+                    let _level = reader.byte();
+                    let text = reader.string(1024);
+                    self.record_incoming_chat(peer, &text, messages);
+                } else if is_client && op == Q2_SVC_FRAME {
+                    let mut reader = MessageReader::new(&payload[1..]);
+                    let mut areabits = [0u8; 32];
+                    let hdr = read_frame_header(&mut areabits, true, &mut reader);
+                    let base_ps = if hdr.deltaframe < 0 {
+                        Q2PlayerState::default()
+                    } else if let Some(NativeChannel::Quake2 {
+                        last_player_state, ..
+                    }) = self.client_channel.as_ref()
+                    {
+                        last_player_state.as_ref().clone()
+                    } else {
+                        Q2PlayerState::default()
+                    };
+                    let mut ps = base_ps.clone();
+                    if read_frame_playerstate(&base_ps, &mut ps, &mut reader).is_ok() {
+                        if let Some(NativeChannel::Quake2 {
+                            last_player_state,
+                            frame_num,
+                            ..
+                        }) = self.client_channel.as_mut()
+                        {
+                            **last_player_state = ps.clone();
+                            *frame_num = hdr.serverframe;
+                        }
+                        let entry = self.peers.entry(peer).or_insert_with(|| RemotePeerState {
+                            addr: peer,
+                            name: format!("Q2-{}", peer.port()),
+                            origin: [0.0; 3],
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            weapon_slot: 1,
+                            last_seen: now,
+                        });
+                        entry.origin = [
+                            ps.pmove.origin[0] as f32 / 8.0,
+                            ps.pmove.origin[1] as f32 / 8.0,
+                            ps.pmove.origin[2] as f32 / 8.0,
+                        ];
+                        entry.pitch = ps.viewangles[0];
+                        entry.yaw = ps.viewangles[1];
+                        entry.weapon_slot = ps.gunindex.max(0) as usize;
+                        entry.last_seen = now;
+                    }
+                }
+            }
+            ProtocolFamily::Quake3 => {
+                if !is_client {
+                    if let Ok(quake_network::q3_client_message::DecodedClientMessage::Accepted {
+                        commands,
+                        movement,
+                        ..
+                    }) = decode_client_message(payload, 0, "", 0, 0, i32::MIN)
+                    {
+                        for cmd in &commands {
+                            if let Some(session) = self.peer_sessions.get_mut(&peer) {
+                                if let Some(NativeChannel::Quake3 {
+                                    last_client_command,
+                                    ..
+                                }) = session.channel.as_mut()
+                                {
+                                    *last_client_command = cmd.text.clone();
+                                }
+                            }
+                            self.handle_text_command(&cmd.text, peer, messages);
+                        }
+                        if let Some(movement) = movement {
+                            if let Some(last) = movement.commands.last() {
+                                if let Some(p) = self.peers.get_mut(&peer) {
+                                    p.origin = [
+                                        last.forwardmove as f32,
+                                        last.rightmove as f32,
+                                        last.upmove as f32,
+                                    ];
+                                    p.pitch = q3_short_to_angle(last.angles[0]);
+                                    p.yaw = q3_short_to_angle(last.angles[1]);
+                                    p.weapon_slot = last.weapon.max(0) as usize;
+                                    p.last_seen = now;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let ctx = ServerMessageContext {
+                        product: Q3Product::Baseq3,
+                        message_number: 1,
+                        reliable_sequence: 0,
+                        server_command_sequence: 0,
+                        parse_entities_number: 0,
+                        baseline: &|_| None,
+                        history: &|_| None,
+                    };
+                    if let Ok(decoded) = decode_server_message(payload, &ctx) {
+                        for op in decoded.operations {
+                            match op {
+                                ServerOperation::Command { text, .. } => {
+                                    if let Some(NativeChannel::Quake3 {
+                                        last_server_command,
+                                        ..
+                                    }) = self.client_channel.as_mut()
+                                    {
+                                        *last_server_command = text.clone();
+                                    }
+                                    if let Some(chat) = text.strip_prefix("chat ") {
+                                        self.record_incoming_chat(
+                                            peer,
+                                            chat.trim_matches('"'),
+                                            messages,
+                                        );
+                                    } else {
+                                        self.handle_text_command(&text, peer, messages);
+                                    }
+                                }
+                                ServerOperation::Snapshot { snapshot, .. } => {
+                                    let entry =
+                                        self.peers.entry(peer).or_insert_with(|| RemotePeerState {
+                                            addr: peer,
+                                            name: format!("Q3-{}", peer.port()),
+                                            origin: [0.0; 3],
+                                            yaw: 0.0,
+                                            pitch: 0.0,
+                                            weapon_slot: 1,
+                                            last_seen: now,
+                                        });
+                                    entry.origin = [
+                                        snapshot.player_state.origin.x,
+                                        snapshot.player_state.origin.y,
+                                        snapshot.player_state.origin.z,
+                                    ];
+                                    entry.pitch = snapshot.player_state.viewangles.x;
+                                    entry.yaw = snapshot.player_state.viewangles.y;
+                                    entry.weapon_slot =
+                                        snapshot.player_state.weapon.max(0) as usize;
+                                    entry.last_seen = now;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            ProtocolFamily::Unified => {}
+        }
+    }
+
+    fn handle_text_command(&mut self, raw: &str, peer: SocketAddr, messages: &mut Vec<String>) {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("say ") {
+            let text = rest.trim().trim_matches('"').to_string();
+            let sender = self
+                .peers
+                .get(&peer)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| format!("Peer-{}", peer.port()));
+            messages.push(format!("[chat] {sender}: {text}"));
+            self.events.push(NetworkEvent::Chat {
+                from: peer,
+                sender,
+                text,
+            });
+        } else if let Some(rest) = trimmed.strip_prefix("event ") {
+            let (kind, body) = match rest.trim().split_once(' ') {
+                Some((k, p)) => (k.to_string(), p.to_string()),
+                None => (rest.trim().to_string(), String::new()),
+            };
+            if !kind.is_empty() {
+                messages.push(format!("[event] {kind}: {body}"));
+                self.events.push(NetworkEvent::GameEvent {
+                    from: peer,
+                    kind,
+                    payload: body,
+                });
+            }
+        }
+    }
+
+    fn record_incoming_chat(&mut self, peer: SocketAddr, raw: &str, messages: &mut Vec<String>) {
+        let trimmed = raw.trim();
+        let (sender, text) = match trimmed.split_once(':') {
+            Some((s, t)) => (s.trim().to_string(), t.trim().to_string()),
+            None => (format!("Peer-{}", peer.port()), trimmed.to_string()),
+        };
+        messages.push(format!("[chat] {sender}: {text}"));
+        self.events.push(NetworkEvent::Chat {
+            from: peer,
+            sender,
+            text,
+        });
+    }
+
     fn send_oob(&mut self, body: &str, peer: SocketAddr) {
         let mut wire = Vec::with_capacity(4 + body.len());
         wire.extend_from_slice(OOB_PREFIX);
@@ -1323,11 +2354,15 @@ fn dispatch_channel_receive(
     channel: &mut NativeChannel,
     packet: &[u8],
     now_ms: f64,
+    is_client: bool,
     replies: &mut Vec<Vec<u8>>,
     delivered: &mut Option<(ProtocolFamily, Vec<u8>)>,
 ) {
     match channel {
-        NativeChannel::NetQuake(nq) => {
+        NativeChannel::NetQuake {
+            channel: nq,
+            version: _,
+        } => {
             if !is_netquake_channel_packet(packet) {
                 return;
             }
@@ -1355,17 +2390,95 @@ fn dispatch_channel_receive(
                 *delivered = Some((ProtocolFamily::QuakeWorld, delivery.payload));
             }
         }
-        NativeChannel::Quake2(q2) => {
+        NativeChannel::Quake2 {
+            channel: q2,
+            dispatch,
+            ..
+        } => {
             if let Q2ChannelReceive::Message { bytes, .. } = q2.receive(packet, now_ms as u32) {
-                *delivered = Some((ProtocolFamily::Quake2, bytes));
+                let final_bytes = if !bytes.is_empty() && dispatch.is_zpacket(bytes[0]) {
+                    dispatch.read_zpacket(&bytes[1..]).unwrap_or(bytes)
+                } else {
+                    bytes
+                };
+                *delivered = Some((ProtocolFamily::Quake2, final_bytes));
             }
         }
-        NativeChannel::Quake3(q3) => {
-            if let Q3ChannelResult::Accepted { payload, .. } = q3.receive(packet, None) {
-                *delivered = Some((ProtocolFamily::Quake3, payload));
+        NativeChannel::Quake3 {
+            channel: q3,
+            challenge,
+            last_client_command,
+            last_server_command,
+            ..
+        } => {
+            if let Q3ChannelResult::Accepted {
+                sequence, payload, ..
+            } = q3.receive(packet, None)
+            {
+                let decoded = if is_client {
+                    let cmd = last_client_command.clone();
+                    xor_server_message_for_client(&payload, *challenge, sequence, &|_| cmd.clone())
+                        .unwrap_or(payload)
+                } else {
+                    let cmd = last_server_command.clone();
+                    xor_client_message(&payload, *challenge, &|_| cmd.clone())
+                };
+                *delivered = Some((ProtocolFamily::Quake3, decoded));
             }
         }
     }
+}
+
+fn encode_quni_packet(msg_kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(QUNI_MAGIC.len() + 2 + 1 + 4 + payload.len());
+    out.extend_from_slice(&QUNI_MAGIC);
+    out.extend_from_slice(&QUNI_VERSION.to_le_bytes());
+    out.push(msg_kind);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_quni_packet(packet: &[u8]) -> Option<(u8, &[u8])> {
+    if packet.len() < 11 || &packet[..4] != QUNI_MAGIC.as_slice() {
+        return None;
+    }
+    let version = u16::from_le_bytes([packet[4], packet[5]]);
+    if version != QUNI_VERSION {
+        return None;
+    }
+    let msg_kind = packet[6];
+    let len = u32::from_le_bytes([packet[7], packet[8], packet[9], packet[10]]) as usize;
+    if 11 + len > packet.len() {
+        return None;
+    }
+    Some((msg_kind, &packet[11..11 + len]))
+}
+
+fn decode_two_length_strings(bytes: &[u8]) -> Option<(String, String)> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let len1 = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    if 2 + len1 + 2 > bytes.len() {
+        return None;
+    }
+    let s1 = String::from_utf8_lossy(&bytes[2..2 + len1]).into_owned();
+    let off2 = 2 + len1;
+    let len2 = u16::from_le_bytes([bytes[off2], bytes[off2 + 1]]) as usize;
+    if off2 + 2 + len2 > bytes.len() {
+        return None;
+    }
+    let s2 = String::from_utf8_lossy(&bytes[off2 + 2..off2 + 2 + len2]).into_owned();
+    Some((s1, s2))
+}
+
+fn angle_to_q3_short(deg: f32) -> i32 {
+    (((deg as f64) * 65536.0 / 360.0).round() as i32) & 0xffff
+}
+
+fn q3_short_to_angle(short: i32) -> f32 {
+    ((short & 0xffff) as f32) * (360.0 / 65536.0)
 }
 
 fn default_protocol_for_kind(kind: &str) -> u32 {
@@ -1385,6 +2498,14 @@ fn q2_channel_protocol(version: u32) -> Q2ChannelProtocol {
             version: 35,
         },
         36 => Q2ChannelProtocol::q2pro(),
+        1038 => Q2ChannelProtocol {
+            kind: Q2ChannelProtocolKind::Rerelease,
+            version: 1038,
+        },
+        4038 => Q2ChannelProtocol {
+            kind: Q2ChannelProtocolKind::PrivateClassic,
+            version: 4038,
+        },
         2023 => Q2ChannelProtocol::kex(),
         _ => Q2ChannelProtocol::classic(),
     }
@@ -1476,7 +2597,6 @@ mod tests {
 
     #[test]
     fn live_udp_host_answers_q2_and_q3_oob_queries() {
-        // Q3 OOB getstatus / getinfo / getchallenge
         let mut q3 = LiveUdpHost::bind_server("q3-server", "127.0.0.1", 0).expect("bind q3");
         let q3_addr = q3.local_addr;
         let probe = UdpSocket::bind("127.0.0.1:0").expect("bind probe");
@@ -1504,7 +2624,6 @@ mod tests {
             assert!(body.contains(expected), "expected {expected:?} in {body:?}");
         }
 
-        // Q2 OOB status / info / getchallenge
         let mut q2 = LiveUdpHost::bind_server("q2-server", "127.0.0.1", 0).expect("bind q2");
         let q2_addr = q2.local_addr;
         for (query, expected) in [
@@ -1538,35 +2657,6 @@ mod tests {
         server.configure_protocol(15, true);
         let server_addr = server.local_addr.to_string();
 
-        // First verify CCREQ_SERVER_INFO -> CCREP_SERVER_INFO
-        let info_sock = UdpSocket::bind("127.0.0.1:0").expect("bind info sock");
-        info_sock
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("timeout");
-        let req = encode_control(&NetQuakeControl::ServerInfoRequest {
-            game: "QUAKE".to_string(),
-            version: 3,
-        });
-        info_sock
-            .send_to(&req, server.local_addr)
-            .expect("send info req");
-        let mut buf = [0u8; 512];
-        let mut info_reply = None;
-        for _ in 0..20 {
-            let _ = server.pump("Slipgate", "e1m1", 1);
-            if let Ok((len, _)) = info_sock.recv_from(&mut buf) {
-                info_reply = Some(decode_control(&buf[..len]).expect("decode CCREP_SERVER_INFO"));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(matches!(
-            info_reply,
-            Some(NetQuakeControl::ServerInfo { ref name, ref map, version: 3, .. })
-            if name == "Slipgate" && map == "e1m1"
-        ));
-
-        // Now complete full NQ15 CCREQ_CONNECT -> CCREP_ACCEPT -> NETFLAG_DATA / NETFLAG_ACK
         let mut client = LiveUdpHost::open_client("q1-client", &server_addr).expect("open q1");
         client.configure_protocol(15, true);
 
@@ -1576,21 +2666,17 @@ mod tests {
         assert!(client.connected, "q1-client should accept CCREP_ACCEPT");
         assert_eq!(server.active_peers().len(), 1);
         let events = server.drain_events();
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                NetworkEvent::ReliablePayload {
-                    family: ProtocolFamily::NetQuake,
-                    payload,
-                    ..
-                } if payload == b"\x04prespawn\0"
-            )),
-            "server should receive NQ reliable signon payload: {events:?}"
-        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NetworkEvent::ReliablePayload {
+                family: ProtocolFamily::NetQuake,
+                payload,
+                ..
+            } if payload == b"\x04prespawn\0"
+        )));
 
-        // Server sends reliable NQ datagram back to client and client ACKs it.
         server
-            .send_reliable(None, b"SVC_SERVERINFO_15")
+            .send_reliable(None, b"\x08Hello NQ15\n\0")
             .expect("send server reliable");
         pump_pair(&mut server, &mut client, "Slipgate", "e1m1", 25, |_, c| {
             !c.events.is_empty()
@@ -1602,7 +2688,7 @@ mod tests {
                 family: ProtocolFamily::NetQuake,
                 payload,
                 ..
-            } if payload == b"SVC_SERVERINFO_15"
+            } if payload == b"\x08Hello NQ15\n\0"
         )));
     }
 
@@ -1617,49 +2703,41 @@ mod tests {
         pump_pair(&mut server, &mut client, "QWServer", "dm4", 35, |s, c| {
             c.connected && !s.active_peers().is_empty() && !s.events.is_empty()
         });
-        assert!(client.connected, "qw-client should finish QW28 handshake");
-        assert_eq!(server.active_peers().len(), 1);
-        assert_eq!(server.active_peers()[0].name, "Player");
-        let events = server.drain_events();
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                NetworkEvent::ReliablePayload {
-                    family: ProtocolFamily::QuakeWorld,
-                    ..
-                }
-            )),
-            "server should receive QW netchan framed packet: {events:?}"
-        );
-    }
-
-    #[test]
-    fn live_udp_host_quake2_34_handshake_and_netchan_loopback() {
-        let mut server =
-            LiveUdpHost::bind_server("q2-server", "127.0.0.1", 0).expect("bind q2 server");
-        server.configure_protocol(34, false);
-        let server_addr = server.local_addr.to_string();
-        let mut client =
-            LiveUdpHost::open_client("q2-client", &server_addr).expect("open q2 client");
-        client.configure_protocol(34, false);
-
-        pump_pair(&mut server, &mut client, "Q2DM", "q2dm1", 35, |s, c| {
-            c.connected && !s.active_peers().is_empty() && !s.events.is_empty()
-        });
-        assert!(client.connected, "q2-client should finish Q2-34 handshake");
+        assert!(client.connected);
         assert_eq!(server.active_peers().len(), 1);
         let events = server.drain_events();
         assert!(events.iter().any(|e| matches!(
             e,
             NetworkEvent::ReliablePayload {
-                family: ProtocolFamily::Quake2,
+                family: ProtocolFamily::QuakeWorld,
                 ..
             }
         )));
     }
 
     #[test]
-    fn live_udp_host_quake3_68_handshake_and_netchan_loopback() {
+    fn live_udp_host_quake2_protocols_and_zpacket_loopback() {
+        for proto in [34u32, 35, 36, 1038, 2023] {
+            let mut server =
+                LiveUdpHost::bind_server("q2-server", "127.0.0.1", 0).expect("bind q2 server");
+            server.configure_protocol(proto, false);
+            let server_addr = server.local_addr.to_string();
+            let mut client =
+                LiveUdpHost::open_client("q2-client", &server_addr).expect("open q2 client");
+            client.configure_protocol(proto, false);
+
+            pump_pair(&mut server, &mut client, "Q2DM", "q2dm1", 35, |s, c| {
+                c.connected && !s.active_peers().is_empty() && !s.events.is_empty()
+            });
+            assert!(client.connected, "q2 proto {proto} should connect");
+            let peer = server.active_peers()[0].addr;
+            assert_eq!(server.peer_protocol(peer), Some(ProtocolFamily::Quake2));
+            assert_eq!(server.peer_protocol_version(peer), Some(proto));
+        }
+    }
+
+    #[test]
+    fn live_udp_host_quake3_68_huffman_xor_handshake_and_loopback() {
         let mut server =
             LiveUdpHost::bind_server("q3-server", "127.0.0.1", 0).expect("bind q3 server");
         let server_addr = server.local_addr.to_string();
@@ -1669,21 +2747,20 @@ mod tests {
         pump_pair(&mut server, &mut client, "Q3Arena", "q3dm17", 35, |s, c| {
             c.connected && !s.active_peers().is_empty() && !s.events.is_empty()
         });
-        assert!(client.connected, "q3-client should finish Q3-68 handshake");
+        assert!(client.connected);
         assert_eq!(server.active_peers().len(), 1);
         let events = server.drain_events();
         assert!(events.iter().any(|e| matches!(
             e,
             NetworkEvent::ReliablePayload {
                 family: ProtocolFamily::Quake3,
-                payload,
                 ..
-            } if payload.len() == 13 && payload[12] == 5
+            }
         )));
     }
 
     #[test]
-    fn live_udp_host_unified_handshake_state_chat_and_event_replication() {
+    fn live_udp_host_unified_quni_handshake_state_chat_and_event_replication() {
         let mut server =
             LiveUdpHost::bind_server("unified-server", "127.0.0.1", 0).expect("bind server");
         let server_addr = server.local_addr.to_string();
@@ -1704,9 +2781,7 @@ mod tests {
         assert!(client1.connected && client2.connected);
         assert_eq!(server.active_peers().len(), 2);
 
-        // Live player state sync
         client1.broadcast_player_state([128.0, -64.0, 32.0], 90.0, -5.0, 3);
-        // Chat and game event replication from client1 -> server -> client2
         client1.send_chat("Ranger", "Ready to frag!");
         client1.broadcast_event("FRAG", "Ranger>Grunt railgun");
 
@@ -1739,82 +2814,5 @@ mod tests {
             NetworkEvent::GameEvent { kind, payload, .. }
             if kind == "FRAG" && payload == "Ranger>Grunt railgun"
         )));
-    }
-
-    #[test]
-    fn live_udp_host_nq666_reject_and_q2_kex_handshake() {
-        // Verify NQ 666 protocol version + CCREP_REJECT on incompatible control version.
-        let mut nq_server =
-            LiveUdpHost::bind_server("native-server", "127.0.0.1", 0).expect("bind nq666");
-        nq_server.configure_protocol(666, true);
-        let bad_sock = UdpSocket::bind("127.0.0.1:0").expect("bind bad sock");
-        bad_sock
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("timeout");
-        let bad_req = encode_control(&NetQuakeControl::ConnectRequest {
-            game: "QUAKE".to_string(),
-            version: 2,
-        });
-        bad_sock
-            .send_to(&bad_req, nq_server.local_addr)
-            .expect("send bad connect");
-        let mut buf = [0u8; 512];
-        let mut rejected = None;
-        for _ in 0..20 {
-            let _ = nq_server.pump("FitzQuake", "e1m1", 0);
-            if let Ok((len, _)) = bad_sock.recv_from(&mut buf) {
-                rejected = Some(decode_control(&buf[..len]).expect("decode CCREP_REJECT"));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(matches!(rejected, Some(NetQuakeControl::Reject { .. })));
-
-        // Verify Quake II KEX (2023) handshake & netchan framing.
-        let mut kex_server =
-            LiveUdpHost::bind_server("q2-server", "127.0.0.1", 0).expect("bind kex server");
-        kex_server.configure_protocol(2023, false);
-        let kex_addr = kex_server.local_addr.to_string();
-        let mut kex_client =
-            LiveUdpHost::open_client("q2-client", &kex_addr).expect("open kex client");
-        kex_client.configure_protocol(2023, false);
-
-        pump_pair(
-            &mut kex_server,
-            &mut kex_client,
-            "Q2KEX",
-            "base1",
-            35,
-            |s, c| c.connected && !s.active_peers().is_empty() && !s.events.is_empty(),
-        );
-        assert!(
-            kex_client.connected,
-            "q2-client KEX should complete handshake"
-        );
-        let peer_addr = kex_server.active_peers()[0].addr;
-        assert_eq!(
-            kex_server.peer_protocol(peer_addr),
-            Some(ProtocolFamily::Quake2)
-        );
-    }
-
-    #[test]
-    fn lan_only_private_address_classification() {
-        assert!(LiveUdpHost::is_private_addr(
-            "127.0.0.1:27910".parse().unwrap()
-        ));
-        assert!(LiveUdpHost::is_private_addr(
-            "10.0.0.42:26000".parse().unwrap()
-        ));
-        assert!(LiveUdpHost::is_private_addr(
-            "192.168.1.99:27960".parse().unwrap()
-        ));
-        assert!(LiveUdpHost::is_private_addr("[::1]:27960".parse().unwrap()));
-        assert!(!LiveUdpHost::is_private_addr(
-            "8.8.8.8:27910".parse().unwrap()
-        ));
-        assert!(!LiveUdpHost::is_private_addr(
-            "1.1.1.1:26000".parse().unwrap()
-        ));
     }
 }

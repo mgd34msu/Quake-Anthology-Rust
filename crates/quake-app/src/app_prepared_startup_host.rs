@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_prepared_startup_host; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Prepared-startup live-load host.
 //! Port of the live legs of `src/app/bootstrap/prepared-startup.ts`

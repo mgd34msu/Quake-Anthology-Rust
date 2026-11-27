@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_weapon_hud_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Weapon HUD asset live layer.
 //! Port of `src/app/bootstrap/weapon-hud.ts` (`ApplicationWeaponHudAssets`):
