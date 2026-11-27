@@ -1962,23 +1962,24 @@ where
             FastQvmOp::BlockCopy(count) => {
                 let src_raw = pop!();
                 let dst_raw = pop!();
-                if src_raw < 0
-                    || dst_raw < 0
-                    || (src_raw as usize).saturating_add(count as usize) > mask
-                    || (dst_raw as usize).saturating_add(count as usize) > mask
+                let word_bytes = ((count >> 2) << 2) as usize;
+                let from = (src_raw as u32 as usize) & mask;
+                let to = (dst_raw as u32 as usize) & mask;
+                let mem_len = mask.saturating_add(1).min(mem.len());
+                if from.saturating_add(word_bytes) > mem_len
+                    || to.saturating_add(word_bytes) > mem_len
                 {
                     break Err("OP_BLOCK_COPY out of range".to_string());
                 }
-                let word_bytes = ((count >> 2) << 2) as usize;
-                let from = (src_raw as usize) & mask & !3;
-                let to = (dst_raw as usize) & mask & !3;
-                if to > from && to < from + word_bytes {
-                    for off in (0..word_bytes).step_by(4).rev() {
-                        let w = read_w!(from + off);
-                        write_w!(to + off, w);
-                    }
-                } else {
-                    mem.copy_within(from..from + word_bytes, to);
+                // Forward 32-bit word copy matching `vm_x86.c:1018-1038` (`rep movsd`, DF=0).
+                for off in (0..word_bytes).step_by(4) {
+                    let word = [
+                        mem[from + off],
+                        mem[from + off + 1],
+                        mem[from + off + 2],
+                        mem[from + off + 3],
+                    ];
+                    mem[to + off..to + off + 4].copy_from_slice(&word);
                 }
             }
             FastQvmOp::Sex8 => {

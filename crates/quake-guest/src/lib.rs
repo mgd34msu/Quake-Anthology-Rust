@@ -21,6 +21,7 @@ pub mod abi_values;
 pub mod classic_combat_profile;
 pub mod classic_layout;
 pub mod classic_strings;
+pub mod concurrent_supervisor;
 pub mod cpuid;
 pub mod dll;
 pub mod elf;
@@ -233,6 +234,14 @@ pub use x86_decode::{ModRM, Prefixes, Segment, X86DecodeError, X86Decoder, X86Op
 pub use load_config::{parse_load_config, LoadConfig};
 pub use tls::{parse_tls, parse_tls_full, rva_to_offset, TlsInfo, TlsTemplate};
 
+pub use concurrent_supervisor::{
+    ConcurrentGuestRuntime, ConcurrentGuestSupervisor, FloorPlaneTraceHost, GuestHostEvent,
+    GuestLanguage, ModCompositionMode, OpenSpaceTraceHost, Q2CAbiGuestRuntime, Q2CAbiTickFn,
+    Q2GuestBackend, Q2SharedEdictC, Q2SharedHostImportC, Q3NativeGuestRuntime, Q3QvmGuestRuntime,
+    Q3SupervisorSyscallHost, QuakeCGuestRuntime, SharedEntity, SharedEntityTable, SharedTraceHost,
+    SharedTraceRequest, SharedTraceResult, SupervisorTickContext, SupervisorTickReport,
+    Q3_GAME_RUN_FRAME, Q3_SHARED_ENTITY_STRIDE,
+};
 pub use fast_vm::{
     execute_fast_qc, execute_fast_qvm, CompiledQcFunction, CompiledQcProgram, CompiledQvmProgram,
     FastQcOp, FastQcState, FastQvmOp, FastQvmState,

@@ -817,6 +817,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         &self.host
     }
 
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
+
     pub fn api_kind(&self) -> &str {
         &self.api_kind
     }
@@ -843,6 +847,10 @@ impl<H: QvmSyscallHost> QvmModule<H> {
 
     pub fn memory_bytes(&self) -> &[u8] {
         self.memory.bytes()
+    }
+
+    pub fn memory_mut(&mut self) -> &mut QvmMemory {
+        &mut self.memory
     }
 
     pub fn set_host_state(&mut self, state: Box<dyn QvmHostState>) {
@@ -2335,23 +2343,24 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                 FastQvmOp::BlockCopy(count) => {
                     let src_raw = pop!();
                     let dst_raw = pop!();
-                    if src_raw < 0
-                        || dst_raw < 0
-                        || (src_raw as usize).saturating_add(count as usize) > mask
-                        || (dst_raw as usize).saturating_add(count as usize) > mask
+                    let word_bytes = ((count >> 2) << 2) as usize;
+                    let from = (src_raw as u32 as usize) & mask;
+                    let to = (dst_raw as u32 as usize) & mask;
+                    let mem_len = mask.saturating_add(1).min(mem.len());
+                    if from.saturating_add(word_bytes) > mem_len
+                        || to.saturating_add(word_bytes) > mem_len
                     {
                         return Err("OP_BLOCK_COPY out of range".to_string());
                     }
-                    let word_bytes = ((count >> 2) << 2) as usize;
-                    let from = (src_raw as usize) & mask & !3;
-                    let to = (dst_raw as usize) & mask & !3;
-                    if to > from && to < from + word_bytes {
-                        for off in (0..word_bytes).step_by(4).rev() {
-                            let w = read_w!(from + off);
-                            write_w!(to + off, w);
-                        }
-                    } else {
-                        mem.copy_within(from..from + word_bytes, to);
+                    // Forward 32-bit word copy matching `vm_x86.c:1018-1038` (`rep movsd`, DF=0).
+                    for off in (0..word_bytes).step_by(4) {
+                        let word = [
+                            mem[from + off],
+                            mem[from + off + 1],
+                            mem[from + off + 2],
+                            mem[from + off + 3],
+                        ];
+                        mem[to + off..to + off + 4].copy_from_slice(&word);
                     }
                 }
                 FastQvmOp::Sex8 => {
@@ -3472,40 +3481,34 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         }
                         if copied_i > 0 {
                             let copied = copied_i as usize;
-                            if to > from && to < from + copied {
-                                for word in (0..copied).step_by(4).rev() {
-                                    let value = self.read_word(from + word)?;
-                                    self.write_word(to + word, value)?;
-                                }
-                            } else {
-                                for word in (0..copied).step_by(4) {
-                                    let value = self.read_word(from + word)?;
-                                    self.write_word(to + word, value)?;
-                                }
+                            // Descending 32-bit word copy matching `vm_interpreted.c:486-487`
+                            // (`for (i = count - 1; i >= 0; i--) dest[i] = src[i];`).
+                            for word in (0..copied).step_by(4).rev() {
+                                let value = self.read_word(from + word)?;
+                                self.write_word(to + word, value)?;
                             }
                         }
                         continue;
                     }
-                    if count < 0 || source < 0 || destination < 0 {
-                        return Err("OP_BLOCK_COPY out of range".to_string());
-                    }
-                    let mask = self.image.data_mask;
-                    if source as i64 + count as i64 > mask
-                        || destination as i64 + count as i64 > mask
-                    {
+                    if count < 0 {
                         return Err("OP_BLOCK_COPY out of range".to_string());
                     }
                     let word_bytes = ((count >> 2) << 2) as usize;
                     let from = self.mask(source);
                     let to = self.mask(destination);
-                    if to > from && to < from + word_bytes {
-                        for offset in (0..word_bytes).step_by(4).rev() {
-                            let value = self.read_word(from + offset)?;
-                            self.write_word(to + offset, value)?;
-                        }
-                    } else {
-                        let bytes = self.memory.bytes()[from..from + word_bytes].to_vec();
-                        self.memory.write_bytes(to, &bytes)?;
+                    let mem_len = (self.image.data_mask as usize)
+                        .saturating_add(1)
+                        .min(self.memory.bytes().len());
+                    if from.saturating_add(word_bytes) > mem_len
+                        || to.saturating_add(word_bytes) > mem_len
+                    {
+                        return Err("OP_BLOCK_COPY out of range".to_string());
+                    }
+                    // Forward 32-bit word copy matching `vm_x86.c:1018-1038` (`rep movsd`, DF=0).
+                    for offset in (0..word_bytes).step_by(4) {
+                        let bytes = &self.memory.bytes()[from + offset..from + offset + 4];
+                        let word = [bytes[0], bytes[1], bytes[2], bytes[3]];
+                        self.memory.write_bytes(to + offset, &word)?;
                     }
                 }
                 35..=37 => {
