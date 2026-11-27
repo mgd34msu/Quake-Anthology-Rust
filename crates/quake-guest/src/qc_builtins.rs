@@ -39,6 +39,9 @@ pub type QcHostHandler = Rc<dyn Fn(&mut QcMachine) -> Result<(), QcFault>>;
 /// merge).
 #[derive(Default)]
 pub struct QcBuiltinRegistry {
+    /// Host ABI kind (strictly isolates Classic NetQuake `#1..=#78` from
+    /// QuakeWorld and 2021 Quake Rerelease `#79..=#92`).
+    pub kind: QcHostKind,
     /// Bound numbered builtins.
     pub numbered: HashSet<i32>,
     /// Bound named builtins (none in the pure set; the host layer adds
@@ -54,6 +57,7 @@ pub struct QcBuiltinRegistry {
 impl std::fmt::Debug for QcBuiltinRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QcBuiltinRegistry")
+            .field("kind", &self.kind)
             .field("numbered", &self.numbered)
             .field("named", &self.named)
             .field("extensions", &self.extensions)
@@ -76,19 +80,29 @@ pub fn create_builtins(
     host_handlers: HashMap<String, QcHostHandler>,
 ) -> QcBuiltinRegistry {
     let mut numbered: HashSet<i32> = [
-        1, 6, 9, 10, 11, 12, 13, 26, 27, 28, 29, 30, 31, 36, 37, 38, 43, 51, 99,
+        1, 6, 9, 10, 11, 12, 13, 26, 27, 28, 29, 30, 31, 36, 37, 38, 43, 51,
     ]
     .into_iter()
     .collect();
     if random.is_some() {
         numbered.insert(7);
     }
-    if kind == QcHostKind::QuakeWorld {
-        numbered.insert(81);
-    } else {
-        // 2021 Quake Rerelease numbered builtins #79..#92 (quakespasm/Quake/pr_cmds.c).
-        for n in 79..=92 {
-            numbered.insert(n);
+    match kind {
+        QcHostKind::NetQuake => {
+            // Classic WinQuake `pr_cmds.c:1831-1933` strictly defines builtins
+            // `#1..=#78` (`pr_numbuiltins = 79`). Builtin numbers `>= 79` fault
+            // with `"Bad builtin call number"` (`WinQuake/pr_exec.c:629`).
+        }
+        QcHostKind::QuakeWorld => {
+            numbered.insert(81);
+            numbered.insert(99);
+        }
+        QcHostKind::Rerelease => {
+            // 2021 Quake Rerelease numbered builtins `#79..=#92` plus `#99` (`checkextension`).
+            for n in 79..=92 {
+                numbered.insert(n);
+            }
+            numbered.insert(99);
         }
     }
     if entity_hooks.is_some() {
@@ -117,6 +131,7 @@ pub fn create_builtins(
         }
     }
     QcBuiltinRegistry {
+        kind,
         numbered,
         named,
         random,
@@ -434,8 +449,17 @@ fn prepare_entities(machine: &mut QcMachine) {
     }
 }
 
+/// Classic WinQuake `pr_numbuiltins` (`WinQuake/pr_cmds.c:1933`): valid
+/// Classic NetQuake builtin indices are strictly `1..=78`.
+pub const CLASSIC_NETQUAKE_NUM_BUILTINS: i32 = 79;
+
 /// Dispatch a bound numbered builtin (`callBuiltin`).
 pub fn dispatch_numbered(machine: &mut QcMachine, number: i32) -> Result<(), QcFault> {
+    if machine.builtins().kind == QcHostKind::NetQuake
+        && !(1..CLASSIC_NETQUAKE_NUM_BUILTINS).contains(&number)
+    {
+        return Err(machine.fail("Bad builtin call number"));
+    }
     // Host-supplied handlers (`services.host`) dispatch by number before
     // the pure set; unbound numbers fall through to the unbound error.
     if let Some(handler) = machine.builtin_host_numbered(number) {
@@ -474,7 +498,7 @@ pub fn dispatch_numbered(machine: &mut QcMachine, number: i32) -> Result<(), QcF
         43 => abs_value(machine),
         47 => next(machine),
         51 => angles(machine),
-        // 2021 Quake Rerelease numbered builtins #79..#92 (quakespasm/Quake/pr_cmds.c:1839-1855)
+        // 2021 Quake Rerelease numbered builtins #79..#92.
         // Note: in QuakeWorld, #79=logfrag, #80=infokey, #81=stof, #82=multicast.
         79 => {
             // float() finaleFinished = #79
@@ -516,8 +540,9 @@ pub fn dispatch_numbered(machine: &mut QcMachine, number: i32) -> Result<(), QcF
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QcHostKind {
+    #[default]
     NetQuake,
     QuakeWorld,
     Rerelease,
@@ -575,7 +600,7 @@ pub const HOST_NUMBERS: &[(u32, &str)] = &[
     (78, "setspawnparms"),
 ];
 
-/// 2021 Quake Rerelease numbered builtins `#79..#92` (`quakespasm/Quake/pr_cmds.c:1839-1855`).
+/// 2021 Quake Rerelease numbered builtins `#79..=#92`.
 pub const RERELEASE_NUMBERED: &[(u32, &str)] = &[
     (79, "finaleFinished"),
     (80, "localsound"),

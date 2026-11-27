@@ -105,7 +105,6 @@ pub enum ChannelResult {
 /// Q3 `Netchannel`.
 pub struct Netchannel {
     role: ChannelRole,
-    #[allow(dead_code)]
     qport: u16,
     transmit_qport: u16,
     incoming: u32,
@@ -167,6 +166,11 @@ impl Netchannel {
         };
         channel.outgoing = 0;
         channel
+    }
+
+    /// Channel `qport` (`netchan_t.qport`) the channel was set up with.
+    pub fn qport(&self) -> u16 {
+        self.qport
     }
 
     pub fn set_transmit_qport(&mut self, qport: u16) {

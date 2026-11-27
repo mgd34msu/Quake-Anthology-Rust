@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_r1_codec;` to crates/quake-network/src/lib.rs (orchestrator step).
 //! R1Q2 wire codec.
 //! Port of `src/network/q2/codecs/r1q2.ts` (`createR1Context`):
 //! server-data with r1q2 version/hack, entity deltas with long-solid

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q2_frames; in crates/quake-network/src/lib.rs
 //! Q2 wire frames (`sv_ents.c` / `cl_ents.c` packet entity merge).
 //! Port of `src/network/q2/frames.ts` (`encodeQ2Frame`,
 //! `Q2FrameHistory`): the `writePacketEntities` merge dispatch

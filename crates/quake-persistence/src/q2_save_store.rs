@@ -40,7 +40,7 @@ pub fn slot_folder(root: &str, name: &str) -> String {
     format!("{}/{}", root.trim_end_matches('/'), name)
 }
 
-/// The subset of a slot's files that survive a wipe.
+/// The subset of a slot's files removed by a wipe.
 pub fn wiped_subset(names: &[String]) -> Vec<String> {
     names
         .iter()

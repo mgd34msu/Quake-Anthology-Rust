@@ -398,6 +398,84 @@ impl Drop for NativeQ2Library {
 // Q2 Rerelease (API 2023), and Q3 Arena (`dllEntry` / `vmMain`).
 // ===========================================================================
 
+/// Next rerelease `cvar_t::modified_count` ("changed each time the cvar is
+/// changed, but never zero", `rerelease/game.h:199`).
+pub fn next_modified_count(current: i32) -> i32 {
+    match current.wrapping_add(1) {
+        0 => 1,
+        next => next,
+    }
+}
+
+/// Guest gameplay module container formats recognised by header magic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestModuleFormat {
+    /// Quake / QuakeWorld `progs.dat` (`PROG_VERSION = 6`).
+    QuakeCProgs,
+    /// Quake III `.qvm` (`VM_MAGIC = 0x12721444` / `VM_MAGIC_VER2 = 0x12721445`).
+    Qvm,
+    /// PE32 (`MZ` + `PE\0\0`, optional-header magic `0x10b`).
+    Pe32,
+    /// PE32+ (`MZ` + `PE\0\0`, optional-header magic `0x20b`).
+    Pe64,
+    /// ELF `ELFCLASS32`.
+    Elf32,
+    /// ELF `ELFCLASS64`.
+    Elf64,
+    Unknown,
+}
+
+/// QuakeC `PROG_VERSION` (`quake/WinQuake/pr_comp.h`).
+pub const QUAKEC_PROG_VERSION: i32 = 6;
+/// Quake III `VM_MAGIC` (`quake-iii-arena/code/qcommon/qfiles.h`).
+pub const QVM_MAGIC: u32 = 0x1272_1444;
+/// Quake III `VM_MAGIC_VER2` (`ioq3` extension carrying a jump-table length).
+pub const QVM_MAGIC_VER2: u32 = 0x1272_1445;
+
+/// Classify a guest module by its header magic so `.so` (`\x7fELF`),
+/// Windows DLL (`MZ`), QVM, and QuakeC `progs.dat` artifacts dispatch to the
+/// right loader without guessing from file extensions.
+pub fn detect_guest_module_format(bytes: &[u8]) -> GuestModuleFormat {
+    let le_u32 = |at: usize| -> Option<u32> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let le_u16 = |at: usize| -> Option<u16> {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    if bytes.len() >= 5 && bytes[0..4] == ELF_MAGIC {
+        return match bytes[4] {
+            ELFCLASS32 => GuestModuleFormat::Elf32,
+            ELFCLASS64 => GuestModuleFormat::Elf64,
+            _ => GuestModuleFormat::Unknown,
+        };
+    }
+    if bytes.len() >= 2 && bytes[0] == b'M' && bytes[1] == b'Z' {
+        let Some(pe) = le_u32(0x3c).map(|v| v as usize) else {
+            return GuestModuleFormat::Unknown;
+        };
+        if le_u32(pe) != Some(0x0000_4550) {
+            return GuestModuleFormat::Unknown;
+        }
+        return match le_u16(pe + 24) {
+            Some(0x10b) => GuestModuleFormat::Pe32,
+            Some(0x20b) => GuestModuleFormat::Pe64,
+            _ => GuestModuleFormat::Unknown,
+        };
+    }
+    match le_u32(0) {
+        Some(QVM_MAGIC) | Some(QVM_MAGIC_VER2) => return GuestModuleFormat::Qvm,
+        Some(v) if v as i32 == QUAKEC_PROG_VERSION && bytes.len() >= 60 => {
+            return GuestModuleFormat::QuakeCProgs
+        }
+        _ => {}
+    }
+    GuestModuleFormat::Unknown
+}
+
 /// Classic Quake II API version (`GAME_API_VERSION = 3` in `quake-2/game/game.h`).
 pub const Q2_CLASSIC_API_VERSION: c_int = 3;
 /// Quake II Rerelease API version (`GAME_API_VERSION = 2023` in `rerelease/game.h`).
@@ -478,6 +556,137 @@ pub struct ClassicUsercmdC {
     pub impulse: u8,
     pub lightlevel: u8,
 }
+
+// Classic API 3 layout asserts (`quake-2/game/q_shared.h`).
+const _: () = assert!(std::mem::size_of::<ClassicCplaneC>() == 20);
+const _: () = assert!(std::mem::size_of::<ClassicCsurfaceC>() == 24);
+const _: () = assert!(std::mem::size_of::<ClassicUsercmdC>() == 16);
+const _: () = assert!(std::mem::offset_of!(ClassicUsercmdC, forwardmove) == 8);
+const _: () = assert!(std::mem::offset_of!(ClassicUsercmdC, impulse) == 14);
+const _: () = assert!(std::mem::offset_of!(ClassicTraceC, fraction) == 8);
+const _: () = assert!(std::mem::offset_of!(ClassicTraceC, endpos) == 12);
+const _: () = assert!(std::mem::offset_of!(ClassicTraceC, plane) == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ClassicTraceC>() == 72);
+    assert!(std::mem::offset_of!(ClassicTraceC, surface) == 48);
+    assert!(std::mem::offset_of!(ClassicTraceC, contents) == 56);
+    assert!(std::mem::offset_of!(ClassicTraceC, ent) == 64);
+    assert!(std::mem::size_of::<ClassicCvarC>() == 48);
+    assert!(std::mem::offset_of!(ClassicCvarC, modified) == 28);
+    assert!(std::mem::offset_of!(ClassicCvarC, value) == 32);
+    assert!(std::mem::offset_of!(ClassicCvarC, next) == 40);
+};
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(std::mem::size_of::<ClassicTraceC>() == 56);
+    assert!(std::mem::offset_of!(ClassicTraceC, surface) == 44);
+    assert!(std::mem::offset_of!(ClassicTraceC, contents) == 48);
+    assert!(std::mem::offset_of!(ClassicTraceC, ent) == 52);
+    assert!(std::mem::size_of::<ClassicCvarC>() == 28);
+};
+
+/// Rerelease `csurface_t` (`quake2-rerelease-dll/rerelease/game.h:333-342`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RereleaseCsurfaceC {
+    pub name: [c_char; 32],
+    pub flags: u32,
+    pub value: i32,
+    pub id: u32,
+    pub material: [c_char; 16],
+}
+
+/// Rerelease `trace_t` (`quake2-rerelease-dll/rerelease/game.h:345-359`):
+/// 96 bytes on LP64 / LLP64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RereleaseTraceC {
+    pub allsolid: bool,
+    pub startsolid: bool,
+    pub fraction: f32,
+    pub endpos: [f32; 3],
+    pub plane: ClassicCplaneC,
+    pub surface: *mut RereleaseCsurfaceC,
+    pub contents: i32,
+    pub ent: *mut c_void,
+    pub plane2: ClassicCplaneC,
+    pub surface2: *mut RereleaseCsurfaceC,
+}
+
+impl Default for RereleaseTraceC {
+    fn default() -> Self {
+        Self {
+            allsolid: false,
+            startsolid: false,
+            fraction: 1.0,
+            endpos: [0.0; 3],
+            plane: ClassicCplaneC::default(),
+            surface: std::ptr::null_mut(),
+            contents: 0,
+            ent: std::ptr::null_mut(),
+            plane2: ClassicCplaneC::default(),
+            surface2: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Rerelease `cvar_t` (`quake2-rerelease-dll/rerelease/game.h:193-203`):
+/// 56 bytes on 64-bit, `modified_count` never zero, `integer` at +48.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RereleaseCvarC {
+    pub name: *mut c_char,
+    pub string: *mut c_char,
+    pub latched_string: *mut c_char,
+    pub flags: u32,
+    pub modified_count: i32,
+    pub value: f32,
+    pub next: *mut RereleaseCvarC,
+    pub integer: i32,
+}
+
+/// Rerelease `usercmd_t` (`quake2-rerelease-dll/rerelease/game.h:431-438`): 28 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RereleaseUsercmdC {
+    pub msec: u8,
+    pub buttons: u8,
+    pub angles: [f32; 3],
+    pub forwardmove: f32,
+    pub sidemove: f32,
+    pub server_frame: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<RereleaseCsurfaceC>() == 60);
+    assert!(std::mem::size_of::<RereleaseUsercmdC>() == 28);
+    assert!(std::mem::offset_of!(RereleaseUsercmdC, buttons) == 1);
+    assert!(std::mem::offset_of!(RereleaseUsercmdC, angles) == 4);
+    assert!(std::mem::offset_of!(RereleaseUsercmdC, forwardmove) == 16);
+    assert!(std::mem::offset_of!(RereleaseUsercmdC, sidemove) == 20);
+    assert!(std::mem::offset_of!(RereleaseUsercmdC, server_frame) == 24);
+    assert!(std::mem::offset_of!(RereleaseTraceC, allsolid) == 0);
+    assert!(std::mem::offset_of!(RereleaseTraceC, startsolid) == 1);
+    assert!(std::mem::offset_of!(RereleaseTraceC, fraction) == 4);
+    assert!(std::mem::offset_of!(RereleaseTraceC, endpos) == 8);
+    assert!(std::mem::offset_of!(RereleaseTraceC, plane) == 20);
+};
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<RereleaseTraceC>() == 96);
+    assert!(std::mem::offset_of!(RereleaseTraceC, surface) == 40);
+    assert!(std::mem::offset_of!(RereleaseTraceC, contents) == 48);
+    assert!(std::mem::offset_of!(RereleaseTraceC, ent) == 56);
+    assert!(std::mem::offset_of!(RereleaseTraceC, plane2) == 64);
+    assert!(std::mem::offset_of!(RereleaseTraceC, surface2) == 88);
+    assert!(std::mem::size_of::<RereleaseCvarC>() == 56);
+    assert!(std::mem::offset_of!(RereleaseCvarC, flags) == 24);
+    assert!(std::mem::offset_of!(RereleaseCvarC, modified_count) == 28);
+    assert!(std::mem::offset_of!(RereleaseCvarC, value) == 32);
+    assert!(std::mem::offset_of!(RereleaseCvarC, next) == 40);
+    assert!(std::mem::offset_of!(RereleaseCvarC, integer) == 48);
+};
 
 /// Classic Quake II `game_import_t` (44 function pointers, exact LP64 layout
 /// from `quake-2/game/game.h:121-195`).
@@ -611,21 +820,12 @@ pub struct RereleaseGameImportC {
     pub com_print: Option<unsafe extern "C" fn(*const c_char)>,
     pub client_print: Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_char)>,
     pub center_print: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
-    pub sound: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int, f32, f32, f32)>,
+    /// `sound(ent, soundchan_t channel /* uint8_t */, soundindex, volume, attenuation, timeofs)`.
+    pub sound: Option<unsafe extern "C" fn(*mut c_void, u8, c_int, f32, f32, f32)>,
     pub positioned_sound:
-        Option<unsafe extern "C" fn(*const f32, *mut c_void, c_int, c_int, f32, f32, f32)>,
+        Option<unsafe extern "C" fn(*const f32, *mut c_void, u8, c_int, f32, f32, f32)>,
     pub local_sound: Option<
-        unsafe extern "C" fn(
-            *mut c_void,
-            *const f32,
-            *mut c_void,
-            c_int,
-            c_int,
-            f32,
-            f32,
-            f32,
-            u32,
-        ),
+        unsafe extern "C" fn(*mut c_void, *const f32, *mut c_void, u8, c_int, f32, f32, f32, u32),
     >,
     pub configstring: Option<unsafe extern "C" fn(c_int, *const c_char)>,
     pub get_configstring: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
@@ -642,7 +842,7 @@ pub struct RereleaseGameImportC {
             *const f32,
             *const c_void,
             c_int,
-        ) -> ClassicTraceC,
+        ) -> RereleaseTraceC,
     >,
     pub clip: Option<
         unsafe extern "C" fn(
@@ -652,7 +852,7 @@ pub struct RereleaseGameImportC {
             *const f32,
             *const f32,
             c_int,
-        ) -> ClassicTraceC,
+        ) -> RereleaseTraceC,
     >,
     pub pointcontents: Option<unsafe extern "C" fn(*const f32) -> c_int>,
     pub in_pvs: Option<unsafe extern "C" fn(*const f32, *const f32, bool) -> bool>,
@@ -687,10 +887,11 @@ pub struct RereleaseGameImportC {
     pub tag_malloc: Option<unsafe extern "C" fn(usize, c_int) -> *mut c_void>,
     pub tag_free: Option<unsafe extern "C" fn(*mut c_void)>,
     pub free_tags: Option<unsafe extern "C" fn(c_int)>,
-    pub cvar: Option<unsafe extern "C" fn(*const c_char, *const c_char, u32) -> *mut ClassicCvarC>,
-    pub cvar_set: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> *mut ClassicCvarC>,
+    pub cvar:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, u32) -> *mut RereleaseCvarC>,
+    pub cvar_set: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> *mut RereleaseCvarC>,
     pub cvar_forceset:
-        Option<unsafe extern "C" fn(*const c_char, *const c_char) -> *mut ClassicCvarC>,
+        Option<unsafe extern "C" fn(*const c_char, *const c_char) -> *mut RereleaseCvarC>,
     pub argc: Option<unsafe extern "C" fn() -> c_int>,
     pub argv: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
     pub args: Option<unsafe extern "C" fn() -> *const c_char>,
@@ -762,7 +963,7 @@ pub struct RereleaseGameExportC {
     pub client_userinfo_changed: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
     pub client_disconnect: Option<unsafe extern "C" fn(*mut c_void)>,
     pub client_command: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub client_think: Option<unsafe extern "C" fn(*mut c_void, *mut ClassicUsercmdC)>,
+    pub client_think: Option<unsafe extern "C" fn(*mut c_void, *mut RereleaseUsercmdC)>,
     pub run_frame: Option<unsafe extern "C" fn(bool)>,
     pub prep_frame: Option<unsafe extern "C" fn()>,
     pub server_command: Option<unsafe extern "C" fn()>,
@@ -812,6 +1013,7 @@ impl RereleaseGameExportC {
 struct NativeQ2TrampolineState {
     allocations: Vec<(usize, c_int, Vec<u8>)>,
     cvars: std::collections::HashMap<String, Box<OwnedCvar>>,
+    rerelease_cvars: std::collections::HashMap<String, Box<OwnedRereleaseCvar>>,
     configstrings: std::collections::HashMap<c_int, CString>,
     models: Vec<String>,
     sounds: Vec<String>,
@@ -826,7 +1028,21 @@ struct OwnedCvar {
     record: ClassicCvarC,
     _name: CString,
     string: CString,
-    _latched: CString,
+}
+
+struct OwnedRereleaseCvar {
+    record: RereleaseCvarC,
+    _name: CString,
+    string: CString,
+}
+
+fn cvar_cstring(text: &str) -> CString {
+    CString::new(text).unwrap_or_else(|_| CString::new(text.replace('\0', "")).unwrap_or_default())
+}
+
+/// `atof` semantics used by `Cvar_Get` / `Cvar_Set2` (`quake-2/qcommon/cvar.c`).
+fn cvar_atof(text: &str) -> f32 {
+    text.trim().parse::<f32>().unwrap_or(0.0)
 }
 
 impl Default for NativeQ2TrampolineState {
@@ -834,6 +1050,7 @@ impl Default for NativeQ2TrampolineState {
         Self {
             allocations: Vec::new(),
             cvars: std::collections::HashMap::new(),
+            rerelease_cvars: std::collections::HashMap::new(),
             configstrings: std::collections::HashMap::new(),
             models: Vec::new(),
             sounds: Vec::new(),
@@ -868,34 +1085,114 @@ impl NativeQ2TrampolineState {
         self.allocations.retain(|(_, t, _)| *t != tag);
     }
 
-    fn upsert_cvar(&mut self, name: &str, value: &str, flags: c_int) -> *mut ClassicCvarC {
+    /// Classic `Cvar_Get` (`quake-2/qcommon/cvar.c:127-172`): an existing cvar
+    /// only gains `flags`; a new one starts with `modified = true`.
+    fn cvar_get(&mut self, name: &str, value: Option<&str>, flags: c_int) -> *mut ClassicCvarC {
         if let Some(existing) = self.cvars.get_mut(name) {
-            existing.string = CString::new(value).unwrap_or_else(|_| CString::new("").unwrap());
-            existing.record.string = existing.string.as_ptr() as *mut c_char;
-            existing.record.value = value.trim().parse::<f32>().unwrap_or(0.0);
-            existing.record.modified = 1;
+            existing.record.flags |= flags;
             return &mut existing.record as *mut ClassicCvarC;
         }
-        let c_name = CString::new(name).unwrap_or_else(|_| CString::new("").unwrap());
-        let c_val = CString::new(value).unwrap_or_else(|_| CString::new("").unwrap());
-        let c_latched = CString::new("").unwrap();
+        let Some(value) = value else {
+            return std::ptr::null_mut();
+        };
+        let head = self
+            .cvars
+            .values_mut()
+            .map(|c| &mut c.record as *mut ClassicCvarC)
+            .next()
+            .unwrap_or(std::ptr::null_mut());
+        let c_name = cvar_cstring(name);
+        let c_val = cvar_cstring(value);
         let mut owned = Box::new(OwnedCvar {
             record: ClassicCvarC {
                 name: c_name.as_ptr() as *mut c_char,
                 string: c_val.as_ptr() as *mut c_char,
-                latched_string: c_latched.as_ptr() as *mut c_char,
+                latched_string: std::ptr::null_mut(),
                 flags,
-                modified: 0,
-                value: value.trim().parse::<f32>().unwrap_or(0.0),
-                next: std::ptr::null_mut(),
+                modified: 1,
+                value: cvar_atof(value),
+                next: head,
             },
             _name: c_name,
             string: c_val,
-            _latched: c_latched,
         });
         let ptr = &mut owned.record as *mut ClassicCvarC;
         self.cvars.insert(name.to_string(), owned);
         ptr
+    }
+
+    /// Classic `Cvar_Set2`: unchanged strings leave `modified` untouched.
+    fn cvar_set(&mut self, name: &str, value: &str) -> *mut ClassicCvarC {
+        let Some(existing) = self.cvars.get_mut(name) else {
+            return self.cvar_get(name, Some(value), 0);
+        };
+        if existing.string.as_bytes() != value.as_bytes() {
+            existing.string = cvar_cstring(value);
+            existing.record.string = existing.string.as_ptr() as *mut c_char;
+            existing.record.value = cvar_atof(value);
+            existing.record.modified = 1;
+        }
+        &mut existing.record as *mut ClassicCvarC
+    }
+
+    /// Rerelease `Cvar_Get`: new cvars start with `modified_count = 1`
+    /// ("never zero", `rerelease/game.h:199`).
+    fn rerelease_cvar_get(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        flags: u32,
+    ) -> *mut RereleaseCvarC {
+        if let Some(existing) = self.rerelease_cvars.get_mut(name) {
+            existing.record.flags |= flags;
+            return &mut existing.record as *mut RereleaseCvarC;
+        }
+        let Some(value) = value else {
+            return std::ptr::null_mut();
+        };
+        let head = self
+            .rerelease_cvars
+            .values_mut()
+            .map(|c| &mut c.record as *mut RereleaseCvarC)
+            .next()
+            .unwrap_or(std::ptr::null_mut());
+        let c_name = cvar_cstring(name);
+        let c_val = cvar_cstring(value);
+        let parsed = cvar_atof(value);
+        let mut owned = Box::new(OwnedRereleaseCvar {
+            record: RereleaseCvarC {
+                name: c_name.as_ptr() as *mut c_char,
+                string: c_val.as_ptr() as *mut c_char,
+                latched_string: std::ptr::null_mut(),
+                flags,
+                modified_count: 1,
+                value: parsed,
+                next: head,
+                integer: parsed as i32,
+            },
+            _name: c_name,
+            string: c_val,
+        });
+        let ptr = &mut owned.record as *mut RereleaseCvarC;
+        self.rerelease_cvars.insert(name.to_string(), owned);
+        ptr
+    }
+
+    /// Rerelease `Cvar_Set`: every value change increments `modified_count`
+    /// (skipping zero on wrap) and refreshes `value` / `integer`.
+    fn rerelease_cvar_set(&mut self, name: &str, value: &str) -> *mut RereleaseCvarC {
+        let Some(existing) = self.rerelease_cvars.get_mut(name) else {
+            return self.rerelease_cvar_get(name, Some(value), 0);
+        };
+        if existing.string.as_bytes() != value.as_bytes() {
+            existing.string = cvar_cstring(value);
+            existing.record.string = existing.string.as_ptr() as *mut c_char;
+            let parsed = cvar_atof(value);
+            existing.record.value = parsed;
+            existing.record.integer = parsed as i32;
+            existing.record.modified_count = next_modified_count(existing.record.modified_count);
+        }
+        &mut existing.record as *mut RereleaseCvarC
     }
 
     fn intern_index(table: &mut Vec<String>, name: &str) -> c_int {
@@ -952,11 +1249,30 @@ unsafe extern "C" fn tramp_positioned_sound(
     _: f32,
 ) {
 }
+unsafe extern "C" fn tramp_sound_rerelease(
+    _: *mut c_void,
+    _: u8,
+    _: c_int,
+    _: f32,
+    _: f32,
+    _: f32,
+) {
+}
+unsafe extern "C" fn tramp_positioned_sound_rerelease(
+    _: *const f32,
+    _: *mut c_void,
+    _: u8,
+    _: c_int,
+    _: f32,
+    _: f32,
+    _: f32,
+) {
+}
 unsafe extern "C" fn tramp_local_sound(
     _: *mut c_void,
     _: *const f32,
     _: *mut c_void,
-    _: c_int,
+    _: u8,
     _: c_int,
     _: f32,
     _: f32,
@@ -1029,6 +1345,14 @@ unsafe extern "C" fn tramp_trace(
     }
     tr
 }
+fn unobstructed_rerelease_trace(end: *const f32) -> RereleaseTraceC {
+    let mut tr = RereleaseTraceC::default();
+    if !end.is_null() {
+        // SAFETY: `end` points to a valid `vec3_t` (3 floats).
+        tr.endpos = unsafe { [*end, *end.add(1), *end.add(2)] };
+    }
+    tr
+}
 unsafe extern "C" fn tramp_trace_rerelease(
     _start: *const f32,
     _mins: *const f32,
@@ -1036,17 +1360,8 @@ unsafe extern "C" fn tramp_trace_rerelease(
     end: *const f32,
     _passent: *const c_void,
     _contentmask: c_int,
-) -> ClassicTraceC {
-    unsafe {
-        tramp_trace(
-            _start,
-            _mins,
-            _maxs,
-            end,
-            std::ptr::null_mut(),
-            _contentmask,
-        )
-    }
+) -> RereleaseTraceC {
+    unobstructed_rerelease_trace(end)
 }
 unsafe extern "C" fn tramp_clip_rerelease(
     _entity: *mut c_void,
@@ -1055,17 +1370,8 @@ unsafe extern "C" fn tramp_clip_rerelease(
     _maxs: *const f32,
     end: *const f32,
     _contentmask: c_int,
-) -> ClassicTraceC {
-    unsafe {
-        tramp_trace(
-            _start,
-            _mins,
-            _maxs,
-            end,
-            std::ptr::null_mut(),
-            _contentmask,
-        )
-    }
+) -> RereleaseTraceC {
+    unobstructed_rerelease_trace(end)
 }
 unsafe extern "C" fn tramp_pointcontents(_point: *const f32) -> c_int {
     0
@@ -1134,21 +1440,33 @@ unsafe extern "C" fn tramp_cvar(
     flags: c_int,
 ) -> *mut ClassicCvarC {
     let n = unsafe { cstr_to_string(name) };
-    let v = unsafe { cstr_to_string(value) };
-    NATIVE_Q2_STATE.with(|s| s.borrow_mut().upsert_cvar(&n, &v, flags))
-}
-unsafe extern "C" fn tramp_cvar_u32(
-    name: *const c_char,
-    value: *const c_char,
-    flags: u32,
-) -> *mut ClassicCvarC {
-    unsafe { tramp_cvar(name, value, flags as c_int) }
+    let v = (!value.is_null()).then(|| unsafe { cstr_to_string(value) });
+    NATIVE_Q2_STATE.with(|s| s.borrow_mut().cvar_get(&n, v.as_deref(), flags))
 }
 unsafe extern "C" fn tramp_cvar_set(
     name: *const c_char,
     value: *const c_char,
 ) -> *mut ClassicCvarC {
-    unsafe { tramp_cvar(name, value, 0) }
+    let n = unsafe { cstr_to_string(name) };
+    let v = unsafe { cstr_to_string(value) };
+    NATIVE_Q2_STATE.with(|s| s.borrow_mut().cvar_set(&n, &v))
+}
+unsafe extern "C" fn tramp_cvar_rerelease(
+    name: *const c_char,
+    value: *const c_char,
+    flags: u32,
+) -> *mut RereleaseCvarC {
+    let n = unsafe { cstr_to_string(name) };
+    let v = (!value.is_null()).then(|| unsafe { cstr_to_string(value) });
+    NATIVE_Q2_STATE.with(|s| s.borrow_mut().rerelease_cvar_get(&n, v.as_deref(), flags))
+}
+unsafe extern "C" fn tramp_cvar_set_rerelease(
+    name: *const c_char,
+    value: *const c_char,
+) -> *mut RereleaseCvarC {
+    let n = unsafe { cstr_to_string(name) };
+    let v = unsafe { cstr_to_string(value) };
+    NATIVE_Q2_STATE.with(|s| s.borrow_mut().rerelease_cvar_set(&n, &v))
 }
 unsafe extern "C" fn tramp_argc() -> c_int {
     0
@@ -1330,8 +1648,8 @@ pub fn rerelease_game_import_table() -> RereleaseGameImportC {
         com_print: Some(tramp_com_print),
         client_print: Some(tramp_client_print),
         center_print: Some(tramp_center_print),
-        sound: Some(tramp_sound),
-        positioned_sound: Some(tramp_positioned_sound),
+        sound: Some(tramp_sound_rerelease),
+        positioned_sound: Some(tramp_positioned_sound_rerelease),
         local_sound: Some(tramp_local_sound),
         configstring: Some(tramp_configstring),
         get_configstring: Some(tramp_get_configstring),
@@ -1365,9 +1683,9 @@ pub fn rerelease_game_import_table() -> RereleaseGameImportC {
         tag_malloc: Some(tramp_tag_malloc_usize),
         tag_free: Some(tramp_tag_free),
         free_tags: Some(tramp_free_tags),
-        cvar: Some(tramp_cvar_u32),
-        cvar_set: Some(tramp_cvar_set),
-        cvar_forceset: Some(tramp_cvar_set),
+        cvar: Some(tramp_cvar_rerelease),
+        cvar_set: Some(tramp_cvar_set_rerelease),
+        cvar_forceset: Some(tramp_cvar_set_rerelease),
         argc: Some(tramp_argc),
         argv: Some(tramp_argv),
         args: Some(tramp_args),

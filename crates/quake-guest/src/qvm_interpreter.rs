@@ -590,7 +590,8 @@ impl QvmMachine {
 
     pub fn load_with_data(bytes: &[u8], data: Vec<u8>, budget: u64) -> Result<Self, String> {
         let _header = parse_qvm_header(bytes)?;
-        let exec = QvmExec::load(bytes, data)?;
+        let mut exec = QvmExec::load(bytes, data)?;
+        exec.begin_call(0, &[])?;
         let header = exec.header.clone();
         Ok(Self {
             header,
@@ -729,7 +730,6 @@ pub struct QvmContinuation {
     scope_id: u64,
     cancelled: bool,
     failure: Option<String>,
-    pending_next_pc: Option<usize>,
     function_entries: Vec<usize>,
     branch_points: Vec<usize>,
     region_marks: Vec<(usize, usize)>,
@@ -760,19 +760,16 @@ impl QvmContinuation {
         budget: u64,
         validate: Option<Box<dyn Fn() -> Result<(), String>>>,
     ) -> Result<Self, String> {
-        if entry != 0 && args.len() > 10 {
-            // TS: private call exceeds OP_ARG capacity is a RangeError.
-            // We surface it as a QVM error for the caller to catch.
-        }
-        if entry == 0 && args.len() != 10 && !args.is_empty() {
-            // `vmMain` requires ten public words when driven directly;
-            // empty args (used by tests) skip the gate.
+        if args.len() > 10 {
+            // TS: a call exceeding the ten `vmMain` / OP_ARG words is a
+            // RangeError; surface it as a QVM error.
+            return Err("QVM call exceeds the ten argument words".to_string());
         }
         if let Some(validate) = &validate {
             validate()?;
         }
         let mut exec = QvmExec::load(image_bytes, data)?;
-        exec.set_pc(entry);
+        exec.begin_call(entry, args)?;
         let scope_id = NEXT_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             exec,
@@ -786,7 +783,6 @@ impl QvmContinuation {
             scope_id,
             cancelled: false,
             failure: None,
-            pending_next_pc: None,
             function_entries: Vec::new(),
             branch_points: Vec::new(),
             region_marks: Vec::new(),
@@ -919,24 +915,12 @@ impl QvmContinuation {
         Ok(())
     }
 
-    /// Peek for a syscall trap at the current pc.
-    /// `OP_CALL (5)` with a negative target is the syscall gate
-    /// (`-1 - target` is the syscall number, TS `trap` path).
-    fn peek_trap(&self) -> Option<(i32, usize)> {
-        let pc = self.exec.pc_value();
-        let code = &self.exec.code_bytes_for_continuation()?;
-        if pc + 5 > code.len() {
-            return None;
-        }
-        if code[pc] != 5 {
-            return None;
-        }
-        let target = i32::from_le_bytes([code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4]]);
-        if target >= 0 {
-            return None;
-        }
-        let number = -1 - target;
-        Some((number, pc + 5))
+    /// Peek for a syscall trap at the current pc: `OP_CALL (5)` whose
+    /// operand-stack target is negative (`-1 - target` is the syscall
+    /// number). `words[0]` is the number and `words[1..]` the argument
+    /// words at `image[programStack + 8]` (`vm->systemCall` view).
+    fn peek_trap(&self) -> Option<(i32, Vec<i32>)> {
+        self.exec.pending_syscall()
     }
 
     /// Peek for a bound yield at the current pc.
@@ -1008,14 +992,12 @@ impl QvmContinuation {
                 .code_bytes_for_continuation()
                 .unwrap_or(&[])
                 .to_vec();
-            let target = if pc + 5 <= code.len() {
-                let operand =
-                    i32::from_le_bytes([code[pc + 1], code[pc + 2], code[pc + 3], code[pc + 4]]);
-                operand as usize
-            } else {
+            let fall_through = if pc + 5 <= code.len() {
                 pc + 5
+            } else {
+                code.len()
             };
-            let fall_through = pc + 5;
+            let target = self.exec.branch_target_pc(pc).unwrap_or(fall_through);
             self.steps += 1;
             if let Err(error) = self.exec.step_once() {
                 if self.cancelled {
@@ -1047,15 +1029,11 @@ impl QvmContinuation {
             return self.status.clone();
         }
         // Suspension gate: OpCall with negative target.
-        if let Some((number, next_pc)) = self.peek_trap() {
-            // Capture the argument words (10 words starting at sp+8
-            // in TS; here we snapshot the current operand stack as
-            // the live words view for the host).
-            let words: Vec<i32> = self.exec.stack().to_vec();
+        if let Some((number, words)) = self.peek_trap() {
+            // Park at the trap with the `systemCall` words view; resume
+            // pops the target, pushes the result and advances past the
+            // OP_CALL.
             self.status = ContinuationStatus::Suspended(PendingTrap { number, words });
-            // Park at the trap; resume will push the result and
-            // advance past the OP_CALL.
-            self.pending_next_pc = Some(next_pc);
             return self.status.clone();
         }
         self.steps += 1;
@@ -1105,12 +1083,7 @@ impl QvmContinuation {
     pub fn resume(&mut self, value: i32) -> Result<ContinuationStatus, String> {
         if let ContinuationStatus::Suspended(_) = self.status {
             self.validate()?;
-            let next_pc = self
-                .pending_next_pc
-                .take()
-                .unwrap_or(self.exec.pc_value() + 5);
-            self.exec.push(value);
-            self.exec.set_pc(next_pc);
+            self.exec.complete_syscall(value)?;
             self.status = ContinuationStatus::Running;
             // `live` + `validate` after resume, as in `executeAsync`.
             self.validate()?;

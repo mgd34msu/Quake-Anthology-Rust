@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q2_host; in crates/quake-network/src/lib.rs
 //! Q2 client/server session hosts.
 //! Port of `src/network/q2/handshake.ts` (`Q2ClientHandshake`,
 //! `Q2ChallengeTable`, `q2KexSeatUserinfo`) and the rcon leg of

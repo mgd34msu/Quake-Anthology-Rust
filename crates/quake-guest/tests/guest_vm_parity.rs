@@ -104,11 +104,13 @@ impl QvmSyscallHost for RecordingQvmHost {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn qvm_block_copy_overlapping_copies_backward_without_corruption() {
+fn qvm_block_copy_matches_vm_x86_forward_and_vm_interpreted_descending() {
     // Prepare initial data: 4 distinct words [10, 20, 30, 40] at offsets 0..16.
-    // Execute OP_BLOCK_COPY(16) with dst=4, src=0 (to > from && to < from + 16).
-    // Correct backward copy yields [10, 10, 20, 30, 40] at offsets 0..20.
-    // Buggy forward copy would yield [10, 10, 10, 10, 10]!
+    // Execute OP_BLOCK_COPY(16) with dst=4, src=0 (overlapping to > from).
+    // - Compiled / fast_vm (`vm_x86.c:1034`, `rep movsd` DF=0) copies strictly
+    //   forward 32-bit word by word -> [10, 10, 10, 10, 10].
+    // - Interpreted (`vm_interpreted.c:486-487`, `for (i = count-1; i >= 0; i--)`)
+    //   copies descending 32-bit word by word -> [10, 10, 20, 30, 40].
     let mut data = vec![0u8; 64];
     for (i, word) in [10i32, 20, 30, 40].iter().enumerate() {
         data[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
@@ -118,13 +120,13 @@ fn qvm_block_copy_overlapping_copies_backward_without_corruption() {
         (QvmOpcode::Const as u8, Some(4)), // dst = 4
         (QvmOpcode::Const as u8, Some(0)), // src = 0
         (QvmOpcode::BlockCopy as u8, Some(16)),
-        (QvmOpcode::Const as u8, Some(16)), // load word at offset 16 (should be 40)
+        (QvmOpcode::Const as u8, Some(16)), // load word at offset 16
         (QvmOpcode::Load4 as u8, None),
         (QvmOpcode::Leave as u8, Some(16)),
     ];
     let qvm_bytes = build_qvm_bytes(&ins, &data, 4096);
 
-    // A) QvmModule Compiled (runs on fast_vm pre-decoded loop!)
+    // A) QvmModule Compiled (runs on fast_vm pre-decoded loop, vm_x86.c forward copy)
     let mut m_fast = QvmModule::load(
         "test-qvm-fast".to_string(),
         QvmRole::Qagame,
@@ -134,14 +136,14 @@ fn qvm_block_copy_overlapping_copies_backward_without_corruption() {
     )
     .expect("load compiled QvmModule");
     let ret = m_fast.call(&[0], 0).expect("execute compiled QVM");
-    assert_eq!(ret, 40);
+    assert_eq!(ret, 10);
     let mem = m_fast.memory_bytes();
     let got: Vec<i32> = (0..5)
         .map(|i| i32::from_le_bytes(mem[i * 4..i * 4 + 4].try_into().unwrap()))
         .collect();
-    assert_eq!(got, vec![10, 10, 20, 30, 40]);
+    assert_eq!(got, vec![10, 10, 10, 10, 10]);
 
-    // B) QvmModule Interpreted semantics
+    // B) QvmModule Interpreted semantics (`vm_interpreted.c:486-487` descending copy)
     let mut m_interp = QvmModule::load_with_semantics(
         "test-qvm-interp".to_string(),
         QvmRole::Qagame,
@@ -159,18 +161,18 @@ fn qvm_block_copy_overlapping_copies_backward_without_corruption() {
         .collect();
     assert_eq!(got_i, vec![10, 10, 20, 30, 40]);
 
-    // C) Direct execute_fast_qvm
+    // C) Direct execute_fast_qvm (vm_x86.c forward copy)
     let compiled = CompiledQvmProgram::parse(&qvm_bytes).expect("compile fast QVM");
     let mut state = FastQvmState::new_for_program(&compiled);
     let mut dummy = |_t: i32, _a: &[i32], _m: &mut [u8]| Ok(0);
     let ret_direct = execute_fast_qvm(&compiled, &mut state, 0, &[0], &mut dummy).unwrap();
-    assert_eq!(ret_direct, 40);
+    assert_eq!(ret_direct, 10);
     assert_eq!(state.read_i32(4), 10);
-    assert_eq!(state.read_i32(8), 20);
-    assert_eq!(state.read_i32(12), 30);
-    assert_eq!(state.read_i32(16), 40);
+    assert_eq!(state.read_i32(8), 10);
+    assert_eq!(state.read_i32(12), 10);
+    assert_eq!(state.read_i32(16), 10);
 
-    // D) QvmExec standalone
+    // D) QvmExec standalone (`vm_interpreted.c` descending copy)
     let mut exec = QvmExec::load(&qvm_bytes, data.clone()).expect("load QvmExec");
     let _ = exec.run(0, 1000).expect("run QvmExec");
     let d = exec.data_section();
@@ -178,6 +180,44 @@ fn qvm_block_copy_overlapping_copies_backward_without_corruption() {
         .map(|i| i32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap()))
         .collect();
     assert_eq!(got_e, vec![10, 10, 20, 30, 40]);
+
+    // E) End-of-memory boundary (`dst + count == mask + 1`, no off-by-one fault)
+    let end_mem_len = state.data_mask + 1;
+    let dst_tail = (end_mem_len - 16) as i32;
+    let ins_tail = vec![
+        (QvmOpcode::Enter as u8, Some(16)),
+        // Pass dst with a high bit set above dataMask to prove `& mask` runs before bounds check
+        (
+            QvmOpcode::Const as u8,
+            Some(dst_tail | (end_mem_len as i32)),
+        ),
+        (QvmOpcode::Const as u8, Some(0)),
+        (QvmOpcode::BlockCopy as u8, Some(16)),
+        (QvmOpcode::Const as u8, Some(dst_tail + 12)),
+        (QvmOpcode::Load4 as u8, None),
+        (QvmOpcode::Leave as u8, Some(16)),
+    ];
+    let qvm_tail = build_qvm_bytes(&ins_tail, &data, 4096);
+    let compiled_tail = CompiledQvmProgram::parse(&qvm_tail).expect("compile tail QVM");
+    let mut state_tail = FastQvmState::new_for_program(&compiled_tail);
+    let ret_tail = execute_fast_qvm(&compiled_tail, &mut state_tail, 0, &[0], &mut dummy)
+        .expect("OP_BLOCK_COPY reaching mask + 1 must succeed");
+    assert_eq!(ret_tail, 40);
+
+    let mut m_tail = QvmModule::load(
+        "test-qvm-tail".to_string(),
+        QvmRole::Qagame,
+        AbiProfile::Q3Modern,
+        &qvm_tail,
+        RecordingQvmHost::default(),
+    )
+    .expect("load tail QvmModule");
+    assert_eq!(
+        m_tail
+            .call(&[0], 0)
+            .expect("QvmModule OP_BLOCK_COPY reaching mask + 1 must succeed"),
+        40
+    );
 }
 
 #[test]
@@ -579,7 +619,7 @@ fn qc_rerelease_numbered_builtins_79_to_92_and_stack_depth_64() {
         }
     }
 
-    // Depth 40 succeeds (QuakeSpasm stack_limit = 64; old limit was 32)
+    // Depth 40 succeeds (stack_limit = 64; old limit was 32)
     machine.set_float(4, 40.0);
     machine
         .execute(rec_index, 1)
@@ -591,6 +631,66 @@ fn qc_rerelease_numbered_builtins_79_to_92_and_stack_depth_64() {
         .execute(rec_index, 1)
         .expect_err("depth 64 must overflow");
     assert_eq!(err.message, "stack overflow");
+
+    // Classic NetQuake strictly isolates builtins #1..=#78 and faults on >= 79
+    // with "Bad builtin call number" per `WinQuake/pr_exec.c:629`.
+    let mut classic_machine = QcMachine::new(
+        vec![0u32; 64],
+        vec![
+            QcFunction {
+                index: 0,
+                name: "".into(),
+                first_statement: 0,
+                local_words: 0,
+                parameter_start: 0,
+                parameter_sizes: vec![],
+                builtin: None,
+            },
+            QcFunction {
+                index: 1,
+                name: "finaleFinished".into(),
+                first_statement: 0,
+                local_words: 0,
+                parameter_start: 0,
+                parameter_sizes: vec![],
+                builtin: Some(QcBuiltinFn::Numbered(79)),
+            },
+            QcFunction {
+                index: 2,
+                name: "bot_movetopoint".into(),
+                first_statement: 0,
+                local_words: 0,
+                parameter_start: 0,
+                parameter_sizes: vec![],
+                builtin: Some(QcBuiltinFn::Numbered(92)),
+            },
+            QcFunction {
+                index: 3,
+                name: "checkextension".into(),
+                first_statement: 0,
+                local_words: 0,
+                parameter_start: 0,
+                parameter_sizes: vec![],
+                builtin: Some(QcBuiltinFn::Numbered(99)),
+            },
+        ],
+        vec![qc_stmt(QcOpcode::Done, 0, 0, 0)],
+    );
+    classic_machine.set_builtins(create_builtins(
+        None,
+        HashSet::new(),
+        QcHostKind::NetQuake,
+        None,
+        &HashSet::new(),
+        HashMap::new(),
+    ));
+    assert_eq!(classic_machine.missing_builtins().len(), 3);
+    for idx in 1..=3 {
+        let fault = classic_machine
+            .execute(idx, 0)
+            .expect_err("Classic NetQuake must reject builtins >= 79");
+        assert_eq!(fault.message, "Bad builtin call number");
+    }
 }
 
 #[test]

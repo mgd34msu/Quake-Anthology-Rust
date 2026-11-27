@@ -6,8 +6,6 @@
 //! `src/compat/qc/save.ts` (`saveQcGlobalPairs`, `saveQcEntityPairs`,
 //! `applyQcGlobalPairs`, `applyQcEntityPairs`, `parseQcValue`,
 //! `savedValue`) that the capture/restore orchestration drives.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod qc_save_capture;` to `lib.rs`.
 
 use quake_persistence::q1_save::{Q1SaveData, Q1SaveFormat, QcTextPair};
 

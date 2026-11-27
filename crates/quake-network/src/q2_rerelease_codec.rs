@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_codec;` to crates/quake-network/src/lib.rs
 //! Q2 rerelease (q2repro) wire codec.
 //! Port of `src/network/q2/codecs/q2repro.ts` (`createRereleaseContext`):
 //! server-data, entity deltas (`U_*` wide bits incl. alpha/scale/morefx),

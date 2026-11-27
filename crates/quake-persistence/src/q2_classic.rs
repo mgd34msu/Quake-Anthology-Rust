@@ -234,7 +234,11 @@ pub fn decode_q2_classic_game(
     };
     let count_offset = field_offset(&game, &count_field)?;
     let count = read_i32_le(&game, count_offset);
-    if count < 0 || count as usize > reader.remaining() / layout.client.byte_length {
+    if count < 0
+        || (count > 0
+            && (layout.client.byte_length == 0
+                || count as usize > reader.remaining() / layout.client.byte_length))
+    {
         return Err(err("game.maxclients", "client count exceeds save bytes"));
     }
     let mut clients = Vec::new();
@@ -359,8 +363,12 @@ pub fn restore_q2_classic_record(
     } else {
         1u128 << 64
     };
+    let width = if pointer_bytes == 4 { 4 } else { 8 };
     for field in &layout.fields {
         let offset = field_offset(&bytes, field)?;
+        if offset + width > bytes.len() {
+            return Err(err(&field.name, "save field is outside its native struct"));
+        }
         let pointer = if field.kind == "string" {
             let saved = record
                 .strings

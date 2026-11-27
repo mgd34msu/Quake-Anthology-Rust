@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q1_decoder_checkpoint; in crates/quake-network/src/lib.rs
 //! Q1 wire-entity decoder checkpoint.
 //! Port of `src/network/q1/decoder-checkpoint.ts` (`captureWireEntity`,
 //! `readNqWireEntity`, `captureQwWireEntity`, `readQwWireEntity`).
@@ -74,9 +73,9 @@ pub fn capture_qw_wire_entity(state: &QwEntityState) -> QwWireEntityCheckpoint {
 
 /// Exact TS `captureQwWireEntity` spread shape: number/flags ride
 /// alongside the shared fields, not nested under `base`.
-pub fn capture_qw_wire_entity_flat(state: &QwEntityState) -> serde_like_checkpoint {
+pub fn capture_qw_wire_entity_flat(state: &QwEntityState) -> QwWireEntityFlat {
     let checkpoint = capture_qw_wire_entity(state);
-    serde_like_checkpoint {
+    QwWireEntityFlat {
         origin: checkpoint.base.origin,
         angles: checkpoint.base.angles,
         modelindex: checkpoint.base.modelindex,
@@ -92,9 +91,8 @@ pub fn capture_qw_wire_entity_flat(state: &QwEntityState) -> serde_like_checkpoi
 }
 
 /// Flat serialized form mirroring the TS `captureQwWireEntity` object.
-#[allow(non_camel_case_types)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct serde_like_checkpoint {
+pub struct QwWireEntityFlat {
     pub origin: [f64; 3],
     pub angles: [f64; 3],
     pub modelindex: i32,

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod services_downloads; in crates/quake-network/src/lib.rs
 //! Staged file downloads and the HTTP queue.
 //! Port of `src/network/services/downloads.ts` (`DownloadFile`,
 //! `DownloadSink`, ranged writes, resumable partials) plus the
@@ -144,8 +143,6 @@ impl Drop for DownloadFile {
 
 /// Staged download sink.
 pub struct DownloadSink {
-    #[allow(dead_code)]
-    parent: PathBuf,
     staged: PathBuf,
     target: PathBuf,
     expected: DownloadExpectationKind,
@@ -194,7 +191,6 @@ impl DownloadSink {
         fs::create_dir_all(&parent).map_err(|error| format!("Download staging failed: {error}"))?;
         if let Some(reused) = reopen_partial(&partial_path, &record_path, expected.maximum_bytes)? {
             return Ok(Self {
-                parent: parent.clone(),
                 staged: partial_path,
                 target: parent.join(&leaf),
                 expected: DownloadExpectationKind::Protocol(expected),
@@ -211,7 +207,6 @@ impl DownloadSink {
         let staged = parent.join(&partial);
         File::create(&staged).map_err(|error| format!("Download staging failed: {error}"))?;
         Ok(Self {
-            parent: parent.clone(),
             staged,
             target: parent.join(&leaf),
             expected: DownloadExpectationKind::Protocol(expected),
@@ -269,7 +264,6 @@ impl DownloadSink {
         let staged = parent.join(&temporary);
         File::create(&staged).map_err(|error| format!("Download staging failed: {error}"))?;
         Ok(Self {
-            parent: parent.clone(),
             staged,
             target: parent.join(&leaf),
             expected,
@@ -300,7 +294,6 @@ impl DownloadSink {
         let staged = parent.join(&temporary);
         File::create(&staged).map_err(|error| format!("Download staging failed: {error}"))?;
         Ok(Self {
-            parent: parent.clone(),
             staged,
             target: parent.join(&leaf),
             expected,
@@ -1069,7 +1062,8 @@ fn receive_range(
 ) -> Result<(), RangeError> {
     let span_size = span.end - span.start + 1;
     let mut received: i64 = 0;
-    for attempt in 0.. {
+    let mut attempt = 0;
+    loop {
         let start = span.start + received;
         let attempt_result: Result<(), RangeError> = (|| {
             let headers = vec![
@@ -1146,9 +1140,8 @@ fn receive_range(
                 }
             }
         }
+        attempt += 1;
     }
-    #[allow(unreachable_code)]
-    Err(RangeError::Failure("HTTP byte range failed".to_string()))
 }
 
 /// All spans for a probed download (`receiveRanges`). The TS form

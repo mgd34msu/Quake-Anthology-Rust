@@ -1329,7 +1329,7 @@ fn load_elf_inner(
         });
     }
     let mapped_total: u64 = planned.iter().map(|mapping| mapping.byte_length).sum();
-    if mapped_total > MAXIMUM_IMAGE_BYTES {
+    if mapped_total > MAXIMUM_IMAGE_BYTES || span > MAXIMUM_IMAGE_BYTES {
         return Err("ELF: ELF image exceeds the supported mapped size".to_string());
     }
     // Copy segment bytes into the flat image (zero-filled remainder).

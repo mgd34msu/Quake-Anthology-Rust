@@ -1680,7 +1680,11 @@ impl QcMachine {
         self.builtin_depth += 1;
         let result = match function.builtin {
             Some(QcBuiltinFn::Numbered(number)) => {
-                if self.builtins.numbered.contains(&number) {
+                if self.builtins.kind == crate::qc_builtins::QcHostKind::NetQuake
+                    && !(1..crate::qc_builtins::CLASSIC_NETQUAKE_NUM_BUILTINS).contains(&number)
+                {
+                    Err(self.fail("Bad builtin call number"))
+                } else if self.builtins.numbered.contains(&number) {
                     crate::qc_builtins::dispatch_numbered(self, number)
                 } else {
                     Err(self.fail(&format!("unbound builtin {} ({})", function.name, number)))

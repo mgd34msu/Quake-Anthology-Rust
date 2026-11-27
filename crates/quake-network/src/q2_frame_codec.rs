@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: add `pub mod q2_frame_codec;` to crates/quake-network/src/lib.rs (orchestrator step).
 //! Q2 non-KEX frame codec dispatch.
 //! Port of the dispatch shell in `src/network/q2/codec.ts`
 //! (`Q2WireCodec`) and `src/network/q2/frames.ts` (`encodeQ2Frame`,

@@ -7,9 +7,7 @@
 
 use std::io::{Read, Write};
 
-use crate::q2_containers::{
-    decode_q2_rerelease_server, encode_q2_rerelease_server, Q2RereleaseServerSave,
-};
+use crate::q2_containers::{decode_q2_rerelease_server, Q2RereleaseServerSave};
 use crate::save_value::SaveFormatError;
 use crate::source_bytes::{read_fixed, text_bytes};
 
@@ -211,11 +209,4 @@ pub fn pack_kex_q2_save_archive(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>
     encoder
         .finish()
         .map_err(|error| err("q2-kex", &format!("cannot compress save archive: {error}")))
-}
-
-// Keep the server encoder referenced so the archive/pack pair stays
-// symmetric for callers that rebuild saves.
-#[allow(dead_code)]
-fn server_bytes(server: &Q2RereleaseServerSave) -> Result<Vec<u8>, SaveFormatError> {
-    encode_q2_rerelease_server(server)
 }

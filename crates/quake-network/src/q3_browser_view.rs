@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q3_browser_view; in crates/quake-network/src/lib.rs
 //! Q3 server browser view (`cl_ui.c` / `cl_main.c` list semantics).
 //! Port of `src/network/q3/browser-view.ts` (`Q3BrowserView` over
 //! the shared discovery browser): LAN/master/favorite/direct lists,
