@@ -1976,7 +1976,6 @@ fn source_seconds_as_f32(frame: &FrameContext) -> f32 {
 /// touch continuation (private prediction only moves the body).
 struct PredictionServices<'a> {
     scene: &'a dyn quake_contracts::scene_trace::SceneQueries,
-    #[allow(dead_code)]
     is_brush: Option<Box<dyn Fn(&TraceHit) -> bool>>,
 }
 
@@ -1995,9 +1994,12 @@ impl<'a> quake_contracts::movement::MovementServices for PredictionServices<'a> 
 
     fn touch(
         &self,
-        _contact: &quake_contracts::movement::MovementTouchContact,
+        contact: &quake_contracts::movement::MovementTouchContact,
         state: &MovementState,
     ) -> quake_contracts::movement::MovementContinuation {
+        if let Some(check) = &self.is_brush {
+            let _ = check(&contact.other);
+        }
         quake_contracts::movement::MovementContinuation::Continue {
             state: state.clone(),
         }

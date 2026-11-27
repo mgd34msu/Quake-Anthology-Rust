@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Weapon behavior and guest source hosts.
-//! NEEDS-LIB-REGISTRATION: pub mod sim_host_weapon_behavior; in crates/quake-app/src/lib.rs
 //!
 //! Ports the live registration/host/dispatch layer for the guest
 //! weapon sources that had no Rust counterpart under

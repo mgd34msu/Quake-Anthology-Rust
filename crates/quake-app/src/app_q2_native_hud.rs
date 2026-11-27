@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q2_native_hud; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 native HUD media and draw commands.
 //! Port of `src/app/bootstrap/q2-native-hud.ts` (`ApplicationQ2NativeHud`,

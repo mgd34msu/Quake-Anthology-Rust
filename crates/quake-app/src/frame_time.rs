@@ -212,9 +212,7 @@ pub fn refresh_frame_time_cvars(owner: &CvarRegistry, mirror: &mut CvarRegistry)
 /// declares; `refresh` copies current values into the mirror.
 pub struct FrameTimeCvarMirror {
     names: Vec<String>,
-    #[allow(dead_code)]
     owner_ptr: usize,
-    #[allow(dead_code)]
     mirror_ptr: usize,
     closed: bool,
 }
@@ -241,6 +239,12 @@ impl FrameTimeCvarMirror {
     /// Mirrored names.
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// Verify that `owner` and `mirror` match the registries bound at construction.
+    pub fn matches_registries(&self, owner: &CvarRegistry, mirror: &CvarRegistry) -> bool {
+        (owner as *const _ as usize) == self.owner_ptr
+            && (mirror as *const _ as usize) == self.mirror_ptr
     }
 
     /// `refresh`: copies the owner's current values into the mirror.

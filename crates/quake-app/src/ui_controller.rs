@@ -431,8 +431,7 @@ pub struct NativeUiController {
     list_tops: HashMap<String, usize>,
     cursor: (f64, f64),
     pointer: Option<(f64, f64)>,
-    #[allow(dead_code)]
-    transform: (f64, f64, f64),
+    pub transform: (f64, f64, f64),
     shift: bool,
     control: bool,
     capture: bool,

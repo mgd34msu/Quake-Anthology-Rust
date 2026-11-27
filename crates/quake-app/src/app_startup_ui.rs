@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_startup_ui; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Application seat UI live layer.
 //! Port of `src/app/bootstrap/ui.ts` (`ApplicationSeatUi`):

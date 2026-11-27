@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_selected_weapon; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Selected Q3 weapon + supplemental presentation live layer.
 //! Port of `src/app/bootstrap/q3-selected-weapon.ts`

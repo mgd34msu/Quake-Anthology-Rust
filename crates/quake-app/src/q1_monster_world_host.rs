@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Real [`MonsterHost`] over the installed Q1 BSP.
 //!
@@ -125,8 +124,7 @@ fn yaw_move(yaw: f64, distance: f64) -> [f64; 3] {
 }
 
 /// Yaw that faces `direction` (`yawFor` in TS).
-#[allow(dead_code)]
-fn yaw_for(direction: [f64; 3]) -> f64 {
+pub fn yaw_for(direction: [f64; 3]) -> f64 {
     let yaw = direction[1].atan2(direction[0]) * 180.0 / std::f64::consts::PI;
     if yaw < 0.0 {
         yaw + 360.0

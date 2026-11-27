@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q2_native_saves_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 native-save live layer.
 //! Port of `src/app/bootstrap/q2-native-saves.ts`

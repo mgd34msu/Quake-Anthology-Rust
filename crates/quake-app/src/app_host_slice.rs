@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: pub mod app_host_slice; in crates/quake-app/src/lib.rs
 //! Application host slice: SDL window, audio, art, and capture state machines
 //! over the existing `quake-platform` / `quake-render` / `quake-audio` seams,
 //! plus the live `NativeUiController` registration of the `app_ui_settings`

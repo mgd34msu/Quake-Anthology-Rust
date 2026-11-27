@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod sim_monster_navigation;` to lib.rs (Wire step)
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Application monster navigation install layer.
 //! Port of `src/app/bootstrap/simulation/monster-navigation.ts`

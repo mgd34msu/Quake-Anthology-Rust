@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3client_wheel; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Weapon/powerup wheel live layer.
 //! Port of `src/ui/hud/wheel.ts` (`SeatWeaponWheel`,

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod app_bots_service;` to `lib.rs`.
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Application bot transport: local bot connections over the sim.
 //! Port of `src/app/bootstrap/simulation/bots.ts`

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod net_q2_guest_hosts;` to lib.rs (Wire step)
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native Q2 guest server hosts (classic + rerelease).
 //! Port of `src/app/bootstrap/simulation/network-q2-guest.ts`
@@ -347,8 +346,7 @@ pub fn sound_attenuation(loop_attenuation: i32) -> (f32, bool) {
     }
 }
 
-#[allow(dead_code)]
-fn aggregate_failures(failures: Vec<String>, context: &str) -> Result<(), String> {
+pub fn aggregate_failures(failures: Vec<String>, context: &str) -> Result<(), String> {
     if failures.is_empty() {
         Ok(())
     } else {

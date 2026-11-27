@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod app_audio_engine_live;` to crates/quake-app/src/lib.rs (orchestrator-owned; this task must not edit lib.rs).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Application audio engine orchestration, live.
 //! Port of `src/app/bootstrap/audio.ts` (`ApplicationAudio`,

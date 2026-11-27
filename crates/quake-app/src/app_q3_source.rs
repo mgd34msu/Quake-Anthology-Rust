@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3_source; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 application source transport.
 //! Port of `src/app/bootstrap/q3-client/source.ts` (`ApplicationQ3Source`):

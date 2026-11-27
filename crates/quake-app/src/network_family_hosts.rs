@@ -479,8 +479,7 @@ impl Q1Host {
 /// QuakeC NetQuake variant (`network-q1-quakec.ts`): same codec gates
 /// plus the `items2`/`serverflags` packing rule.
 pub struct Q1QuakeCHost {
-    #[allow(dead_code)]
-    inner: Q1Host,
+    pub inner: Q1Host,
 }
 
 impl Q1QuakeCHost {

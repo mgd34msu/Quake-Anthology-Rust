@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q2_match_ui; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 match UI live layer.
 //! Port of `src/app/bootstrap/q2-match-ui.ts` (`Q2MatchUi`).

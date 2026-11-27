@@ -12731,7 +12731,6 @@ pub fn browser_case_compare(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// `PacketSender` for the live browser that sends via the bound
 /// `UdpTransport` (TS `sender` in `StartupServerBrowser`).
-#[allow(dead_code)]
 pub struct BrowserSender<'a>(pub &'a LiveServerBrowser);
 
 impl quake_network::common_kernels::PacketSender for BrowserSender<'_> {

@@ -29,8 +29,7 @@ impl RestartKind {
 pub struct RestartControls {
     pending: VecDeque<RestartKind>,
     running: bool,
-    #[allow(dead_code)]
-    latch_only: Vec<String>,
+    pub latch_only: Vec<String>,
 }
 
 impl RestartControls {

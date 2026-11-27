@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_startup_masterlist; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Server master list live layer.
 //! Port of `src/app/bootstrap/server-master-list.ts`

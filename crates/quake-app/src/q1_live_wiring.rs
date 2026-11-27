@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 live wiring: composition helpers that connect the BSP-backed world
 //! hosts to the `Q1Foundation` map spawn and the `MonsterDriver` runtime,
@@ -571,7 +570,6 @@ impl LiveMonsterWorldRegistry {
     }
 }
 
-#[allow(dead_code)]
 fn _assert_world_host_is_monster_host(_host: &Q1MonsterWorldHost) -> &dyn MonsterHost {
     _host
 }

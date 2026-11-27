@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_qvm_grapple_selection; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! QVM grapple selection from installed executables.
 //!

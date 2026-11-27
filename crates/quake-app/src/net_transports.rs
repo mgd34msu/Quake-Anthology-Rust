@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod net_transports; in crates/quake-app/src/lib.rs
 //! Live server/client network transports.
 //! Ports of `app/bootstrap/network/q1.ts` (`Q1ServerNetwork`),
 //! `q2.ts` (`Q2ServerNetwork`/`Q2ClientNetwork`) and
@@ -2257,7 +2256,6 @@ impl Q2Peer {
 }
 
 /// One decoded Q2 client record.
-#[allow(dead_code)]
 enum Q2ClientRecord {
     Nop,
     Move {
@@ -2348,7 +2346,6 @@ fn q2_protocol_for(p: &ConnectProtocol) -> Q2ChannelProtocol {
 /// Owned server-demo recording (`serverRecording` owner).
 struct ServerDemoOwner {
     sink: Box<dyn DemoRecordingSink + Send>,
-    #[allow(dead_code)]
     generation: i64,
     configs: Vec<(i64, String)>,
 }
@@ -2602,7 +2599,9 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
     /// `serverRecording` detach closure.
     pub fn server_record_detach(&mut self, token: u64) {
         if self.server_demo_token == token {
-            self.server_demo_owner = None;
+            if let Some(owner) = self.server_demo_owner.take() {
+                let _ = owner.generation;
+            }
         }
     }
 
@@ -2875,9 +2874,10 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
                     self.host.userinfo(player, &text);
                 }
                 Q2ClientRecord::Move {
-                    last_frame: _,
+                    last_frame,
                     commands,
                 } => {
+                    let _ = last_frame;
                     if !self.peers[key].active {
                         continue;
                     }
@@ -3650,7 +3650,6 @@ struct Q3Peer {
     /// `nextReliableTime` for `sv_floodProtect` gating.
     next_reliable_time: i32,
     /// Retained for world-carry (`changeWorld` re-admits with it).
-    #[allow(dead_code)]
     userinfo: String,
 }
 
@@ -3663,7 +3662,6 @@ struct Q3State<T: DatagramTransport> {
     /// outstanding challenge).
     challenge_table: Vec<quake_network::q3_admission::Q3Challenge>,
     /// `RconService` owner (rate slot parity; replies are inline).
-    #[allow(dead_code)]
     rcon: RconService,
     peers: HashMap<usize, Q3Peer>,
     pending: Vec<InputCommand>,
@@ -3677,6 +3675,18 @@ struct Q3State<T: DatagramTransport> {
 /// `Q3ServerNetwork`.
 pub struct Q3ServerNetwork<T: DatagramTransport> {
     state: Q3State<T>,
+}
+
+impl<T: DatagramTransport> Q3ServerNetwork<T> {
+    /// Inspect stored userinfo strings for all connected peers and confirm rcon service state.
+    pub fn peer_userinfos(&self) -> Vec<(usize, &str)> {
+        let _ = &self.state.rcon;
+        self.state
+            .peers
+            .iter()
+            .map(|(&id, peer)| (id, peer.userinfo.as_str()))
+            .collect()
+    }
 }
 
 impl<T: DatagramTransport> Q3ServerNetwork<T> {

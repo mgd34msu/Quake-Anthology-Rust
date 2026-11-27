@@ -285,7 +285,6 @@ pub struct UnifiedNativeConsumers {
     viewer: Option<ActorId>,
 }
 
-#[allow(dead_code)]
 struct UnifiedNativeConsumerEntry {
     generation: i64,
     edition: String,
@@ -311,6 +310,19 @@ impl UnifiedNativeConsumers {
     /// Current viewer.
     pub fn set_viewer(&mut self, viewer: Option<ActorId>) {
         self.viewer = viewer;
+    }
+
+    /// Number of tracked native consumers that currently expose a HUD view.
+    pub fn active_hud_views(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.view
+                    && (entry.hud_mode.is_some()
+                        || entry.hud_protocol.is_some()
+                        || entry.hud_stats_len.unwrap_or(0) > 0)
+            })
+            .count()
     }
 
     fn current(&self) -> Result<(), String> {

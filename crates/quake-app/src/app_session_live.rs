@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_session_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Application session live legs: client admission and frame execution
 //! plus component-scene receive/prepare/draw execution completion.

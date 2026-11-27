@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod remote_seats; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Remote seat channel validation.
 //!

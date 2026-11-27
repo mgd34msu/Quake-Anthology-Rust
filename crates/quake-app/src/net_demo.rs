@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod net_demo; in crates/quake-app/src/lib.rs
 //! Demo playback state machines.
 //! Port of `src/app/bootstrap/network/q1-demo.ts` (`NetQuakeDemoInput`,
 //! `QuakeWorldDemoInput`, `DemoOperation`, `Q1DemoFrame`,

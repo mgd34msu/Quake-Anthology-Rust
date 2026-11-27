@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod bot_world_host;` to `lib.rs`.
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Concrete game-side bot frame host for `quake-bots` `frame_with_ai`.
 //! Port of `src/app/bootstrap/simulation/bot-world.ts` (`createSharedBotWorld`

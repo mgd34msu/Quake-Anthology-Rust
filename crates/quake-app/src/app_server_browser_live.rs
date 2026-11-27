@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_server_browser_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Server browser query execution live layer.
 //! Port of `src/app/bootstrap/server-browser.ts`

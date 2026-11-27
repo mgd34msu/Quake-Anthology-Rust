@@ -8,8 +8,6 @@
 //! `quake-core::q3_cd_key`, `quake-network::services_online`, `quake-
 //! foundation::EventRing`, `quake-formats` png/wad/palette).
 //!
-//! NEEDS-LIB-REGISTRATION: pub mod app_hosts_a; in crates/quake-app/src/lib.rs
-//! NEEDS-LIB-REGISTRATION: pub mod app_hosts_b; in crates/quake-app/src/lib.rs
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;

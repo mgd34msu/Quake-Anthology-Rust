@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod net_q1_client; in crates/quake-app/src/lib.rs
 //! Q1 native NetQuake application client.
 //! Port of `src/app/bootstrap/network/q1-client.ts` (`Q1ClientNetwork`,
 //! `Q1ApplicationClientHost`, `Q1ClientNetworkOptions`) and the

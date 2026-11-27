@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q1client_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 application-client live (live) layer.
 //! Port of the live client half of `Q1ClientNetwork`

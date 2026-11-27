@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_q3client_overlay_services; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 client overlay + services live layer.
 //! Ports of `src/app/bootstrap/q3-client/overlay.ts` (`drawQ3Overlay`,

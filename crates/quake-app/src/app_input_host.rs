@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod app_input_host;` to crates/quake-app/src/lib.rs (orchestrator-owned; this task must not edit lib.rs).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Application input host state machine.
 //! Port of `src/app/bootstrap/input.ts` (`ApplicationInput`,

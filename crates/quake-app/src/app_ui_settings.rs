@@ -14,7 +14,6 @@
 //! registration stays with the host; this module owns the page plan, the
 //! cvar read/write translation, and the binding descriptors.
 //!
-//! NEEDS-LIB-REGISTRATION: pub mod app_ui_settings; in crates/quake-app/src/lib.rs
 
 use quake_contracts::common::CommandDialect;
 use quake_core::cvars::{CvarFlag, CvarRegistry, Q2CvarFlag};

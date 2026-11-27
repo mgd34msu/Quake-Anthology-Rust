@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod net_q3_client; in crates/quake-app/src/lib.rs
 //! Q3 application client and content matching.
 //! Port of `src/app/bootstrap/network/q3-client.ts` (`Q3ClientNetwork`,
 //! `Q3ApplicationClientHost`, `q3ApplicationClientBindings`), the

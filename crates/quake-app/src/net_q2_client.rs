@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod net_q2_client; in crates/quake-app/src/lib.rs
 //! Q2 application client reception, layout, MVD visibility and GTV.
 //! Port of `src/app/bootstrap/network/q2-client-receiver.ts`
 //! (`Q2ClientReceiver`, `Q2ClientReceiverHost`, token helpers),
@@ -544,8 +543,7 @@ pub trait Q2BspVisibilityHost {
 /// `Q2MvdVisibility`: BSP-backed `MvdVisibility` kernel seam.
 pub struct Q2MvdVisibility<H: Q2BspVisibilityHost> {
     host: Arc<std::sync::Mutex<H>>,
-    #[allow(dead_code)]
-    applied_bits: Vec<u8>,
+    pub applied_bits: Vec<u8>,
 }
 
 impl<H: Q2BspVisibilityHost> Q2MvdVisibility<H> {

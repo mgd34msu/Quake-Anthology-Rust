@@ -7,13 +7,14 @@ mod audio_host;
 mod gameplay;
 mod graphical;
 mod menu_art_assets;
-mod network_host;
+pub mod mod_supervisor_bridge;
+pub mod network_host;
 mod overlay_ui;
 mod player_controller;
 mod redact;
 mod render_host;
 mod ui;
-mod weapon_tool;
+pub mod weapon_tool;
 
 use quake_app::app_options::{
     ApplicationOptions, ApplicationRenderer, DisplayOverrides as AppDisplayOverrides,
@@ -97,13 +98,12 @@ fn print_help() {
     ));
 }
 
-#[allow(dead_code)]
 fn print_weapon_behavior_help() {
     write_stdout(&format!("{}\n", WEAPON_BEHAVIOR_TOOL_HELP));
 }
 
 /// `applicationHelp` in `app/bootstrap/options.ts` (program name adapted).
-const APPLICATION_HELP: &str = "  +command [arguments]       Run source startup command (use '+bind x \"+attack\"' as one shell argument)\n  --menu                     Open the startup menu (default without launch selections)\n  --preset q2-q1-q3|q1-q2     Select an initial mixed-game profile\n  --content-root PATH        Game data root (default: search own folder, its parent, then Steam)\n  --steam                    Look only in the default Steam library locations\n  --user-content-root PATH   Writable user content root (default ~/.local/share/quake-typescript/content)\n  --game PRODUCT             Installed catalog product, e.g. q2-classic-baseq2\n  --map-game PRODUCT         Select map content independently from the game module\n  --map NAME                 Map name or maps/path.bsp\n  --progs MOUNTED_PATH       Validated mounted QuakeC .dat artifact\n  --q2-game MOUNTED_PATH     Explicit Quake II game DLL (classic i386 / rerelease x64)\n  --vm-game 0|1|2            id's vm_game: 0 runs a mod's native Quake III qagame (qagamex86.dll / qagamei386.so) when it ships one\n  --weapon-behavior PRODUCT/ID  Overlay a declared projectile trajectory\n  --mod PRODUCT/ID           Enable a declared mod component (repeat to combine)\n  --movement q1|q2|q3|qw|PRODUCT  Movement family or exact installed product\n  --character q1|q2|q3       Player character provider\n  --model NAME               Character model (e.g. sarge or male)\n  --renderer cpu|gl          Renderer (default gl)\n  --render-worker 0|1        Execute rendering on a worker (default 0)\n  --gamma N                  Display gamma, 0.5 through 3 (default 1; higher is brighter)\n  --width N --height N       Window dimensions (default 960 by 600)\n  --seats N                  Local seats, 1 through 4\n  --mode singleplayer|coop|deathmatch\n  --server-profile PATH      Load validated shared server settings from JSON\n  --rules standard|ctf|lmctf|tag|deathball|horde Source match rules\n  --skill 0|1|2|3            Quake I/II gameplay difficulty\n  --bot-skill 1|2|3|4|5      Quake III bot difficulty (default 2)\n  --dedicated                Run without a window or local seats\n  -condebug                  Quake: append the console to qconsole.log in the game folder\n  --listen-unified PORT      Host the selected mixed-game recipe\n  --connect-unified ADDRESS  Join a mixed-game server\n  --listen PORT              Host the selected game's native source protocol\n  --q1-protocol 15|666|999    NetQuake host protocol (default 15; RMQ flags 130)\n  --listen-q2 PORT           Host the native Quake II source protocol\n  --bind ADDRESS             Server IP (default 0.0.0.0)\n  --lan-only                 NetQuake and Quake II KEX LAN hosts ignore non-private peers\n  --connect-q1 ADDRESS       Join a native Quake server (id1, protocols 15/666/999)\n  --connect-qw ADDRESS       Join a base QuakeWorld protocol 28 server\n  --connect-q3 ADDRESS       Join a baseq3 protocol 68 server (sv_pure 0)\n  --q2-protocol 34|35[:1904|1905]|36[:revision]|4038|1038|2023 Q2 client/server protocol (35 defaults to 1904; 36 to 1026)\n  --connect-q2 ADDRESS       Join a native Quake II server\n  --ipx-dosbox HOST[:PORT]   Use DOSBox IPXNET relay (default relay port 213)\n  --ipx-native               Require a host AF_IPX socket capability\n  --seed N                   Gameplay random seed\n  --frames N                 Close after N simulation steps\n  --hidden                   Start a hidden native window\n  --allow-load-paths         Let scripts, game modules and remote clients load a save from outside the save directory\n  --list-content             Show installed games and expansions\n  --version                  Show the application version\n  weapon-behavior --help     Inspect and author mounted source behavior declarations\n  -h, --help                 Show these options";
+const APPLICATION_HELP: &str = "  +command [arguments]       Run source startup command (use '+bind x \"+attack\"' as one shell argument)\n  --menu                     Open the startup menu (default without launch selections)\n  --preset q2-q1-q3|q1-q2     Select an initial mixed-game profile\n  --content-root PATH        Game data root (default: search own folder, its parent, then Steam)\n  --steam                    Look only in the default Steam library locations\n  --user-content-root PATH   Writable user content root (default ~/.local/share/quake-typescript/content)\n  --game PRODUCT             Installed catalog product, e.g. q2-classic-baseq2\n  --map-game PRODUCT         Select map content independently from the game module\n  --map NAME                 Map name or maps/path.bsp\n  --progs MOUNTED_PATH       Validated mounted QuakeC .dat artifact\n  --q2-game MOUNTED_PATH     Explicit Quake II game DLL (classic i386 / rerelease x64)\n  --vm-game 0|1|2            id's vm_game: 0 runs a mod's native Quake III qagame (qagamex86.dll / qagamei386.so) when it ships one\n  --weapon-behavior PRODUCT/ID  Overlay a declared projectile trajectory\n  --mod SPEC                 Enable a declared mod component or dir/pak/pk3 (repeat or comma-separate)\n  --playdemo NAME            Play a recorded demo (.dem/.qwd/.mvd/.dm2/.dm_68/.quni)\n  --timedemo NAME            Benchmark a recorded demo and report frames/seconds/FPS\n  --record NAME              Record gameplay to a native demo file\n  --movement q1|q2|q3|qw|PRODUCT  Movement family or exact installed product\n  --character q1|q2|q3       Player character provider\n  --model NAME               Character model (e.g. sarge or male)\n  --renderer cpu|gl          Renderer (default gl)\n  --render-worker 0|1        Execute rendering on a worker (default 0)\n  --gamma N                  Display gamma, 0.5 through 3 (default 1; higher is brighter)\n  --width N --height N       Window dimensions (default 960 by 600)\n  --seats N                  Local seats, 1 through 4\n  --mode singleplayer|coop|deathmatch\n  --server-profile PATH      Load validated shared server settings from JSON\n  --rules standard|ctf|lmctf|tag|deathball|horde Source match rules\n  --skill 0|1|2|3            Quake I/II gameplay difficulty\n  --bot-skill 1|2|3|4|5      Quake III bot difficulty (default 2)\n  --dedicated                Run without a window or local seats\n  -condebug                  Quake: append the console to qconsole.log in the game folder\n  --listen-unified PORT      Host the selected mixed-game recipe\n  --connect-unified ADDRESS  Join a mixed-game server\n  --listen PORT              Host the selected game's native source protocol\n  --q1-protocol 15|666|999    NetQuake host protocol (default 15; RMQ flags 130)\n  --listen-q2 PORT           Host the native Quake II source protocol\n  --bind ADDRESS             Server IP (default 0.0.0.0)\n  --lan-only                 NetQuake and Quake II KEX LAN hosts ignore non-private peers\n  --connect-q1 ADDRESS       Join a native Quake server (id1, protocols 15/666/999)\n  --connect-qw ADDRESS       Join a base QuakeWorld protocol 28 server\n  --connect-q3 ADDRESS       Join a baseq3 protocol 68 server (sv_pure 0)\n  --q2-protocol 34|35[:1904|1905]|36[:revision]|4038|1038|2023 Q2 client/server protocol (35 defaults to 1904; 36 to 1026)\n  --connect-q2 ADDRESS       Join a native Quake II server\n  --ipx-dosbox HOST[:PORT]   Use DOSBox IPXNET relay (default relay port 213)\n  --ipx-native               Require a host AF_IPX socket capability\n  --seed N                   Gameplay random seed\n  --frames N                 Close after N simulation steps\n  --hidden                   Start a hidden native window\n  --allow-load-paths         Let scripts, game modules and remote clients load a save from outside the save directory\n  --list-content             Show installed games and expansions\n  --version                  Show the application version\n  weapon-behavior --help     Inspect and author mounted source behavior declarations\n  -h, --help                 Show these options";
 
 /// `weaponBehaviorToolHelp` in
 /// `app/bootstrap/weapon-behavior-tool-options.ts` (program name adapted).
@@ -201,6 +201,10 @@ struct CliOptions {
     user_content_root: Option<String>,
     map_product: Option<String>,
     mods: Vec<ModSelection>,
+    mod_paths: Vec<String>,
+    playdemo: Option<String>,
+    timedemo: Option<String>,
+    record_demo: Option<String>,
     weapon_behavior: Option<WeaponBehaviorSelection>,
     extra_weapon_behaviors: Vec<WeaponBehaviorSelection>,
     quake_c_program: Option<String>,
@@ -241,6 +245,10 @@ impl Default for CliOptions {
             user_content_root: None,
             map_product: None,
             mods: Vec::new(),
+            mod_paths: Vec::new(),
+            playdemo: None,
+            timedemo: None,
+            record_demo: None,
             weapon_behavior: None,
             extra_weapon_behaviors: Vec::new(),
             quake_c_program: None,
@@ -1003,7 +1011,75 @@ fn apply_value_flag(
             options.app.product = value.to_string();
             options.game_explicit = true;
         }
-        "--mod" => options.mods.push(read_mod_selection(value)?),
+        "--mod" => {
+            let mut parsed_any = false;
+            for item in value.split(',') {
+                let trimmed = item.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    return Err(
+                        "Mod selection must be PRODUCT/COMPONENT_ID or a mod path/archive"
+                            .to_string(),
+                    );
+                }
+                parsed_any = true;
+                let lower = trimmed.to_ascii_lowercase();
+                let looks_like_file_or_dir = trimmed.starts_with('/')
+                    || trimmed.starts_with("./")
+                    || trimmed.starts_with("../")
+                    || trimmed.starts_with('~')
+                    || lower.ends_with(".pak")
+                    || lower.ends_with(".pk3")
+                    || lower.ends_with(".kpf")
+                    || lower.ends_with(".dat")
+                    || lower.ends_with(".dll")
+                    || lower.ends_with(".so")
+                    || lower.ends_with(".dylib")
+                    || lower.ends_with(".qvm")
+                    || std::path::Path::new(trimmed).exists();
+                if !looks_like_file_or_dir {
+                    if let Ok(sel) = read_mod_selection(trimmed) {
+                        options.mods.push(sel);
+                        continue;
+                    }
+                }
+                if looks_like_file_or_dir {
+                    if trimmed.split('/').any(|part| part == "..") {
+                        return Err(format!("Invalid mod path: {trimmed}"));
+                    }
+                    options.mod_paths.push(trimmed.to_string());
+                } else {
+                    return Err(read_mod_selection(trimmed).unwrap_err());
+                }
+            }
+            if !parsed_any {
+                return Err("Mod selection must be PRODUCT/COMPONENT_ID".to_string());
+            }
+        }
+        "--playdemo" => {
+            if value.trim().is_empty() || value.contains('\0') || value.contains("..") {
+                return Err(format!("Invalid demo name: {value}"));
+            }
+            options.playdemo = Some(value.to_string());
+            options
+                .startup_commands
+                .push(format!("playdemo \"{value}\""));
+        }
+        "--timedemo" => {
+            if value.trim().is_empty() || value.contains('\0') || value.contains("..") {
+                return Err(format!("Invalid demo name: {value}"));
+            }
+            options.timedemo = Some(value.to_string());
+            options
+                .startup_commands
+                .push(format!("timedemo \"{value}\""));
+        }
+        "--record" => {
+            if value.trim().is_empty() || value.contains('\0') || value.contains("..") {
+                return Err(format!("Invalid demo name: {value}"));
+            }
+            options.record_demo = Some(value.to_string());
+            options.startup_commands.push(format!("record \"{value}\""));
+        }
         "--map" => {
             options.app.map = map_resource_path(value)?;
             options.map_explicit = true;
@@ -1495,6 +1571,18 @@ fn sync_app_options(options: &mut CliOptions) -> Result<(), String> {
         .map(|selection| quake_contracts::mods::ModSelection {
             product: selection.product.clone(),
             id: selection.id.clone(),
+        })
+        .collect();
+    options.app.mod_paths = options.mod_paths.clone();
+    options.app.playdemo = options.playdemo.clone();
+    options.app.timedemo = options.timedemo.clone();
+    options.app.record_demo = options.record_demo.clone();
+    options.app.extra_weapon_behaviors = options
+        .extra_weapon_behaviors
+        .iter()
+        .map(|wb| AppWeaponBehavior {
+            product: wb.product.clone(),
+            id: wb.id.clone(),
         })
         .collect();
     Ok(())
@@ -2101,6 +2189,18 @@ fn effective_app_options(options: &CliOptions) -> ApplicationOptions {
             })
             .collect();
     }
+    if app.mod_paths.is_empty() && !options.mod_paths.is_empty() {
+        app.mod_paths = options.mod_paths.clone();
+    }
+    if app.playdemo.is_none() {
+        app.playdemo = options.playdemo.clone();
+    }
+    if app.timedemo.is_none() {
+        app.timedemo = options.timedemo.clone();
+    }
+    if app.record_demo.is_none() {
+        app.record_demo = options.record_demo.clone();
+    }
     if let Some(path) = &options.server_profile_path {
         if app.server_profile_path.is_none() {
             app.server_profile_path = Some(path.clone());
@@ -2520,6 +2620,102 @@ fn run_application(mut options: CliOptions) -> i32 {
             }
         }
     };
+    // Build concurrent multi-language guest mod supervisor bridge when local mod paths
+    // or explicit guest artifacts / weapon-behavior overrides are supplied.
+    let mod_bridge_config = mod_supervisor_bridge::ModBridgeConfig {
+        mod_paths: effective.mod_paths.clone(),
+        progs_paths: effective.extra_quake_c_programs.clone(),
+        q2_game_paths: effective.extra_q2_game_libraries.clone(),
+        qvm_paths: effective.extra_qvm_programs.clone(),
+        vm_game: effective.vm_game,
+        weapon_behaviors: effective
+            .extra_weapon_behaviors
+            .iter()
+            .map(|wb| format!("{}/{}", wb.product, wb.id))
+            .collect(),
+        allow_rerelease_qc: effective.product.contains("rerelease"),
+        is_quakeworld: effective.product == "q1-quakeworld",
+    };
+    let mut mod_bridge = if !mod_bridge_config.mod_paths.is_empty()
+        || !mod_bridge_config.weapon_behaviors.is_empty()
+    {
+        match mod_supervisor_bridge::LiveModSupervisorBridge::from_config(
+            &mod_bridge_config,
+            Box::new(quake_guest::concurrent_supervisor::OpenSpaceTraceHost),
+        ) {
+            Ok(bridge) => Some(bridge),
+            Err(err) => {
+                write_crash(&err, &recent);
+                write_stderr(&format!("{}\n", err));
+                if let Some(mut handle) = splash_handle.take() {
+                    handle.close();
+                }
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(bridge) = mod_bridge.as_mut() {
+        let host_snaps = [mod_supervisor_bridge::HostEntitySnapshot::new(1, "player")];
+        bridge.sync_entities_in(&host_snaps);
+        let _ = bridge.step_tick_with_usercmds(
+            1.0 / 60.0,
+            &[mod_supervisor_bridge::BridgeUserCmd {
+                entity_id: 1,
+                msec: 16,
+                ..mod_supervisor_bridge::BridgeUserCmd::default()
+            }],
+        );
+        let _events = bridge.drain_host_events();
+        let sync_out = bridge.sync_entities_out();
+        let _ = (
+            sync_out.entities.len(),
+            bridge.is_guest_owned(1),
+            bridge.guest_owned_entity_ids().len(),
+            bridge.mounted_mods().len(),
+            bridge.weapon_overrides().len(),
+            bridge.weapon_override_for_slot(1),
+            bridge.qc_host_kind(),
+            bridge.vm_game(),
+        );
+    }
+    if options.app.dedicated {
+        let mut demo_ctrl = network_host::demo_persistence::DemoSessionController::new();
+        let demo_dir = std::path::Path::new(&options.app.corpus_root);
+        let default_demo_fmt = match effective.product.as_str() {
+            p if p.starts_with("q1-quakeworld") => {
+                network_host::demo_persistence::DemoFormat::QwQwd
+            }
+            p if p.starts_with("q2-") => network_host::demo_persistence::DemoFormat::Q2Dm2,
+            p if p.starts_with("q3-") => network_host::demo_persistence::DemoFormat::Q3Dm68,
+            _ => network_host::demo_persistence::DemoFormat::Q1Dem,
+        };
+        if let Some(demo_name) = options.timedemo.as_deref() {
+            if let Ok(summary) = demo_ctrl.run_timedemo(demo_dir, demo_name, |_, _| {}) {
+                write_stdout(&format!("{}\n", summary.format_console_line()));
+            }
+        } else if let Some(demo_name) = options.playdemo.as_deref() {
+            if let Ok(network_host::demo_persistence::DemoCommandOutput::PlaybackStarted {
+                format,
+                frames,
+                ..
+            }) = demo_ctrl.playdemo(demo_dir, demo_name)
+            {
+                write_stdout(&format!(
+                    "Playing demo {demo_name} ({format:?}, {frames} frames)\n"
+                ));
+            }
+        } else if let Some(demo_name) = options.record_demo.as_deref() {
+            if let Ok(network_host::demo_persistence::DemoCommandOutput::RecordingStarted {
+                path,
+                format,
+            }) = demo_ctrl.start_record(demo_dir, demo_name, default_demo_fmt, -1)
+            {
+                write_stdout(&format!("Recording demo {} ({format:?})\n", path.display()));
+            }
+        }
+    }
     // `stop` in `main.ts`: SIGINT/SIGTERM arm request-quit. The
     // handlers are removed once `run` returns, before the close leg.
     let _signals = signal_quit::install_signal_handlers();

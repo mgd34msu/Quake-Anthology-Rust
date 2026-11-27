@@ -179,7 +179,7 @@ pub fn create_selected_q2_arsenal(
 }
 
 /// `createSelectedQ3Arsenal` product gate (`runtime.ts`): the Q3 kernel
-/// lives in `sim_strategy_arsenal_q3` (NEEDS-LIB-REGISTRATION); this
+/// lives in `sim_strategy_arsenal_q3` (registered in `crate::sim_strategy_arsenal_q3`); this
 /// gate mirrors its validation without importing that module so this
 /// file stays standalone. Returns the factory error strings verbatim.
 pub fn create_selected_q3_product(product: &str) -> Result<bool, String> {

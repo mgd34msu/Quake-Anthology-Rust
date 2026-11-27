@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_rerelease_presentation; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 rerelease presentation live layer.
 //! Port of `src/app/bootstrap/rerelease-presentation.ts`

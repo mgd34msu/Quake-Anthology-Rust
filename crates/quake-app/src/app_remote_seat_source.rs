@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_remote_seat_source; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Remote seat source live layer.
 //! Port of `src/app/bootstrap/remote-seat-source.ts`

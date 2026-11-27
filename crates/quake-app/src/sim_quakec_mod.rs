@@ -327,8 +327,7 @@ const STATE_PROMPT_CHOICE: usize = 6;
 const STATE_STAT: usize = 7;
 const STATE_LIGHT_STYLE: usize = 8;
 const STATE_NAME: usize = 9;
-#[allow(dead_code)]
-const STATE_COLORS: usize = 10;
+pub const STATE_COLORS: usize = 10;
 const STATE_FRAGS: usize = 11;
 const STATE_PING: usize = 12;
 const STATE_SOCIAL: usize = 13;

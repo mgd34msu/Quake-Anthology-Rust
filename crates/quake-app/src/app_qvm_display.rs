@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_qvm_display; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! QVM display syscall host (live class).
 //!
