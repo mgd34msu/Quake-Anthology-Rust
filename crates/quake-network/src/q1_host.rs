@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q1_host; in crates/quake-network/src/lib.rs
 //! Q1 client/server session hosts.
 //! Port of `src/network/q1/session.ts` (`QuakeWorldSignonServer`
 //! download engine: `download`/`nextdl` with 768-byte blocks and

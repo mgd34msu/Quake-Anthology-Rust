@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod q2_codec_dispatch;` to crates/quake-network/src/lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 codec dispatch (`Q2WireCodec` unified dispatch).
 //! Port of `src/network/q2/codec.ts` (`Q2WireCodec`, `q2CodecSupport`,
@@ -141,6 +140,13 @@ pub fn clc_move_has_checksum(kind: Q2ChannelProtocolKind) -> bool {
     matches!(kind, Q2ChannelProtocolKind::Classic)
 }
 
+/// Per-protocol zpacket server command (q2proto `zpacket_cmd`):
+/// `svc_r1q2_zpacket` for R1Q2/Q2PRO, `svc_q2repro_zpacket` for
+/// Q2rePRO, `None` for vanilla and KEX (no deflated server messages).
+pub fn codec_zpacket_cmd(kind: Q2ChannelProtocolKind) -> Option<u8> {
+    crate::zpacket::zpacket_cmd(kind)
+}
+
 /// Frame opcode split (`codec.ts` `opcode`).
 pub fn codec_opcode(kind: Q2ChannelProtocolKind, raw: u8) -> (u8, u8) {
     q2_opcode(kind, raw)
@@ -263,6 +269,28 @@ impl Q2CodecDispatch {
         };
         self.inner.message = previous;
         outcome
+    }
+
+    /// zpacket command of the selected codec (`zpacket_cmd`).
+    pub fn zpacket_cmd(&self) -> Option<u8> {
+        codec_zpacket_cmd(self.inner.protocol.kind)
+    }
+
+    /// True when `opcode` opens a zpacket for the selected codec.
+    pub fn is_zpacket(&self, opcode: u8) -> bool {
+        self.zpacket_cmd() == Some(opcode)
+    }
+
+    /// Server-side zpacket wrap with the selected codec's command
+    /// (`q2proto_server_write_zpacket`); `None` when the codec cannot
+    /// deflate or compression does not pay off.
+    pub fn wrap_zpacket(&self, data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+        crate::zpacket::try_wrap_z_packet_for(self.inner.protocol.kind, data, max_out)
+    }
+
+    /// Inflates a zpacket body (bytes after the command byte).
+    pub fn read_zpacket(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        crate::zpacket::read_z_packet_payload(payload)
     }
 
     /// `clcMoveHasChecksum` for the selected codec.
@@ -475,5 +503,61 @@ pub fn to_vanilla_frame_params<'a>(params: &FrameWriteParams<'a>) -> Q2FrameWrit
         areabits: params.areabits,
         ps_from: params.ps_from,
         ps_to: params.ps_to,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zpacket::{SVC_Q2REPRO_ZPACKET, SVC_R1Q2_ZPACKET};
+
+    #[test]
+    fn dispatch_zpacket_cmd_per_protocol() {
+        let cases = [
+            (Q2ChannelProtocolKind::Classic, 34u16, None),
+            (Q2ChannelProtocolKind::R1q2, 35, Some(SVC_R1Q2_ZPACKET)),
+            (Q2ChannelProtocolKind::Q2pro, 36, Some(SVC_R1Q2_ZPACKET)),
+            (
+                Q2ChannelProtocolKind::Rerelease,
+                1038,
+                Some(SVC_Q2REPRO_ZPACKET),
+            ),
+            (
+                Q2ChannelProtocolKind::PrivateClassic,
+                4038,
+                Some(SVC_Q2REPRO_ZPACKET),
+            ),
+            (Q2ChannelProtocolKind::Kex, 2023, None),
+        ];
+
+        let mut payload = vec![10u8, 2];
+        payload.extend(std::iter::repeat_n(b'q', 160));
+        payload.push(0);
+
+        for (kind, version, expected_cmd) in cases {
+            let dispatch = Q2CodecDispatch::new(Q2ChannelProtocol { kind, version }).unwrap();
+            assert_eq!(dispatch.zpacket_cmd(), expected_cmd);
+            assert_eq!(codec_zpacket_cmd(kind), expected_cmd);
+            match expected_cmd {
+                Some(cmd) => {
+                    assert!(dispatch.is_zpacket(cmd));
+                    let other = if cmd == SVC_R1Q2_ZPACKET {
+                        SVC_Q2REPRO_ZPACKET
+                    } else {
+                        SVC_R1Q2_ZPACKET
+                    };
+                    assert!(!dispatch.is_zpacket(other));
+                    let wrapped = dispatch.wrap_zpacket(&payload, 1400).unwrap();
+                    assert_eq!(wrapped[0], cmd);
+                    let decoded = dispatch.read_zpacket(&wrapped[1..]).unwrap();
+                    assert_eq!(decoded, payload);
+                }
+                None => {
+                    assert!(!dispatch.is_zpacket(SVC_R1Q2_ZPACKET));
+                    assert!(!dispatch.is_zpacket(SVC_Q2REPRO_ZPACKET));
+                    assert!(dispatch.wrap_zpacket(&payload, 1400).is_none());
+                }
+            }
+        }
     }
 }

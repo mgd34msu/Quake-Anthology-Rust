@@ -113,7 +113,6 @@ pub fn copy_snapshot(snapshot: &Snapshot) -> Snapshot {
 /// Per-client frame history.
 pub struct Q3ServerSnapshotHistory {
     entities: Q3SnapshotEntities,
-    #[allow(dead_code)]
     product: Product,
     baseline: Box<dyn Fn(i32) -> EntityState>,
     frames: Vec<Q3ServerFrame>,
@@ -122,7 +121,7 @@ pub struct Q3ServerSnapshotHistory {
 impl Q3ServerSnapshotHistory {
     pub fn new(
         entities: Q3SnapshotEntities,
-        #[allow(dead_code)] product: Product,
+        product: Product,
         baseline: impl Fn(i32) -> EntityState + 'static,
     ) -> Self {
         let mut frames = Vec::new();
@@ -143,6 +142,10 @@ impl Q3ServerSnapshotHistory {
             baseline: Box::new(baseline),
             frames,
         }
+    }
+
+    pub fn product(&self) -> Product {
+        self.product
     }
 
     pub fn frame(&self, sequence: usize) -> &Q3ServerFrame {

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q2_mvd; in crates/quake-network/src/lib.rs
 //! Q2 MVD playback, GTV broadcast/transport and KEX LAN kernels.
 //! Port of `src/network/q2/mvd-playback.ts` (`MvdPlayback`,
 //! `MvdVisibility`), `src/network/q2/mvd-broadcast.ts`

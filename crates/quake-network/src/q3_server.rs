@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q3_server; in crates/quake-network/src/lib.rs
 //! Q3 server connection host.
 //! Port of `src/network/q3/server.ts` (`Q3ServerConnection`,
 //! `q3RateMilliseconds`) and `src/network/q3/download.ts`

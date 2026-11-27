@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q2_server_messages; in crates/quake-network/src/lib.rs
 //! Q2 server message encode/decode kernel.
 //! Port of `src/network/q2/server-messages.ts` (`Q2ServerMessageReader`,
 //! `Q2ServerEvent`, `Q2ServerRecord`), `src/network/q2/server-write.ts`
@@ -2184,12 +2183,8 @@ impl Q2ServerMessageReader {
                 ));
                 continue;
             }
-            if (opcode == 21
-                && matches!(
-                    self.protocol.kind,
-                    Q2ChannelProtocolKind::R1q2 | Q2ChannelProtocolKind::Q2pro
-                ))
-                || (opcode == 34 && self.is_rerelease())
+            if u8::try_from(opcode)
+                .is_ok_and(|cmd| crate::zpacket::is_zpacket_cmd(self.protocol.kind, cmd))
             {
                 let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
                 let payload = crate::zpacket::read_z_packet_payload(&remaining)

@@ -3,7 +3,6 @@
 //! Port of `simulationSaveReader` / `savedSimulationSettings` /
 //! `nativeQ2SavedClients` from `app/bootstrap/simulation/save.ts`.
 
-#[allow(unused_imports)]
 use crate::q3_guest_runtime::GuestClient;
 use crate::save_image::ProviderCheckpoint;
 use crate::save_value::{decode_checkpoint_value, SaveFormatError, SaveReader};

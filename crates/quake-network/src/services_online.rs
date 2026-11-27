@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod services_online; in crates/quake-network/src/lib.rs
 //! Local online services: accounts, lobbies, rankings.
 //! Port of `src/network/services/online.ts` (`LocalAuthorization`,
 //! `LocalLobbyService`, `LocalRankingService`, `AddonCatalogEntry`,
@@ -672,7 +671,7 @@ fn format_float(value: f64) -> String {
     }
 }
 
-fn parse_map(text: &str) -> Result<json_value, String> {
+fn parse_map(text: &str) -> Result<JsonValue, String> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         offset: 0,
@@ -687,14 +686,13 @@ fn parse_map(text: &str) -> Result<json_value, String> {
 }
 
 #[derive(Debug)]
-#[allow(non_camel_case_types)]
-enum json_value {
+enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),
     Text(String),
-    List(Vec<json_value>),
-    Record(HashMap<String, json_value>),
+    List(Vec<JsonValue>),
+    Record(HashMap<String, JsonValue>),
 }
 
 struct JsonParser<'a> {
@@ -711,7 +709,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<json_value, String> {
+    fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_ws();
         let byte = *self
             .bytes
@@ -720,16 +718,16 @@ impl<'a> JsonParser<'a> {
         match byte {
             b'{' => self.parse_record(),
             b'[' => self.parse_list(),
-            b'"' => Ok(json_value::Text(self.parse_text()?)),
-            b't' => self.parse_literal("true", json_value::Bool(true)),
-            b'f' => self.parse_literal("false", json_value::Bool(false)),
-            b'n' => self.parse_literal("null", json_value::Null),
+            b'"' => Ok(JsonValue::Text(self.parse_text()?)),
+            b't' => self.parse_literal("true", JsonValue::Bool(true)),
+            b'f' => self.parse_literal("false", JsonValue::Bool(false)),
+            b'n' => self.parse_literal("null", JsonValue::Null),
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err("Invalid JSON value".to_string()),
         }
     }
 
-    fn parse_literal(&mut self, literal: &str, value: json_value) -> Result<json_value, String> {
+    fn parse_literal(&mut self, literal: &str, value: JsonValue) -> Result<JsonValue, String> {
         if self.bytes[self.offset..].starts_with(literal.as_bytes()) {
             self.offset += literal.len();
             Ok(value)
@@ -738,13 +736,13 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_record(&mut self) -> Result<json_value, String> {
+    fn parse_record(&mut self) -> Result<JsonValue, String> {
         self.offset += 1;
         let mut record = HashMap::new();
         self.skip_ws();
         if self.bytes.get(self.offset) == Some(&b'}') {
             self.offset += 1;
-            return Ok(json_value::Record(record));
+            return Ok(JsonValue::Record(record));
         }
         loop {
             self.skip_ws();
@@ -761,20 +759,20 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.offset += 1,
                 Some(&b'}') => {
                     self.offset += 1;
-                    return Ok(json_value::Record(record));
+                    return Ok(JsonValue::Record(record));
                 }
                 _ => return Err("Invalid JSON record tail".to_string()),
             }
         }
     }
 
-    fn parse_list(&mut self) -> Result<json_value, String> {
+    fn parse_list(&mut self) -> Result<JsonValue, String> {
         self.offset += 1;
         let mut values = Vec::new();
         self.skip_ws();
         if self.bytes.get(self.offset) == Some(&b']') {
             self.offset += 1;
-            return Ok(json_value::List(values));
+            return Ok(JsonValue::List(values));
         }
         loop {
             let value = self.parse_value()?;
@@ -784,7 +782,7 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.offset += 1,
                 Some(&b']') => {
                     self.offset += 1;
-                    return Ok(json_value::List(values));
+                    return Ok(JsonValue::List(values));
                 }
                 _ => return Err("Invalid JSON list tail".to_string()),
             }
@@ -847,7 +845,7 @@ impl<'a> JsonParser<'a> {
         Err("Truncated JSON text".to_string())
     }
 
-    fn parse_number(&mut self) -> Result<json_value, String> {
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.offset;
         while self.offset < self.bytes.len()
             && matches!(
@@ -865,20 +863,20 @@ impl<'a> JsonParser<'a> {
         if !number.is_finite() {
             return Err("Invalid JSON number".to_string());
         }
-        Ok(json_value::Number(number))
+        Ok(JsonValue::Number(number))
     }
 }
 
 fn parse_account_save(text: &str) -> Result<HashMap<String, AccountRecord>, String> {
     let root = parse_map(text)?;
-    let json_value::Record(root) = root else {
+    let JsonValue::Record(root) = root else {
         return Err("Invalid local account save".to_string());
     };
     match root.get("version") {
-        Some(json_value::Number(1.0)) => {}
+        Some(JsonValue::Number(1.0)) => {}
         _ => return Err("Invalid local account save".to_string()),
     }
-    let json_value::List(rows) = root
+    let JsonValue::List(rows) = root
         .get("accounts")
         .ok_or_else(|| "Invalid local account save".to_string())?
     else {
@@ -887,20 +885,20 @@ fn parse_account_save(text: &str) -> Result<HashMap<String, AccountRecord>, Stri
     let mut accounts = HashMap::new();
     let mut ids = HashSet::new();
     for row in rows {
-        let json_value::Record(row) = row else {
+        let JsonValue::Record(row) = row else {
             return Err("Invalid account record".to_string());
         };
-        let json_value::Record(account) = row
+        let JsonValue::Record(account) = row
             .get("account")
             .ok_or_else(|| "Invalid account record".to_string())?
         else {
             return Err("Invalid account record".to_string());
         };
         let (
-            Some(json_value::Text(id)),
-            Some(json_value::Text(name)),
-            Some(json_value::Text(salt)),
-            Some(json_value::Text(hash)),
+            Some(JsonValue::Text(id)),
+            Some(JsonValue::Text(name)),
+            Some(JsonValue::Text(salt)),
+            Some(JsonValue::Text(hash)),
         ) = (
             account.get("id"),
             account.get("name"),
@@ -943,18 +941,18 @@ fn parse_account_save(text: &str) -> Result<HashMap<String, AccountRecord>, Stri
 
 fn parse_ranking_save(text: &str) -> Result<Vec<RankingReport>, String> {
     let root = parse_map(text)?;
-    let json_value::List(rows) = root else {
+    let JsonValue::List(rows) = root else {
         return Err("Invalid ranking save".to_string());
     };
     let mut reports = Vec::new();
     for row in &rows {
-        let json_value::Record(row) = row else {
+        let JsonValue::Record(row) = row else {
             return Err("Invalid ranking report".to_string());
         };
         let (
-            Some(json_value::Text(match_id)),
-            Some(json_value::Text(rules)),
-            Some(json_value::List(players)),
+            Some(JsonValue::Text(match_id)),
+            Some(JsonValue::Text(rules)),
+            Some(JsonValue::List(players)),
         ) = (row.get("match"), row.get("rules"), row.get("players"))
         else {
             return Err("Invalid ranking report".to_string());
@@ -964,14 +962,14 @@ fn parse_ranking_save(text: &str) -> Result<Vec<RankingReport>, String> {
         }
         let mut parsed_players = Vec::new();
         for player in players {
-            let json_value::Record(player) = player else {
+            let JsonValue::Record(player) = player else {
                 return Err("Invalid ranked player".to_string());
             };
             let (
-                Some(json_value::Text(account)),
-                Some(json_value::Number(score)),
-                Some(json_value::Bool(won)),
-                Some(json_value::List(pairs)),
+                Some(JsonValue::Text(account)),
+                Some(JsonValue::Number(score)),
+                Some(JsonValue::Bool(won)),
+                Some(JsonValue::List(pairs)),
             ) = (
                 player.get("account"),
                 player.get("score"),
@@ -986,14 +984,13 @@ fn parse_ranking_save(text: &str) -> Result<Vec<RankingReport>, String> {
             }
             let mut statistics = BTreeMap::new();
             for pair in pairs {
-                let json_value::List(pair) = pair else {
+                let JsonValue::List(pair) = pair else {
                     return Err("Invalid rank statistic".to_string());
                 };
                 if pair.len() != 2 {
                     return Err("Invalid rank statistic".to_string());
                 }
-                let (json_value::Text(key), json_value::Number(value)) = (&pair[0], &pair[1])
-                else {
+                let (JsonValue::Text(key), JsonValue::Number(value)) = (&pair[0], &pair[1]) else {
                     return Err("Invalid rank statistic".to_string());
                 };
                 statistics.insert(key.clone(), *value);

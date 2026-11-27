@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: add `pub mod q2_client_messages;` to crates/quake-network/src/lib.rs
 //! Q2 client message dispatch (`readQ2ClientMessages`) and move/batch
 //! encoders.
 //! Port of `src/network/q2/client-messages.ts` (`readQ2ClientMessages`,

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod services_admin; in crates/quake-network/src/lib.rs
 //! Server administration services.
 //! Port of `src/network/services/admin.ts` (`IpFilterList`,
 //! `FloodLimiter`, `ConnectionlessGate`, `SourceChatFlood`,

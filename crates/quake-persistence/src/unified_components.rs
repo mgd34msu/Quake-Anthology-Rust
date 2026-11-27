@@ -724,8 +724,3 @@ pub fn write_native_frames(sources: &[UnifiedNativeFrame]) -> Value {
         .collect();
     Value::Array(rows)
 }
-
-#[allow(dead_code)]
-fn unused_bytes(reader: &SaveReader<'_>) -> Result<Vec<u8>, SaveFormatError> {
-    bytes(reader, 0)
-}
