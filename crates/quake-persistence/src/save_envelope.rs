@@ -67,7 +67,20 @@ pub fn encode_save_image(image: &SaveImage) -> Result<Vec<u8>, String> {
     let header = save_header_of(image).map_err(|err| err.message.clone())?;
     let header_value = serde_json::json!({"map": header.map, "content": header.content});
     let header_bytes = encode_checkpoint_value(&header_value).map_err(|err| err.message)?;
-    let payload = encode_checkpoint_value(&save_image_to_json(image)).map_err(|err| err.message)?;
+    let payload_value = if image.raw.is_object() && image.raw.get("schemaVersion").is_some() {
+        image.raw.clone()
+    } else {
+        let mut fallback = save_image_to_json(image);
+        if let Some(raw_obj) = image.raw.as_object() {
+            for key in ["recipe", "frame", "mods", "consumption"] {
+                if let Some(value) = raw_obj.get(key) {
+                    fallback[key] = value.clone();
+                }
+            }
+        }
+        fallback
+    };
+    let payload = encode_checkpoint_value(&payload_value).map_err(|err| err.message)?;
     let mut output = Vec::with_capacity(SAVE_MAGIC.len() + 4 + header_bytes.len() + payload.len());
     output.extend_from_slice(SAVE_MAGIC);
     output.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());

@@ -210,6 +210,9 @@ fn write_length_string(out: &mut Vec<u8>, value: &str) -> Result<(), SaveFormatE
 
 /// Decode a classic `server.ssv`.
 pub fn decode_q2_classic_server(bytes: &[u8]) -> Result<Q2ClassicServerSave, SaveFormatError> {
+    if bytes.len() < 32 + 128 || !(bytes.len() - (32 + 128)).is_multiple_of(256) {
+        return Err(err("q2/server.ssv", "truncated save metadata"));
+    }
     let mut reader = ContainerReader::new(bytes, "q2/server.ssv");
     let comment = reader.read_fixed(32);
     let map_command = reader.read_fixed(128);
@@ -312,6 +315,9 @@ pub fn decode_q2_rerelease_server(bytes: &[u8]) -> Result<Q2RereleaseServerSave,
 pub fn encode_q2_rerelease_server(
     save: &Q2RereleaseServerSave,
 ) -> Result<Vec<u8>, SaveFormatError> {
+    if save.kind > 2 {
+        return Err(err("q2-rerelease", "unknown save type"));
+    }
     let mut out = EVAS.to_vec();
     out.push(save.kind);
     write_length_string(&mut out, &save.comment)?;
