@@ -4,8 +4,8 @@
 
 use quake_bots::navigation::nav::{KexKind, KexLink, KexNavigationAsset, KexNode};
 use quake_engine::actors::{
-    ActorDamageInput, ActorEvent, ActorWorld, BossSpecialSpec, FactionId, MonsterSpeciesSpec,
-    ParticipantSnapshot, PowerArmorKind, UnifiedActor,
+    ActorDamageInput, ActorEvent, ActorWorld, BossSpecialSpec, FactionId, LocomotionKind,
+    MonsterSpeciesSpec, PainRule, ParticipantSnapshot, PowerArmorKind, UnifiedActor,
 };
 use quake_engine::contracts::{
     vec3, Bounds, ContentMask, DamageFlags, EntityId, MoverSpec, PusherProfile, SurfaceFlags,
@@ -407,17 +407,28 @@ fn chthon_electrode_window_boss_killable_and_shub_finale_parity() {
         .any(|e| matches!(e, ActorEvent::ShubIntermissionSnap { actor } if *actor == shub)));
 
     let mut gib_count = 0usize;
-    for _ in 0..25 {
+    let mut light_updates: Vec<&'static str> = Vec::new();
+    for _ in 0..55 {
         let step_ev = actors.step(&world, &[], 0.1);
         for e in step_ev {
-            if let ActorEvent::ShubGibBurstAndFinale { gib_origins, .. } = e {
-                gib_count = gib_origins.len();
+            match e {
+                ActorEvent::ShubLightstyleUpdate { pattern, .. } => {
+                    light_updates.push(pattern);
+                }
+                ActorEvent::ShubGibBurstAndFinale { gib_origins, .. } => {
+                    gib_count = gib_origins.len();
+                }
+                _ => {}
             }
         }
     }
     assert_eq!(gib_count, 27);
+    // 3 loops * 15 frames (45) + 4 tail frames ("g","c","b","a") + 1 finale_4 restore ("m") = 50!
+    assert_eq!(light_updates.len(), 50);
+    assert_eq!(light_updates[45..49], ["g", "c", "b", "a"]);
+    assert_eq!(light_updates[49], "m");
     assert_eq!(actors.lightstyle_patterns.len(), initial_ls_len); // NEVER `.insert(0, ...)`!
-    assert_eq!(actors.lightstyle_patterns[0], "a");
+    assert_eq!(actors.lightstyle_patterns[0], "m"); // Restored to `"m"` on `finale_4`!
 }
 
 // ===========================================================================
@@ -1020,6 +1031,7 @@ fn triggers_teleports_breakables_changelevel_and_corpse_queue_parity() {
             is_flying_or_swimming: false,
             is_grenade: false,
             has_flight_powerup: false,
+            immune_to_laser: false,
             alive: true,
         },
         TriggerOccupant {
@@ -1034,6 +1046,7 @@ fn triggers_teleports_breakables_changelevel_and_corpse_queue_parity() {
             is_flying_or_swimming: false,
             is_grenade: false,
             has_flight_powerup: false,
+            immune_to_laser: false,
             alive: true,
         },
         TriggerOccupant {
@@ -1048,6 +1061,7 @@ fn triggers_teleports_breakables_changelevel_and_corpse_queue_parity() {
             is_flying_or_swimming: false,
             is_grenade: false,
             has_flight_powerup: false,
+            immune_to_laser: false,
             alive: true,
         },
         TriggerOccupant {
@@ -1062,6 +1076,7 @@ fn triggers_teleports_breakables_changelevel_and_corpse_queue_parity() {
             is_flying_or_swimming: false,
             is_grenade: false,
             has_flight_powerup: false,
+            immune_to_laser: false,
             alive: true,
         },
         TriggerOccupant {
@@ -1076,6 +1091,7 @@ fn triggers_teleports_breakables_changelevel_and_corpse_queue_parity() {
             is_flying_or_swimming: false,
             is_grenade: false,
             has_flight_powerup: false,
+            immune_to_laser: false,
             alive: true,
         },
     ];
@@ -1600,6 +1616,7 @@ fn simultaneous_coexistence_single_world_and_single_tick() {
         is_flying_or_swimming: false,
         is_grenade: false,
         has_flight_powerup: false,
+        immune_to_laser: false,
         alive: true,
     }];
     let trig_events = triggers.step(&mut pad_occupants, 0.1);
@@ -1659,4 +1676,521 @@ fn simultaneous_coexistence_single_world_and_single_tick() {
             status: FlagStatus::Carried(p),
         } if *p == player_id
     )));
+}
+
+// ===========================================================================
+// 8. VERIFIER-W2 #41 PARITY REGRESSIONS: 16 Q2/XATRIX/ROGUE MONSTERS,
+//    `target_laser`, Q1 MONSTER-ON-PLAYER TELEFRAG, DOOR TARGET/PORTAL TIMING
+// ===========================================================================
+
+#[test]
+fn q2_xatrix_rogue_full_roster_16_species_parity() {
+    let expected: &[(&str, i32, i32, f32)] = &[
+        ("monster_gunner", 175, -70, 200.0),
+        ("monster_infantry", 100, -40, 200.0),
+        ("monster_parasite", 175, -50, 250.0),
+        ("monster_flyer", 50, -40, 50.0),
+        ("monster_hover", 240, -100, 150.0),
+        ("monster_daedalus", 450, -100, 225.0),
+        ("monster_medic", 300, -130, 400.0),
+        ("monster_medic_commander", 600, -130, 600.0),
+        ("monster_mutant", 300, -120, 300.0),
+        ("monster_chick", 175, -70, 200.0),
+        ("monster_chick_heat", 175, -70, 200.0),
+        ("monster_tank", 750, -200, 500.0),
+        ("monster_tank_commander", 1000, -225, 500.0),
+        ("monster_floater", 200, -80, 300.0),
+        ("monster_flipper", 50, -30, 100.0),
+        ("monster_boss2", 2000, -200, 1000.0),
+    ];
+
+    for &(classname, hp, gib, mass) in expected {
+        let spec = MonsterSpeciesSpec::lookup(classname, false, true, 0)
+            .unwrap_or_else(|| panic!("missing species {classname}"));
+        assert_eq!(spec.max_health, hp, "{classname} max_health");
+        assert_eq!(spec.gib.gib_health, gib, "{classname} gib_health");
+        assert_eq!(spec.mass, mass, "{classname} mass");
+    }
+
+    // Daedalus (`original/rogue/m_hover.c:748-752`): POWER_ARMOR_SCREEN (100 cells), Fly
+    let daedalus = MonsterSpeciesSpec::lookup("monster_daedalus", false, true, 0).unwrap();
+    assert_eq!(daedalus.power_armor.kind, PowerArmorKind::Screen);
+    assert_eq!(daedalus.power_armor.cells, 100);
+    assert_eq!(daedalus.locomotion, LocomotionKind::Fly);
+
+    // Xatrix `monster_chick_heat` (`original/xatrix/m_chick.c:642,671`): skin 3 -> 2
+    let chick_heat = MonsterSpeciesSpec::lookup("monster_chick_heat", false, true, 0).unwrap();
+    assert_eq!(chick_heat.default_skin, 3);
+    assert!(matches!(
+        chick_heat.pain,
+        PainRule::ThresholdWithBloodySkin {
+            damaged_skin: 2,
+            ..
+        }
+    ));
+
+    // `monster_tank_commander` (`m_tank.c:801-834`): skin 2 -> 3
+    let tank_cmdr = MonsterSpeciesSpec::lookup("monster_tank_commander", false, false, 0).unwrap();
+    assert_eq!(tank_cmdr.default_skin, 2);
+    assert!(matches!(
+        tank_cmdr.pain,
+        PainRule::ThresholdWithBloodySkin {
+            damaged_skin: 3,
+            ..
+        }
+    ));
+
+    // `monster_flipper`: Swim locomotion
+    let flipper = MonsterSpeciesSpec::lookup("monster_flipper", false, false, 0).unwrap();
+    assert_eq!(flipper.locomotion, LocomotionKind::Swim);
+
+    // `monster_boss2`: Fly, immune_to_laser, 4.9s visual-only BossExplode
+    let boss2 = MonsterSpeciesSpec::lookup("monster_boss2", false, false, 0).unwrap();
+    assert_eq!(boss2.locomotion, LocomotionKind::Fly);
+    assert!(boss2.immune_to_laser);
+    assert!(boss2.death.visual_boss_explode_after_anim);
+    assert_eq!(boss2.death.explosion_damage, 0.0);
+    assert!((boss2.death.death_anim_secs - 4.9).abs() < 1e-4);
+}
+
+#[test]
+fn target_laser_cadence_piercing_zap_sparks_colors_and_toggle_parity() {
+    let mut tw = TriggerWorld::new("bunk1");
+    // Color skins (bits 2..=32) & diameter (bit 64 -> 16 vs 4)
+    let laser_red_fat = TargetEntity::laser(
+        EntityId(301),
+        "beam_red",
+        vec3(0.0, 0.0, 32.0),
+        vec3(1.0, 0.0, 0.0),
+        None,       // default dmg = 1.0
+        1 | 2 | 64, // START_ON | RED | FAT(16)
+    );
+    let laser_green_thin = TargetEntity::laser(
+        EntityId(302),
+        "beam_green",
+        vec3(0.0, 100.0, 32.0),
+        vec3(1.0, 0.0, 0.0),
+        Some(5.0),
+        4, // OFF initially | GREEN | thin(4)
+    );
+    let laser_blue = TargetEntity::laser(
+        EntityId(303),
+        "b",
+        vec3(0.0, 0.0, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        None,
+        8,
+    );
+    let laser_yellow = TargetEntity::laser(
+        EntityId(304),
+        "y",
+        vec3(0.0, 0.0, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        None,
+        16,
+    );
+    let laser_orange = TargetEntity::laser(
+        EntityId(305),
+        "o",
+        vec3(0.0, 0.0, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        None,
+        32,
+    );
+    assert!(matches!(
+        laser_blue.kind,
+        TargetKind::Laser {
+            color_skin: 0xf3f3_f1f1,
+            diameter: 4,
+            ..
+        }
+    ));
+    assert!(matches!(
+        laser_yellow.kind,
+        TargetKind::Laser {
+            color_skin: 0xdcdd_dedf,
+            ..
+        }
+    ));
+    assert!(matches!(
+        laser_orange.kind,
+        TargetKind::Laser {
+            color_skin: 0xe0e1_e2e3,
+            ..
+        }
+    ));
+
+    tw.add_target(laser_red_fat);
+    tw.add_target(laser_green_thin);
+
+    let mut occs = vec![
+        TriggerOccupant {
+            id: EntityId(401),
+            origin: vec3(100.0, 0.0, 32.0),
+            mins: vec3(-16.0, -16.0, -24.0),
+            maxs: vec3(16.0, 16.0, 32.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            on_ground: true,
+            is_player: true,
+            is_monster: false,
+            is_flying_or_swimming: false,
+            is_grenade: false,
+            has_flight_powerup: false,
+            immune_to_laser: false,
+            alive: true,
+        },
+        // Immune Boss2 in the middle — skipped!
+        TriggerOccupant {
+            id: EntityId(402),
+            origin: vec3(200.0, 0.0, 32.0),
+            mins: vec3(-56.0, -56.0, 0.0),
+            maxs: vec3(56.0, 56.0, 80.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            on_ground: false,
+            is_player: false,
+            is_monster: true,
+            is_flying_or_swimming: true,
+            is_grenade: false,
+            has_flight_powerup: false,
+            immune_to_laser: true,
+            alive: true,
+        },
+        // Second living creature behind Boss2 — pierced!
+        TriggerOccupant {
+            id: EntityId(403),
+            origin: vec3(320.0, 0.0, 32.0),
+            mins: vec3(-16.0, -16.0, -24.0),
+            maxs: vec3(16.0, 16.0, 32.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            on_ground: true,
+            is_player: false,
+            is_monster: true,
+            is_flying_or_swimming: false,
+            is_grenade: false,
+            has_flight_powerup: false,
+            immune_to_laser: false,
+            alive: true,
+        },
+    ];
+
+    // Tick 1 (activation): `0x8000_0000` zap bit -> 8 sparks, dmg = 1.0, ENERGY, pierces 401 & 403 (skips 402)
+    let ev1 = tw.step(&mut occs, 0.05);
+    let tick1 = ev1.iter().find_map(|e| match e {
+        WorldTriggerEvent::LaserBeamTick {
+            target_id,
+            damage,
+            flags,
+            victims,
+            spark_count,
+            diameter,
+            color_skin,
+            ..
+        } if *target_id == EntityId(301) => Some((
+            *damage,
+            *flags,
+            victims.clone(),
+            *spark_count,
+            *diameter,
+            *color_skin,
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        tick1,
+        Some((
+            1.0,
+            DamageFlags::ENERGY,
+            vec![EntityId(401), EntityId(403)],
+            8,
+            16,
+            0xf2f2_f0f0
+        ))
+    );
+    // Green laser is OFF -> no beam event
+    assert!(!ev1.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::LaserBeamTick { target_id, .. } if *target_id == EntityId(302)
+    )));
+
+    // 0.05s later (< 0.1s FRAMETIME) -> no beam tick yet
+    let ev_mid = tw.step(&mut occs, 0.05);
+    assert!(!ev_mid
+        .iter()
+        .any(|e| matches!(e, WorldTriggerEvent::LaserBeamTick { .. })));
+
+    // Another 0.05s later (>= 0.1s since tick 1) -> steady tick with 4 sparks!
+    let ev2 = tw.step(&mut occs, 0.05);
+    assert!(ev2.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::LaserBeamTick {
+            target_id,
+            spark_count: 4,
+            ..
+        } if *target_id == EntityId(301)
+    )));
+
+    // Re-aim red laser (`movedir` changes) -> restores `0x8000_0000` zap bit -> 8 sparks again!
+    if let TargetKind::Laser { aim_target, .. } = &mut tw.targets[0].kind {
+        *aim_target = Some(vec3(100.0, 100.0, 32.0));
+    }
+    let ev3 = tw.step(&mut occs, 0.1);
+    assert!(ev3.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::LaserBeamTick {
+            target_id,
+            spark_count: 8,
+            ..
+        } if *target_id == EntityId(301)
+    )));
+
+    // Toggle red OFF and green ON via targetname!
+    let mut use_ev = Vec::new();
+    tw.activate_targetname("beam_red", None, &mut use_ev);
+    tw.activate_targetname("beam_green", None, &mut use_ev);
+    let ev4 = tw.step(&mut occs, 0.1);
+    assert!(!ev4.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::LaserBeamTick { target_id, .. } if *target_id == EntityId(301)
+    )));
+    assert!(ev4.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::LaserBeamTick {
+            target_id,
+            damage,
+            spark_count: 8,
+            diameter: 4,
+            color_skin: 0xd0d1_d2d3,
+            ..
+        } if *target_id == EntityId(302) && (*damage - 5.0).abs() < 1e-4
+    )));
+}
+
+#[test]
+fn q1_teleport_monster_on_player_telefrags_monster_never_player() {
+    let mut tw = TriggerWorld::new("e1m1");
+    tw.add_trigger(TriggerEntity {
+        id: EntityId(350),
+        targetname: None,
+        target: None,
+        killtarget: None,
+        message: None,
+        bounds: Bounds {
+            min: vec3(-16.0, -16.0, 0.0),
+            max: vec3(16.0, 16.0, 64.0),
+        },
+        spec: default_trigger_spec(),
+        enabled: true,
+        kind: TriggerKind::Teleport {
+            dest_origin: vec3(300.0, 0.0, 0.0),
+            dest_angles: vec3(0.0, 0.0, 0.0),
+            player_only: false,
+            exit_mode: TeleportExitMode::ForwardSpeed {
+                speed: 300.0,
+                dest_z_offset: 27.0,
+                targeted_pulse_secs: None,
+            },
+            pulse_until: None,
+        },
+    });
+
+    // Monster enters teleporter while Player stands at destination `(300, 0, 27)`!
+    let mut occs = vec![
+        TriggerOccupant {
+            id: EntityId(501), // Monster entering teleporter
+            origin: vec3(0.0, 0.0, 16.0),
+            mins: vec3(-16.0, -16.0, -24.0),
+            maxs: vec3(16.0, 16.0, 32.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            on_ground: true,
+            is_player: false,
+            is_monster: true,
+            is_flying_or_swimming: false,
+            is_grenade: false,
+            has_flight_powerup: false,
+            immune_to_laser: false,
+            alive: true,
+        },
+        TriggerOccupant {
+            id: EntityId(502), // Player standing at destination
+            origin: vec3(300.0, 0.0, 27.0),
+            mins: vec3(-16.0, -16.0, -24.0),
+            maxs: vec3(16.0, 16.0, 32.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            on_ground: true,
+            is_player: true,
+            is_monster: false,
+            is_flying_or_swimming: false,
+            is_grenade: false,
+            has_flight_powerup: false,
+            immune_to_laser: false,
+            alive: true,
+        },
+    ];
+
+    let ev = tw.step(&mut occs, 0.1);
+    // Exact `triggers.qc:318-340`: monster dies, player survives!
+    assert!(!occs[0].alive, "monster teleporting onto player must die");
+    assert!(
+        occs[1].alive,
+        "player at destination must NOT be telefragged by monster"
+    );
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::Teleported {
+            occupant,
+            telefrag_victims,
+            ..
+        } if *occupant == EntityId(501) && telefrag_victims == &vec![EntityId(501)]
+    )));
+}
+
+#[test]
+fn func_door_fires_target_immediately_and_start_open_inverts_area_portal() {
+    let mut world = UnifiedWorld::new();
+    world.set_area_count(3);
+    let portal_normal = world.add_area_portal(0, 1, false);
+    let portal_start_open = world.add_area_portal(1, 2, false);
+    let mut movers = MoverSystem::new();
+
+    // 1. Normal door with `target`: must emit `FireTarget` immediately on `MovingUp` start (before Top!)
+    let norm_id = EntityId(601);
+    let mut norm_sm = InlineSubmodel::new(
+        0,
+        norm_id,
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+    );
+    norm_sm.add_brush(PlanarBrush::from_aabb(
+        vec3(0.0, 0.0, 0.0),
+        vec3(16.0, 64.0, 64.0),
+        ContentMask::SOLID,
+        SurfaceFlags::NONE,
+    ));
+    let norm_sm_id = world.add_submodel(norm_sm);
+    let mut norm_spec = default_mover_spec(64.0, 1.0);
+    norm_spec.area_portal = Some(portal_normal);
+    movers.add(
+        MoverEntity {
+            id: norm_id,
+            submodel_id: norm_sm_id,
+            targetname: Some("d_norm".to_string()),
+            target: Some("on_door_start".to_string()),
+            message: None,
+            spec: norm_spec,
+            pusher_profile: PusherProfile::default(),
+            origin: vec3(0.0, 0.0, 0.0),
+            angles: vec3(0.0, 0.0, 0.0),
+            ltime: 0.0,
+            visible: true,
+            solid: true,
+            kind: MoverKind::LinearDoor {
+                phase: LinearPhase::Bottom,
+                pos_closed: vec3(0.0, 0.0, 0.0),
+                pos_open: vec3(0.0, 0.0, 64.0),
+                wait_timer: 0.0,
+                start_open: false,
+                toggle: false,
+                no_monster: false,
+                dont_link: true,
+                link_group: None,
+                required_key_mask: 0,
+                key_is_gold: false,
+                consume_key_on_unlock: false,
+                world_key_style: WorldKeyStyle::from_worldtype(0),
+                health: 0,
+                max_health: 0,
+            },
+        },
+        &mut world,
+    );
+    assert!(!world.areas_connected(0, 1));
+    let mut ev = Vec::new();
+    movers.use_by_targetname("d_norm", &mut world, &mut ev);
+    // Fired IMMEDIATELY upon opening start (phase = MovingUp, before stepping to Top)!
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        MoverEvent::FireTarget { mover, target } if *mover == norm_id && target == "on_door_start"
+    )));
+    assert!(world.areas_connected(0, 1));
+
+    // Step to Top — must NOT fire target a second time!
+    let mut riders: Vec<PusherRider> = Vec::new();
+    let step_ev = movers.step(&mut world, &mut riders, 1.5);
+    assert!(!step_ev.iter().any(|e| matches!(
+        e,
+        MoverEvent::FireTarget { mover, .. } if *mover == norm_id
+    )));
+
+    // 2. `START_OPEN` door: area portal inverted (`true` at spawn -> `true` MovingUp -> `false` at Top -> `true` MovingDown -> `true` Bottom)
+    let so_id = EntityId(602);
+    let mut so_sm = InlineSubmodel::new(
+        0,
+        so_id,
+        vec3(100.0, 0.0, 64.0),
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+    );
+    so_sm.add_brush(PlanarBrush::from_aabb(
+        vec3(0.0, 0.0, 0.0),
+        vec3(16.0, 64.0, 64.0),
+        ContentMask::SOLID,
+        SurfaceFlags::NONE,
+    ));
+    let so_sm_id = world.add_submodel(so_sm);
+    let mut so_spec = default_mover_spec(64.0, 0.5);
+    so_spec.area_portal = Some(portal_start_open);
+    movers.add(
+        MoverEntity {
+            id: so_id,
+            submodel_id: so_sm_id,
+            targetname: Some("d_start_open".to_string()),
+            target: None,
+            message: None,
+            spec: so_spec,
+            pusher_profile: PusherProfile::default(),
+            origin: vec3(100.0, 0.0, 64.0),
+            angles: vec3(0.0, 0.0, 0.0),
+            ltime: 0.0,
+            visible: true,
+            solid: true,
+            kind: MoverKind::LinearDoor {
+                phase: LinearPhase::Bottom,
+                pos_closed: vec3(100.0, 0.0, 64.0),
+                pos_open: vec3(100.0, 0.0, 0.0),
+                wait_timer: 0.0,
+                start_open: true,
+                toggle: false,
+                no_monster: false,
+                dont_link: true,
+                link_group: None,
+                required_key_mask: 0,
+                key_is_gold: false,
+                consume_key_on_unlock: false,
+                world_key_style: WorldKeyStyle::from_worldtype(0),
+                health: 0,
+                max_health: 0,
+            },
+        },
+        &mut world,
+    );
+    // Starts OPEN!
+    assert!(world.areas_connected(1, 2));
+
+    // Trigger -> MovingUp toward closed `Top` position (portal stays open while moving!)
+    ev.clear();
+    movers.use_by_targetname("d_start_open", &mut world, &mut ev);
+    assert!(world.areas_connected(1, 2));
+
+    // Reach `Top` (sealed shut) -> portal CLOSES (`false`)!
+    let _ = movers.step(&mut world, &mut riders, 1.1);
+    assert!(!world.areas_connected(1, 2));
+
+    // Wait timer (`0.5s`) expires -> transitions to `MovingDown` -> portal RE-OPENS (`true`)!
+    let _ = movers.step(&mut world, &mut riders, 0.6);
+    assert!(world.areas_connected(1, 2));
+
+    // Reach `Bottom` (open resting position) -> portal STAYS OPEN (`true`)!
+    let _ = movers.step(&mut world, &mut riders, 1.5);
+    assert!(world.areas_connected(1, 2));
 }

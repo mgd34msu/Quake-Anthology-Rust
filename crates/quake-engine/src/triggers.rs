@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use quake_content::q2_targets::{changelevel_map, changelevel_split, speaker_setup};
-use quake_core::math::{add3, angle_vectors, scale3, sub3};
+use quake_core::math::{add3, angle_vectors, dot3, length3, normalize3_or_zero, scale3, sub3};
 
 use crate::contracts::{vec3, Bounds, DamageFlags, EntityId, TriggerSpec, Vec3};
 
@@ -171,6 +171,7 @@ pub struct TriggerOccupant {
     pub is_flying_or_swimming: bool,
     pub is_grenade: bool,
     pub has_flight_powerup: bool,
+    pub immune_to_laser: bool,
     pub alive: bool,
 }
 
@@ -496,6 +497,19 @@ pub enum TargetKind {
     AwardScore {
         points: i32,
     },
+    /// Q2 `target_laser` (`quake-2/game/g_target.c:495-660`):
+    /// `0.1s` tick, default `dmg = 1`, `DamageFlags::ENERGY`, piercing creatures,
+    /// `0x8000_0000` zap bit (8 vs 4 sparks) on activation/re-aim, toggle via bit `1`,
+    /// diameter `16`/`4` via bit `64`, color skin via bits `2..=32`.
+    Laser {
+        movedir: Vec3,
+        damage: f32,
+        spawnflags: u32,
+        diameter: u8,
+        color_skin: u32,
+        next_think: f32,
+        aim_target: Option<Vec3>,
+    },
     /// Q3 `target_location`.
     Location {
         label: String,
@@ -551,6 +565,51 @@ impl TargetEntity {
                 attenuation: attn as f32,
                 looped: (cfg.spawnflags & 3) != 0,
                 playing: initial_play,
+            },
+        }
+    }
+    pub fn laser(
+        id: EntityId,
+        targetname: impl Into<String>,
+        origin: Vec3,
+        movedir: Vec3,
+        damage: Option<f32>,
+        spawnflags: u32,
+    ) -> Self {
+        let diameter = if (spawnflags & 64) != 0 { 16 } else { 4 };
+        let color_skin = if (spawnflags & 2) != 0 {
+            0xf2f2_f0f0
+        } else if (spawnflags & 4) != 0 {
+            0xd0d1_d2d3
+        } else if (spawnflags & 8) != 0 {
+            0xf3f3_f1f1
+        } else if (spawnflags & 16) != 0 {
+            0xdcdd_dedf
+        } else if (spawnflags & 32) != 0 {
+            0xe0e1_e2e3
+        } else {
+            0
+        };
+        let initial_flags = if (spawnflags & 1) != 0 {
+            spawnflags | 0x8000_0000
+        } else {
+            spawnflags
+        };
+        Self {
+            id,
+            targetname: targetname.into(),
+            target: None,
+            killtarget: None,
+            message: None,
+            origin,
+            kind: TargetKind::Laser {
+                movedir: normalize3_or_zero(movedir),
+                damage: damage.unwrap_or(1.0),
+                spawnflags: initial_flags,
+                diameter,
+                color_skin,
+                next_think: 0.0,
+                aim_target: None,
             },
         }
     }
@@ -859,6 +918,17 @@ pub enum WorldTriggerEvent {
     AwardScore {
         activator: Option<EntityId>,
         points: i32,
+    },
+    LaserBeamTick {
+        target_id: EntityId,
+        start: Vec3,
+        end: Vec3,
+        damage: f32,
+        flags: DamageFlags,
+        victims: Vec<EntityId>,
+        spark_count: u8,
+        diameter: u8,
+        color_skin: u32,
     },
 }
 
@@ -1355,6 +1425,20 @@ impl TriggerWorld {
                         points: *points,
                     });
                 }
+                TargetKind::Laser {
+                    spawnflags,
+                    next_think,
+                    ..
+                } => {
+                    // Exact `g_target.c:561-583`: `target_laser_use` toggles bit 1; ON sets `0x80000001`.
+                    if (*spawnflags & 1) != 0 {
+                        *spawnflags &= !1;
+                        *next_think = 0.0;
+                    } else {
+                        *spawnflags |= 0x8000_0001;
+                        *next_think = now;
+                    }
+                }
                 TargetKind::Location { .. } => {}
             }
 
@@ -1543,6 +1627,59 @@ impl TriggerWorld {
                         }
                     }
                 }
+                TargetKind::Laser {
+                    movedir,
+                    damage,
+                    spawnflags,
+                    diameter,
+                    color_skin,
+                    next_think,
+                    aim_target,
+                } if (*spawnflags & 1) != 0 && now >= *next_think => {
+                    // Exact `quake-2/game/g_target.c:495-560` (`target_laser_think`):
+                    if let Some(target_pt) = *aim_target {
+                        let new_dir = normalize3_or_zero(sub3(target_pt, tgt.origin));
+                        if length3(sub3(new_dir, *movedir)) > 1e-4 {
+                            *movedir = new_dir;
+                            *spawnflags |= 0x8000_0000;
+                        }
+                    }
+                    let spark_count: u8 = if (*spawnflags & 0x8000_0000) != 0 {
+                        *spawnflags &= !0x8000_0000;
+                        8
+                    } else {
+                        4
+                    };
+                    let start = tgt.origin;
+                    let end = add3(start, scale3(*movedir, 2048.0));
+                    // Pierce all living creatures along the 2048u ray, respecting `immune_to_laser`!
+                    let mut hits: Vec<(f32, EntityId)> = Vec::new();
+                    for occ in occupants.iter() {
+                        if !occ.alive || (!occ.is_player && !occ.is_monster) || occ.immune_to_laser
+                        {
+                            continue;
+                        }
+                        if let Some(t_hit) =
+                            ray_intersects_aabb(start, *movedir, 2048.0, &occ.world_bounds())
+                        {
+                            hits.push((t_hit, occ.id));
+                        }
+                    }
+                    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let victims: Vec<EntityId> = hits.into_iter().map(|(_, id)| id).collect();
+                    *next_think = now + 0.1; // FRAMETIME = 0.1s
+                    events.push(WorldTriggerEvent::LaserBeamTick {
+                        target_id: tgt.id,
+                        start,
+                        end,
+                        damage: *damage,
+                        flags: DamageFlags::ENERGY,
+                        victims,
+                        spark_count,
+                        diameter: *diameter,
+                        color_skin: *color_skin,
+                    });
+                }
                 _ => {}
             }
         }
@@ -1687,13 +1824,25 @@ impl TriggerWorld {
                             max: add3(final_pos, occ.maxs),
                         };
                         let mut telefragged = Vec::new();
+                        let mut arriving_monster_telefragged = false;
                         for other in &occ_snapshot {
                             if other.id != occ.id
                                 && other.alive
                                 && bounds_overlap(&dest_box, &other.world_bounds())
                             {
-                                telefragged.push(other.id);
+                                // Exact `quake/progs106/triggers.qc:318-340` (`tdeath_touch`):
+                                // If a non-player monster teleports onto a player, the MONSTER explodes
+                                // (`50000` dmg) and the player is NOT telefragged!
+                                if !occ.is_player && other.is_player {
+                                    arriving_monster_telefragged = true;
+                                } else {
+                                    telefragged.push(other.id);
+                                }
                             }
+                        }
+                        if arriving_monster_telefragged {
+                            telefragged.push(occ.id);
+                            occ.alive = false;
                         }
                         occ.origin = final_pos;
                         occ.velocity = exit_vel;
@@ -1817,4 +1966,36 @@ fn bounds_overlap(a: &Bounds, b: &Bounds) -> bool {
         && a.max.y >= b.min.y
         && a.min.z <= b.max.z
         && a.max.z >= b.min.z
+}
+
+fn ray_intersects_aabb(origin: Vec3, dir: Vec3, max_dist: f32, bounds: &Bounds) -> Option<f32> {
+    if dot3(dir, dir) < 1e-8 {
+        return None;
+    }
+    let mut tmin = 0.0_f32;
+    let mut tmax = max_dist;
+    for (o, d, bmin, bmax) in [
+        (origin.x, dir.x, bounds.min.x, bounds.max.x),
+        (origin.y, dir.y, bounds.min.y, bounds.max.y),
+        (origin.z, dir.z, bounds.min.z, bounds.max.z),
+    ] {
+        if d.abs() < 1e-6 {
+            if o < bmin || o > bmax {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (bmin - o) * inv;
+            let mut t2 = (bmax - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
 }

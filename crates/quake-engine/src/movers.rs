@@ -505,6 +505,7 @@ impl MoverSystem {
         match &mut mover.kind {
             MoverKind::LinearDoor {
                 phase,
+                start_open,
                 required_key_mask,
                 key_is_gold,
                 consume_key_on_unlock,
@@ -542,13 +543,23 @@ impl MoverSystem {
                 }
                 if *phase == LinearPhase::Bottom || *phase == LinearPhase::MovingDown {
                     *phase = LinearPhase::MovingUp;
-                    if let Some(portal_id) = mover.spec.area_portal {
-                        world.set_area_portal_state(portal_id, true);
-                        events.push(MoverEvent::AreaPortalChanged {
+                    // Exact `doors.qc:92` & `g_func.c:945`: `func_door` fires targets on `MovingUp` start!
+                    if let Some(ref tgt) = mover.target {
+                        events.push(MoverEvent::FireTarget {
                             mover: mover_id,
-                            portal_id,
-                            open: true,
+                            target: tgt.clone(),
                         });
+                    }
+                    // Normal doors open their area portal on `MovingUp`; `START_OPEN` doors stay open until `Top`!
+                    if !*start_open {
+                        if let Some(portal_id) = mover.spec.area_portal {
+                            world.set_area_portal_state(portal_id, true);
+                            events.push(MoverEvent::AreaPortalChanged {
+                                mover: mover_id,
+                                portal_id,
+                                open: true,
+                            });
+                        }
                     }
                     activated = true;
                 }
@@ -656,7 +667,8 @@ impl MoverSystem {
         let Some(idx) = self.movers.iter().position(|m| m.id == mover_id) else {
             return false;
         };
-        match &mut self.movers[idx].kind {
+        let mover = &mut self.movers[idx];
+        match &mut mover.kind {
             MoverKind::SecretDoor(secret) => {
                 if secret.shootable && secret.stage == 0 {
                     secret.stage = 1;
@@ -666,6 +678,7 @@ impl MoverSystem {
             }
             MoverKind::LinearDoor {
                 phase,
+                start_open,
                 health,
                 max_health,
                 ..
@@ -676,13 +689,21 @@ impl MoverSystem {
                 *health -= damage;
                 if *health <= 0 && *phase == LinearPhase::Bottom {
                     *phase = LinearPhase::MovingUp;
-                    if let Some(portal_id) = self.movers[idx].spec.area_portal {
-                        world.set_area_portal_state(portal_id, true);
-                        events.push(MoverEvent::AreaPortalChanged {
+                    if let Some(ref tgt) = mover.target {
+                        events.push(MoverEvent::FireTarget {
                             mover: mover_id,
-                            portal_id,
-                            open: true,
+                            target: tgt.clone(),
                         });
+                    }
+                    if !*start_open {
+                        if let Some(portal_id) = mover.spec.area_portal {
+                            world.set_area_portal_state(portal_id, true);
+                            events.push(MoverEvent::AreaPortalChanged {
+                                mover: mover_id,
+                                portal_id,
+                                open: true,
+                            });
+                        }
                     }
                     return true;
                 }
@@ -722,18 +743,42 @@ impl MoverSystem {
             }
             count += 1;
             match &mut m.kind {
-                MoverKind::LinearDoor { phase, toggle, .. } => {
+                MoverKind::LinearDoor {
+                    phase,
+                    toggle,
+                    start_open,
+                    ..
+                } => {
                     if *toggle && *phase == LinearPhase::Top {
                         *phase = LinearPhase::MovingDown;
+                        // `START_OPEN` doors re-open their area portal on `MovingDown` (`g_func.cpp:1298-1342`)!
+                        if *start_open {
+                            if let Some(portal_id) = m.spec.area_portal {
+                                world.set_area_portal_state(portal_id, true);
+                                events.push(MoverEvent::AreaPortalChanged {
+                                    mover: m.id,
+                                    portal_id,
+                                    open: true,
+                                });
+                            }
+                        }
                     } else if *phase == LinearPhase::Bottom || *phase == LinearPhase::MovingDown {
                         *phase = LinearPhase::MovingUp;
-                        if let Some(portal_id) = m.spec.area_portal {
-                            world.set_area_portal_state(portal_id, true);
-                            events.push(MoverEvent::AreaPortalChanged {
+                        if let Some(ref tgt) = m.target {
+                            events.push(MoverEvent::FireTarget {
                                 mover: m.id,
-                                portal_id,
-                                open: true,
+                                target: tgt.clone(),
                             });
+                        }
+                        if !*start_open {
+                            if let Some(portal_id) = m.spec.area_portal {
+                                world.set_area_portal_state(portal_id, true);
+                                events.push(MoverEvent::AreaPortalChanged {
+                                    mover: m.id,
+                                    portal_id,
+                                    open: true,
+                                });
+                            }
                         }
                     }
                 }
@@ -876,6 +921,7 @@ impl MoverSystem {
                     pos_closed,
                     pos_open,
                     wait_timer,
+                    start_open,
                     toggle,
                     health,
                     max_health,
@@ -893,6 +939,17 @@ impl MoverSystem {
                             *wait_timer -= dt;
                             if *wait_timer <= 0.0 {
                                 *phase = LinearPhase::MovingDown;
+                                // `START_OPEN` doors open their area portal when leaving `Top` (`MovingDown`)!
+                                if *start_open {
+                                    if let Some(portal_id) = m.spec.area_portal {
+                                        world.set_area_portal_state(portal_id, true);
+                                        events.push(MoverEvent::AreaPortalChanged {
+                                            mover: m.id,
+                                            portal_id,
+                                            open: true,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1423,31 +1480,49 @@ impl MoverSystem {
             if let Some(action) = post_reach {
                 match action {
                     PostReachAction::LinearDoorTop => {
+                        let mut close_portal = false;
                         if let MoverKind::LinearDoor {
-                            phase, wait_timer, ..
+                            phase,
+                            wait_timer,
+                            start_open,
+                            ..
                         } = &mut m.kind
                         {
                             *phase = LinearPhase::Top;
                             *wait_timer = m.spec.wait_secs;
+                            // `START_OPEN` doors seal shut at `Top`, closing the area portal (`g_func.cpp:1298-1342`)!
+                            close_portal = *start_open;
                         }
-                        if let Some(ref tgt) = m.target {
-                            events.push(MoverEvent::FireTarget {
-                                mover: m.id,
-                                target: tgt.clone(),
-                            });
+                        if close_portal {
+                            if let Some(portal_id) = m.spec.area_portal {
+                                world.set_area_portal_state(portal_id, false);
+                                events.push(MoverEvent::AreaPortalChanged {
+                                    mover: m.id,
+                                    portal_id,
+                                    open: false,
+                                });
+                            }
                         }
                     }
                     PostReachAction::LinearDoorBottom => {
-                        if let MoverKind::LinearDoor { phase, .. } = &mut m.kind {
+                        let mut close_portal = false;
+                        if let MoverKind::LinearDoor {
+                            phase, start_open, ..
+                        } = &mut m.kind
+                        {
                             *phase = LinearPhase::Bottom;
+                            // Normal doors close their area portal at `Bottom`; `START_OPEN` doors do NOT!
+                            close_portal = !*start_open;
                         }
-                        if let Some(portal_id) = m.spec.area_portal {
-                            world.set_area_portal_state(portal_id, false);
-                            events.push(MoverEvent::AreaPortalChanged {
-                                mover: m.id,
-                                portal_id,
-                                open: false,
-                            });
+                        if close_portal {
+                            if let Some(portal_id) = m.spec.area_portal {
+                                world.set_area_portal_state(portal_id, false);
+                                events.push(MoverEvent::AreaPortalChanged {
+                                    mover: m.id,
+                                    portal_id,
+                                    open: false,
+                                });
+                            }
                         }
                     }
                     PostReachAction::PlatTop => {
