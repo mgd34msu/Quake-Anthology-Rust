@@ -2610,6 +2610,32 @@ pub trait BoltLiveHost {
     fn entity_view_height(&self, entity: i32) -> f64;
     fn entity_bounds_center(&self, entity: i32) -> [f64; 3];
     fn monster_gib_health(&self, entity: i32) -> f64;
+    /// Perform a world/entity trace (`gi.trace`) for hitscan/beam weapons such as `fire_heat_beam`.
+    fn trace(&self, start: [f64; 3], end: [f64; 3], ignore: i32, mask: i32) -> BoltTrace {
+        let _ = (start, ignore, mask);
+        BoltTrace {
+            fraction: 1.0,
+            end,
+            contents: 0,
+            kind: TRACE_Q2,
+            hit: None,
+            plane: false,
+            plane_normal: [0.0; 3],
+            surface: false,
+            surface_name: String::new(),
+            surface_flags: 0,
+            surface_value: 0,
+            q3_surface_flags: 0,
+        }
+    }
+    /// Whether `entity` can take damage (`takedamage != 0`).
+    fn entity_can_take_damage(&self, entity: i32) -> bool {
+        self.entity_health(entity).is_some_and(|h| h > 0.0)
+    }
+    /// Read point contents (`gi.pointcontents`) for underwater/water-surface beam checks.
+    fn point_contents(&self, _point: [f64; 3]) -> i32 {
+        0
+    }
     /// Emit a heat beam visual.
     fn emit_beam(&mut self, beam: &BeamPlan);
 }
@@ -3082,44 +3108,61 @@ impl<H: BoltLiveHost> crate::q2_missionpack_weapons::Q2MissionPackMonsterWeapons
         damage: f64,
         kick: f64,
     ) {
+        let rerelease = self.host.rerelease();
+        let shooter_is_player = self.host.entity_is_player(self_actor.0);
+        let players_collide = true;
         let end = heatbeam_end(start, direction);
-        let trace = BoltTrace {
-            fraction: 1.0,
-            end,
-            contents: 0,
-            kind: TRACE_Q2,
-            hit: None,
-            plane: false,
-            plane_normal: [0.0; 3],
-            surface: false,
-            surface_name: String::new(),
-            surface_flags: 0,
-            surface_value: 0,
-            q3_surface_flags: 0,
+        let underwater = (self.host.point_contents(start) & WATER_MASK) != 0;
+        let base_mask = player_collision_mask(
+            rerelease,
+            shooter_is_player,
+            players_collide,
+            projectile_mask(rerelease),
+        );
+        let first_mask = base_mask | if underwater { 0 } else { WATER_MASK };
+        let first_trace = self.host.trace(start, end, self_actor.0, first_mask);
+        let entered_water =
+            first_trace.kind != TRACE_Q1 && (first_trace.contents & WATER_MASK) != 0;
+        let water_trace = if entered_water {
+            Some(
+                self.host
+                    .trace(first_trace.end, end, self_actor.0, base_mask),
+            )
+        } else {
+            None
         };
+        let final_trace = water_trace.as_ref().unwrap_or(&first_trace);
+        let water_probe_end = final_trace.end;
+        let water_probe_contents = self.host.point_contents(water_probe_end);
+        let actor_can_take_damage = final_trace
+            .hit
+            .is_some_and(|hit_id| self.host.entity_can_take_damage(hit_id));
         let plan = heat_beam_plan(
             self_actor.0,
             start,
             direction,
             damage,
             kick,
-            self.host.rerelease(),
-            self.host.entity_is_player(self_actor.0),
-            true,
-            false,
-            &trace,
-            None,
-            0,
-            end,
-            false,
+            rerelease,
+            shooter_is_player,
+            players_collide,
+            underwater,
+            &first_trace,
+            water_trace.as_ref(),
+            water_probe_contents,
+            water_probe_end,
+            actor_can_take_damage,
         );
+        if let Some(sparks) = plan.sparks {
+            self.host.emit_effect(plan.water_start, &sparks);
+        }
         if let Some(dmg) = plan.damage_leg {
             self.host.apply_damage(&dmg);
         }
         if let Some(steam) = plan.steam {
             self.host.emit_effect(plan.trace_end, &steam);
         }
-        if plan.impact_noise && self.host.entity_is_player(self_actor.0) {
+        if plan.impact_noise && shooter_is_player {
             self.host
                 .player_noise_for_actor(self_actor.0, plan.trace_end);
         }

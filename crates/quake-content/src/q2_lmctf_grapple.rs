@@ -395,6 +395,8 @@ impl LmctfGrappleEquipment {
         host.set_velocity(&hook, velocity);
         host.set_angles(&hook, hook_launch_angles(view_angles));
         host.set_touch(&hook, Some(HOOK_TOUCH_CALLBACK));
+        host.set_die(&hook, Some(HOOK_DIE_CALLBACK));
+        host.entity_sound(owner, "weapons/grapple/grfire.wav", 1, 0.8, 1);
         host.show(&hook);
         host.schedule(&hook, HOOK_THINK_AIR, BOLT_THINK_CALLBACK);
         let state = self.state(key);

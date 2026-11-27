@@ -631,6 +631,8 @@ pub trait Q2MpHost {
     fn set_sound(&mut self, actor: &quake_contracts::identity::ActorId, value: &str);
     /// Touch-callback write (`entity.touch`).
     fn set_touch(&mut self, actor: &quake_contracts::identity::ActorId, touch: Option<&str>);
+    /// Die-callback write (`entity.die`).
+    fn set_die(&mut self, _actor: &quake_contracts::identity::ActorId, _die: Option<&str>) {}
     /// Classname write (LMCTF flag-spot rename).
     fn set_classname(&mut self, actor: &quake_contracts::identity::ActorId, classname: &str);
     /// Enemy write (teleporter sound slot).
@@ -1554,6 +1556,12 @@ impl<H: Q2Host> Q2MpHost for LiveMpHost<'_, H> {
     fn set_touch(&mut self, actor: &ActorId, touch: Option<&str>) {
         if let Some(entity) = self.game.entity_mut(actor) {
             entity.touch = touch.map(|value| value.to_string());
+        }
+    }
+
+    fn set_die(&mut self, actor: &ActorId, die: Option<&str>) {
+        if let Some(entity) = self.game.entity_mut(actor) {
+            entity.die = die.map(|value| value.to_string());
         }
     }
 

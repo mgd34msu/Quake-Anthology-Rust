@@ -12,14 +12,16 @@ use quake_content::q2_ctf::{
     spawn_trigger_ctf_teleport, PMF_TIME_TELEPORT,
 };
 use quake_content::q2_horde::WAVE_POOLS;
-use quake_content::q2_lmctf_grapple::LmctfGrapple;
+use quake_content::q2_lmctf_grapple::{
+    LmctfGrapple, LmctfGrappleEquipment, HOOK_DIE_CALLBACK, HOOK_HEALTH, HOOK_TOUCH_CALLBACK,
+};
 use quake_content::q2_lmctf_match::{
     compute_lmctf_mvps, lmctf_team_string, LmctfMatch, LmctfMvpCandidate, MatchPhase,
 };
 use quake_content::q2_lmctf_vote::{LmctfVote, LmctfVoteKind};
 use quake_content::q2_missionpack_projectiles::{
     tracker_fly_schedule, BeamPlan, BoltDamage, BoltDodge, BoltLiveHost, BoltRadiusDamage,
-    EffectPlan, ProjectileSpawn, Q2MissionPackBoltsLive,
+    BoltTrace, EffectPlan, ProjectileSpawn, Q2MissionPackBoltsLive, TRACE_Q2,
 };
 use quake_content::q2_missionpack_state::{Edition, Q2GameServices};
 use quake_content::q2_missionpack_weapons::Q2MissionPackMonsterWeapons;
@@ -27,6 +29,7 @@ use quake_content::q2_monster_director::{
     AttackState, GroundTrace, HostTraceResult, Q2MonsterDirector, Q2MonsterHost,
 };
 use quake_content::q2_monster_types::CombatRules;
+use quake_content::q2_mp_ctf::LiveMpHost;
 use quake_content::q2_rerelease_entities::{
     hologram_alpha, lavaball_fire_fly, lavaball_speed, lavaball_touch, misc_hologram_think,
     nav_lock_toggle_door, FuncAnimationState, PlayerMannequinState, FL_LOCKED,
@@ -34,6 +37,7 @@ use quake_content::q2_rerelease_entities::{
 };
 use quake_content::q2_rerelease_guncmdr::GUNCMDR_SCALE;
 use quake_content::q2_rerelease_species::SPECIES;
+use quake_content::q2_runtime::{MockQ2Host, Q2Foundation, Q2GameOptions};
 use quake_content::q2_turrets::{
     turret_brain_link_offset, turret_brain_spawn_valid, TurretInvisibleBrain,
     SPAWNFLAG_TURRET_BRAIN_IGNORE_SIGHT,
@@ -489,6 +493,8 @@ struct MockBoltHost {
     dodges: Vec<BoltDodge>,
     damages: Vec<BoltDamage>,
     schedules: Vec<(i32, f64, String)>,
+    beams: Vec<BeamPlan>,
+    trace_hit: Option<(i32, [f64; 3])>,
 }
 
 impl BoltLiveHost for MockBoltHost {
@@ -550,7 +556,42 @@ impl BoltLiveHost for MockBoltHost {
     fn monster_gib_health(&self, entity: i32) -> f64 {
         *self.gib_healths.get(&entity).unwrap_or(&-40.0)
     }
-    fn emit_beam(&mut self, _beam: &BeamPlan) {}
+    fn trace(&self, _start: [f64; 3], end: [f64; 3], _ignore: i32, _mask: i32) -> BoltTrace {
+        if let Some((hit_id, hit_pos)) = self.trace_hit {
+            BoltTrace {
+                fraction: 0.25,
+                end: hit_pos,
+                contents: 0,
+                kind: TRACE_Q2,
+                hit: Some(hit_id),
+                plane: true,
+                plane_normal: [-1.0, 0.0, 0.0],
+                surface: false,
+                surface_name: String::new(),
+                surface_flags: 0,
+                surface_value: 0,
+                q3_surface_flags: 0,
+            }
+        } else {
+            BoltTrace {
+                fraction: 1.0,
+                end,
+                contents: 0,
+                kind: TRACE_Q2,
+                hit: None,
+                plane: false,
+                plane_normal: [0.0; 3],
+                surface: false,
+                surface_name: String::new(),
+                surface_flags: 0,
+                surface_value: 0,
+                q3_surface_flags: 0,
+            }
+        }
+    }
+    fn emit_beam(&mut self, beam: &BeamPlan) {
+        self.beams.push(*beam);
+    }
 }
 
 #[test]
@@ -565,6 +606,8 @@ fn q2_missionpack_tracker_fly_and_pain_daemon_gib_overkill() {
         dodges: Vec::new(),
         damages: Vec::new(),
         schedules: Vec::new(),
+        beams: Vec::new(),
+        trace_hit: None,
     };
     let mut live = Q2MissionPackBoltsLive::new(host);
     let services = Q2GameServices {
@@ -601,6 +644,39 @@ fn q2_missionpack_tracker_fly_and_pain_daemon_gib_overkill() {
         max_dmg >= 80.0,
         "expected gib overkill damage >= 80 (-gib_health), got {max_dmg}"
     );
+}
+
+#[test]
+fn q2_missionpack_heat_beam_traces_and_applies_damage() {
+    let host = MockBoltHost {
+        now: 2.0,
+        next_id: 200,
+        origins: HashMap::from([(1, [0.0; 3]), (2, [120.0, 0.0, 0.0])]),
+        healths: HashMap::from([(2, 100.0)]),
+        gib_healths: HashMap::from([(2, -40.0)]),
+        dodges: Vec::new(),
+        damages: Vec::new(),
+        schedules: Vec::new(),
+        beams: Vec::new(),
+        trace_hit: Some((2, [120.0, 0.0, 0.0])),
+    };
+    let mut live = Q2MissionPackBoltsLive::new(host);
+    let services = Q2GameServices {
+        edition: Edition::Classic,
+    };
+    live.fire_heat_beam(
+        (1, 0),
+        &services,
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0; 3],
+        15.0,
+        20.0,
+    );
+    assert_eq!(live.host.damages.len(), 1);
+    assert_eq!(live.host.damages[0].target, 2);
+    assert!((live.host.damages[0].amount - 15.0).abs() < 1e-6);
+    assert!(!live.host.beams.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +792,70 @@ fn lmctf_grapple_attach_rules_votes_and_railgun_shootout() {
         quake_content::q2_lmctf_runtime::lmctf_spawn_route("info_position"),
         quake_content::q2_lmctf_runtime::LmctfSpawnRoute::Position
     );
-    assert_eq!(quake_content::q2_lmctf_grapple::HOOK_HEALTH, 59);
+    assert_eq!(HOOK_HEALTH, 59);
+
+    // Gate 2/4: `minutes >= 1` ticks emit ONLY the minute countdown line, while
+    // `minutes == 0` emits the frag-limit line (`lmctf60/g_tourney.c:411-419`).
+    let mut tourney = LmctfMatch::new();
+    tourney.start(1.0, 0.0, false);
+    tourney.remaining = 0;
+    let start_frag_only = tourney.frame(1.0, 0, 0, 0, 15, 0.0);
+    assert!(start_frag_only
+        .messages
+        .contains(&"15 frags until match ends.\n".to_string()));
+    assert!(!start_frag_only
+        .messages
+        .iter()
+        .any(|s| s.contains("minutes until match ends")));
+
+    tourney.remaining = 120;
+    let tick_2min = tourney.frame(2.0, 0, 0, 5, 15, 10.0);
+    assert!(tick_2min
+        .messages
+        .contains(&"2 minutes until match ends.\n".to_string()));
+    assert!(!tick_2min
+        .messages
+        .iter()
+        .any(|s| s.contains("frags until match ends")));
+
+    // Gate 2/4: `launch_live` spawns a 59 HP hook bolt bound to `lmctf:hook_touch` AND
+    // `lmctf:hook_die`, plays `"weapons/grapple/grfire.wav"`, and `gravity_scale` returns
+    // `0` when latched `< 50u` and `1` otherwise.
+    let mut game = Q2Foundation::new(MockQ2Host::new(10.0, 1), Q2GameOptions::classic_coop(1));
+    let player = game.create("player", Vec::new());
+    let hook = {
+        let mut mp = LiveMpHost::new(&mut game);
+        let mut equip = LmctfGrappleEquipment::new();
+        equip
+            .launch_live(&mut mp, &player, "right")
+            .expect("hook spawned")
+    };
+    let hook_ent = game.entity(&hook).expect("hook entity exists");
+    assert_eq!(hook_ent.health, 59.0);
+    assert_eq!(hook_ent.touch.as_deref(), Some(HOOK_TOUCH_CALLBACK));
+    assert_eq!(hook_ent.die.as_deref(), Some(HOOK_DIE_CALLBACK));
+    assert!(
+        game.host()
+            .emitted
+            .iter()
+            .any(|ev| ev.contains("weapons/grapple/grfire.wav")),
+        "launch_live must emit weapons/grapple/grfire.wav"
+    );
+
+    let mut grapple = LmctfGrapple::from_shared(None, 0);
+    let key = (player.slot() as i32, player.generation() as i32);
+    assert_eq!(grapple.gravity_scale(key), 1);
+    {
+        let st = grapple.equipment.as_mut().unwrap().state(key);
+        st.hook_state = 2;
+        st.hook_length = 40.0;
+    }
+    assert_eq!(grapple.gravity_scale(key), 0);
+    {
+        let st = grapple.equipment.as_mut().unwrap().state(key);
+        st.hook_length = 60.0;
+    }
+    assert_eq!(grapple.gravity_scale(key), 1);
 
     let mut m = LmctfMatch::new();
     m.start_railgun_shootout(60.0, 1.0);

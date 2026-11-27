@@ -386,8 +386,14 @@ impl LmctfMatch {
                     self.phase = MatchPhase::InPlay;
                     self.remaining = time_limit_minutes.trunc() as i64 * 60;
                     let minutes = self.remaining as f64 / 60.0;
-                    let text = format!("{} minutes until match ends.\n", minutes_text(minutes));
-                    outcome.messages.push(text);
+                    if self.remaining > 0 {
+                        let text = format!("{} minutes until match ends.\n", minutes_text(minutes));
+                        outcome.messages.push(text);
+                    } else if frag_limit > 0 {
+                        outcome
+                            .messages
+                            .push(format!("{frag_limit} frags until match ends.\n"));
+                    }
                 }
             }
             MatchPhase::InPlay => {
@@ -396,31 +402,6 @@ impl LmctfMatch {
                     && max_score_reached(max_player_score, frag_limit)
                 {
                     self.remaining = 10;
-                }
-                if let Some(snd) = countdown_sound(self.remaining) {
-                    outcome.sounds.push(snd);
-                } else if self.remaining > 0 && self.remaining % 60 == 0 {
-                    let mins = self.remaining / 60;
-                    if mins > 1 {
-                        outcome
-                            .messages
-                            .push(format!("{mins} minutes until match ends.\n"));
-                    } else if mins == 1 {
-                        outcome
-                            .messages
-                            .push("1 minute until match ends.\n".to_string());
-                    }
-                    if frag_limit > 0 {
-                        let left = (frag_limit - max_player_score).max(0);
-                        outcome
-                            .messages
-                            .push(format!("{left} frags until match ends.\n"));
-                    }
-                } else if self.remaining == 0 && frag_limit > 0 {
-                    let left = (frag_limit - max_player_score).max(0);
-                    outcome
-                        .messages
-                        .push(format!("{left} frags until match ends.\n"));
                 }
                 if self.remaining <= 0 {
                     let text = Self::winner_text(red, blue);
@@ -434,6 +415,26 @@ impl LmctfMatch {
                     // The win path returns before the clock decrement.
                     outcome.stepped = false;
                     return outcome;
+                } else if self.remaining % 60 == 0 {
+                    // `lmctf60/g_tourney.c:411-419`: minute ticks emit ONLY the minute
+                    // countdown line when `minutes >= 1`; `else` (`minutes == 0`) emits
+                    // the frag-limit line.
+                    let mins = self.remaining / 60;
+                    if mins > 1 {
+                        outcome
+                            .messages
+                            .push(format!("{mins} minutes until match ends.\n"));
+                    } else if mins == 1 {
+                        outcome
+                            .messages
+                            .push("1 minute until match ends.\n".to_string());
+                    } else if frag_limit > 0 {
+                        outcome
+                            .messages
+                            .push(format!("{frag_limit} frags until match ends.\n"));
+                    }
+                } else if let Some(snd) = countdown_sound(self.remaining) {
+                    outcome.sounds.push(snd);
                 }
             }
             MatchPhase::Over => {
@@ -537,9 +538,26 @@ mod tests {
         assert!(out_min
             .messages
             .contains(&"2 minutes until match ends.\n".to_string()));
-        assert!(out_min
+        assert!(
+            !out_min
+                .messages
+                .iter()
+                .any(|msg| msg.contains("frags until match ends")),
+            "minutes >= 1 ticks must not emit the frag-limit line"
+        );
+
+        // Fraglimit-only match (`minutes == 0`) emits the frag-limit line on start.
+        let mut frag_only = LmctfMatch::new();
+        frag_only.start(1.0, 0.0, false);
+        frag_only.remaining = 0;
+        let out_frag = frag_only.frame(2.0, 0, 0, 0, 10, 0.0);
+        assert!(out_frag
             .messages
-            .contains(&"5 frags until match ends.\n".to_string()));
+            .contains(&"10 frags until match ends.\n".to_string()));
+        assert!(!out_frag
+            .messages
+            .iter()
+            .any(|msg| msg.contains("minutes until match ends")));
 
         m.remaining = 0;
         let out_end = m.frame(4.0, 3, 1, 10, 10, 10.0);
