@@ -1129,6 +1129,14 @@ pub struct PlayerController {
     pub q3_bob_roll: f32,
     q3_bob_cycle: u32,
     q3_bob_frac_sin: f32,
+    /// Last computed Q1/QW `V_CalcBob` value (frozen mid-air in QW per `QW/client/view.c:120-121`).
+    last_q1_bob: f32,
+    /// Q2 `SV_CalcViewOffset` bob cycle state (`quake-2/game/p_view.c:270-316, 1014-1037`).
+    q2_bob_time: f32,
+    q2_bob_cycle: u32,
+    q2_bob_frac_sin: f32,
+    q2_bob_pitch: f32,
+    q2_bob_roll: f32,
 }
 
 fn flight_params_for_profile(profile: &MoveProfile) -> (f32, f32) {
@@ -1352,6 +1360,12 @@ impl PlayerController {
             q3_bob_roll: 0.0,
             q3_bob_cycle: 0,
             q3_bob_frac_sin: 0.0,
+            last_q1_bob: 0.0,
+            q2_bob_time: 0.0,
+            q2_bob_cycle: 0,
+            q2_bob_frac_sin: 0.0,
+            q2_bob_pitch: 0.0,
+            q2_bob_roll: 0.0,
         }
     }
 
@@ -1622,6 +1636,63 @@ impl PlayerController {
         dz
     }
 
+    /// Apply directional camera damage kick:
+    /// - Q1/QW `V_ParseDamage` (`WinQuake/view.c:365-380`): `count = max(10, 0.5*blood + 0.5*armor)`, `0.6` kick over `0.5s`.
+    /// - Q2 `P_DamageFeedback` (`quake-2/game/p_view.c:71-145`): `DAMAGE_TIME = 0.3s`.
+    /// - Q3A `CG_DamageFeedback` (`cg_playerstate.c:91-155`): `DAMAGE_TIME = 500ms`, `kick = clamp(dmg, 5, 10)`.
+    pub fn apply_damage_kick(
+        &mut self,
+        damage: f32,
+        armor_damage: f32,
+        attacker_origin: Option<[f32; 3]>,
+    ) {
+        let yaw_rad = self.yaw.to_radians();
+        let pitch_rad = self.pitch.to_radians();
+        let forward = [
+            yaw_rad.cos() * pitch_rad.cos(),
+            yaw_rad.sin() * pitch_rad.cos(),
+            -pitch_rad.sin(),
+        ];
+        let right = [yaw_rad.sin(), -yaw_rad.cos(), 0.0];
+        let (side_r, side_f) = if let Some(src) = attacker_origin {
+            let dx = src[0] - self.origin[0];
+            let dy = src[1] - self.origin[1];
+            let dz = src[2] - self.origin[2];
+            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+            if len > 1e-3 {
+                let dir = [dx / len, dy / len, dz / len];
+                (
+                    dir[0] * right[0] + dir[1] * right[1] + dir[2] * right[2],
+                    dir[0] * forward[0] + dir[1] * forward[1] + dir[2] * forward[2],
+                )
+            } else {
+                (0.0, -1.0)
+            }
+        } else {
+            (0.0, -1.0)
+        };
+        match self.spec.family {
+            GameFamily::Q1 => {
+                let count = (damage * 0.5 + armor_damage * 0.5).max(10.0);
+                self.dmg_roll = count * side_r * 0.6;
+                self.dmg_pitch = count * side_f * 0.6;
+                self.dmg_time = 0.5;
+            }
+            GameFamily::Q3 => {
+                let kick = (damage + armor_damage).clamp(5.0, 10.0);
+                self.dmg_pitch = side_f * kick;
+                self.dmg_roll = side_r * kick;
+                self.dmg_time = 0.5;
+            }
+            GameFamily::Q2 => {
+                let kick = (damage * 0.5).clamp(2.0, 10.0);
+                self.dmg_roll = side_r * kick * 0.5;
+                self.dmg_pitch = side_f * kick * 0.5;
+                self.dmg_time = 0.3;
+            }
+        }
+    }
+
     fn active_damage_kick_angles(&self) -> (f32, f32) {
         if self.dmg_time <= 0.0 {
             return (0.0, 0.0);
@@ -1653,26 +1724,49 @@ impl PlayerController {
         let ix = self.prev_origin[0] + (self.origin[0] - self.prev_origin[0]) * a;
         let iy = self.prev_origin[1] + (self.origin[1] - self.prev_origin[1]) * a;
         let iz = self.prev_origin[2] + (self.origin[2] - self.prev_origin[2]) * a;
-        if self.is_dead && self.spec.family == GameFamily::Q3 {
-            return [ix, iy, iz - 16.0];
+        if self.is_dead {
+            let dead_z = match self.spec.family {
+                GameFamily::Q1 if self.spec.quakeworld => -16.0, // QW/client/view.c:903 PF_DEAD
+                GameFamily::Q1 => -8.0,                          // WinQuake dead viewheight
+                GameFamily::Q2 => -2.0,                          // quake-2/game/p_client.c:559
+                GameFamily::Q3 => -16.0,                         // bg_public.h:47 DEAD_VIEWHEIGHT
+            };
+            return [ix, iy, iz + dead_z];
         }
         let speed =
             (self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1]).sqrt();
-        let bob = if self.on_ground && !self.noclip {
+        let bob = if self.noclip {
+            0.0
+        } else {
             match self.spec.family {
-                GameFamily::Q1 => self.calc_q1_bob(),
-                GameFamily::Q3 => (self.q3_bob_frac_sin * speed * 0.005).min(6.0) * self.bob_scale,
+                GameFamily::Q1 => {
+                    if self.spec.quakeworld {
+                        if self.on_ground {
+                            self.calc_q1_bob()
+                        } else {
+                            // QW/client/view.c:120-121: airborne freezes last bob (never snaps to 0).
+                            self.last_q1_bob
+                        }
+                    } else {
+                        // WinQuake/view.c:112-136: NQ computes V_CalcBob continuously even mid-air.
+                        self.calc_q1_bob()
+                    }
+                }
                 GameFamily::Q2 => {
-                    if speed > 20.0 {
-                        (self.bob_phase.sin() * 1.6 * self.bob_scale)
-                            * (speed / self.spec.max_speed).min(1.0)
+                    if self.on_ground {
+                        (self.q2_bob_frac_sin * speed * 0.005).min(6.0) * self.bob_scale
+                    } else {
+                        0.0
+                    }
+                }
+                GameFamily::Q3 => {
+                    if self.on_ground {
+                        (self.q3_bob_frac_sin * speed * 0.005).min(6.0) * self.bob_scale
                     } else {
                         0.0
                     }
                 }
             }
-        } else {
-            0.0
         };
         let (_, _, eye_z) = self.move_profile.posture_dimensions(self.crouched);
         let extra_z = if self.spec.family == GameFamily::Q3 {
@@ -1690,9 +1784,10 @@ impl PlayerController {
         self.velocity[2] += impulse[2];
         let mag =
             (impulse[0] * impulse[0] + impulse[1] * impulse[1] + impulse[2] * impulse[2]).sqrt();
-        if self.move_profile.gravity_midpoint_split && mag > 20.0 {
+        // Q3 `g_combat.c:920`: `if (!targ->client->ps.pm_time)` — never overwrite an active timer.
+        if self.move_profile.gravity_midpoint_split && mag > 0.0 && self.knockback_timer <= 0.0 {
             let t = (mag * 0.0004).clamp(0.05, 0.20);
-            self.knockback_timer = self.knockback_timer.max(t);
+            self.knockback_timer = t;
         }
         if impulse[2] > 20.0 {
             self.on_ground = false;
@@ -1749,30 +1844,36 @@ impl PlayerController {
         }
     }
 
-    /// Effective view pitch including weapon recoil kick, damage kick, Q3 bob/runpitch, and death tilt.
+    /// Effective view pitch including weapon recoil kick, damage kick, Q2/Q3 bob/runpitch, and death tilt.
     pub fn view_pitch(&self) -> f32 {
-        if self.is_dead && self.spec.family == GameFamily::Q3 {
-            return -15.0;
+        if self.is_dead {
+            return match self.spec.family {
+                GameFamily::Q2 | GameFamily::Q3 => -15.0,
+                GameFamily::Q1 => self.pitch.clamp(-89.0, 89.0),
+            };
         }
         let (dmg_p, _) = self.active_damage_kick_angles();
-        let q3_p = if self.spec.family == GameFamily::Q3 {
-            self.q3_bob_pitch * self.bob_scale
-        } else {
-            0.0
+        let bob_p = match self.spec.family {
+            GameFamily::Q2 => self.q2_bob_pitch * self.bob_scale,
+            GameFamily::Q3 => self.q3_bob_pitch * self.bob_scale,
+            GameFamily::Q1 => 0.0,
         };
-        (self.pitch + self.punch_pitch + dmg_p + q3_p).clamp(-89.0, 89.0)
+        (self.pitch + self.punch_pitch + dmg_p + bob_p).clamp(-89.0, 89.0)
     }
 
-    /// Effective camera strafe roll angle (`V_CalcRoll` / Q3 runroll + bobroll + damage kick / death roll).
+    /// Effective camera strafe roll angle (`V_CalcRoll` / Q2 & Q3 runroll + bobroll + damage kick / death roll).
     pub fn view_roll(&self) -> f32 {
-        if self.is_dead && self.spec.family == GameFamily::Q3 {
-            return 40.0;
+        if self.is_dead {
+            return match self.spec.family {
+                GameFamily::Q1 => 80.0, // WinQuake/view.c:824, QW/client/view.c:908
+                GameFamily::Q2 | GameFamily::Q3 => 40.0, // quake-2/game/p_view.c:241, bg_public.h
+            };
         }
         let (_, dmg_r) = self.active_damage_kick_angles();
-        if self.spec.family == GameFamily::Q3 {
-            self.q3_bob_roll * self.bob_scale + dmg_r
-        } else {
-            self.view_roll * self.bob_scale + dmg_r
+        match self.spec.family {
+            GameFamily::Q3 => self.q3_bob_roll * self.bob_scale + dmg_r,
+            GameFamily::Q2 => self.q2_bob_roll * self.bob_scale + dmg_r,
+            GameFamily::Q1 => self.view_roll * self.bob_scale + dmg_r,
         }
     }
 
@@ -2042,6 +2143,7 @@ impl PlayerController {
                 msec,
             };
 
+            let pre_step_fall_speed = (-st.velocity.z).max(0.0);
             let step_res = step_character(collider, &mut st, &char_input, &eff_profile);
 
             // Sync all post-step state back from `CharacterState` & `CharacterStepResult`.
@@ -2103,27 +2205,56 @@ impl PlayerController {
 
             // Landing impact & camera dip accounting.
             if step_res.landed {
-                let impact_threshold =
-                    if eff_profile.trace_shape == CharacterTraceShape::PreExpandedHull {
-                        300.0
-                    } else {
-                        180.0
-                    };
-                if !self.ground_no_damage() && self.air_fall_speed > impact_threshold {
-                    self.landed_impact_speed = self.air_fall_speed;
-                }
-                if eff_profile.crash_land_enabled
-                    && !self.ground_no_damage()
-                    && self.air_fall_speed > 200.0
-                {
-                    self.q3_land_change = if self.air_fall_speed > 600.0 {
-                        -24.0
-                    } else if self.air_fall_speed > 400.0 {
-                        -16.0
-                    } else {
-                        -8.0
-                    };
-                    self.q3_land_time = self.sim_time;
+                if eff_profile.crash_land_enabled {
+                    // Q3 `PM_CrashLand` (`bg_pmove.c:949-997`): reset bobCycle and derive impact from
+                    // landing-frame pre-impact velocity / `crash_land_delta` (70 u/s / `delta >= 1` threshold).
+                    self.bob_phase = 0.0;
+                    self.q3_bob_cycle = 0;
+                    self.q3_bob_frac_sin = 0.0;
+                    let delta_speed = (step_res.crash_land_delta.max(0.0) * 10_000.0).sqrt();
+                    let impact_speed = pre_step_fall_speed.max(delta_speed);
+                    if !self.ground_no_damage()
+                        && (step_res.crash_land_delta >= 1.0 || impact_speed >= 70.0)
+                    {
+                        self.landed_impact_speed = impact_speed;
+                        if impact_speed > 200.0 {
+                            self.q3_land_change = if impact_speed > 600.0 {
+                                -24.0
+                            } else if impact_speed > 400.0 {
+                                -16.0
+                            } else {
+                                -8.0
+                            };
+                            self.q3_land_time = self.sim_time;
+                        }
+                    }
+                } else {
+                    let impact_threshold =
+                        if eff_profile.trace_shape == CharacterTraceShape::PreExpandedHull {
+                            300.0
+                        } else {
+                            180.0
+                        };
+                    if !self.ground_no_damage() && self.air_fall_speed > impact_threshold {
+                        self.landed_impact_speed = self.air_fall_speed;
+                    }
+                    // Q2 `P_FallingDamage` (`quake-2/game/p_view.c:525-564`): heavy fall (`delta > 30`)
+                    // deals `MOD_FALLING` damage and triggers `P_DamageFeedback` camera kick.
+                    if self.spec.family == GameFamily::Q2 && !self.ground_no_damage() {
+                        let fall_v = pre_step_fall_speed.max(self.air_fall_speed);
+                        let mut delta = fall_v * fall_v * 0.0001;
+                        if self.waterlevel == 3 {
+                            delta = 0.0;
+                        } else if self.waterlevel == 2 {
+                            delta *= 0.25;
+                        } else if self.waterlevel == 1 {
+                            delta *= 0.5;
+                        }
+                        if delta > 30.0 {
+                            let fall_damage = ((delta - 30.0) * 0.5).max(1.0);
+                            self.apply_damage_kick(fall_damage, 0.0, None);
+                        }
+                    }
                 }
                 self.air_fall_speed = 0.0;
             } else if !self.on_ground && !self.noclip && self.velocity[2] < 0.0 {
@@ -2216,31 +2347,51 @@ impl PlayerController {
             }
         }
 
-        // Authentic view roll & Q3 bob/runpitch/runroll.
+        // Authentic view roll & Q1/Q2/Q3 bob/runpitch/runroll.
         let yaw_rad = self.yaw.to_radians();
         let forward_2d = [yaw_rad.cos(), yaw_rad.sin(), 0.0];
         let right_2d = [yaw_rad.sin(), -yaw_rad.cos(), 0.0];
+        let fwd_vel = self.velocity[0] * forward_2d[0] + self.velocity[1] * forward_2d[1];
         let side_vel = self.velocity[0] * right_2d[0] + self.velocity[1] * right_2d[1];
         let horiz =
             (self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1]).sqrt();
+        let msec_f = dt * 1000.0;
+        let has_move_input = fmove != 0.0 || smove != 0.0;
         match self.spec.family {
             GameFamily::Q1 => {
                 let sign = if side_vel < 0.0 { -1.0 } else { 1.0 };
                 let mag = side_vel.abs();
                 let val = if mag < 200.0 { mag * 2.0 / 200.0 } else { 2.0 };
                 self.view_roll = val * sign;
+                // WinQuake computes V_CalcBob continuously; QW freezes last bob while airborne.
+                if !self.spec.quakeworld || self.on_ground {
+                    self.last_q1_bob = self.calc_q1_bob();
+                }
             }
             GameFamily::Q3 => {
-                let fwd_vel = self.velocity[0] * forward_2d[0] + self.velocity[1] * forward_2d[1];
                 let mut bp = fwd_vel * 0.002;
                 let mut br = -side_vel * 0.005;
                 if self.on_ground && !self.noclip {
-                    let prev_half = (self.bob_phase / std::f32::consts::PI).floor() as u32;
-                    let phase_step = if horiz > 1.0 { dt * 10.5 } else { 0.0 };
-                    self.bob_phase += phase_step;
-                    let next_half = (self.bob_phase / std::f32::consts::PI).floor() as u32;
-                    if next_half != prev_half {
-                        self.q3_bob_cycle = self.q3_bob_cycle.wrapping_add(1);
+                    if !has_move_input {
+                        if horiz < 5.0 {
+                            self.bob_phase = 0.0;
+                            self.q3_bob_cycle = 0;
+                        }
+                    } else {
+                        // `bg_pmove.c:1362-1404`: bobmove = 0.5 crouched / 0.4 run / 0.3 walk.
+                        let bobmove = if self.crouched {
+                            0.5
+                        } else if !walk_mode {
+                            0.4
+                        } else {
+                            0.3
+                        };
+                        let prev_half = (self.bob_phase / std::f32::consts::PI).floor() as u32;
+                        self.bob_phase += bobmove * msec_f * std::f32::consts::PI / 128.0;
+                        let next_half = (self.bob_phase / std::f32::consts::PI).floor() as u32;
+                        if next_half != prev_half {
+                            self.q3_bob_cycle = self.q3_bob_cycle.wrapping_add(1);
+                        }
                     }
                     self.q3_bob_frac_sin = if horiz > 1.0 {
                         self.bob_phase.sin().abs()
@@ -2267,15 +2418,55 @@ impl PlayerController {
                 self.view_roll = br;
             }
             GameFamily::Q2 => {
-                let target_roll = ((side_vel / 200.0).clamp(-1.0, 1.0)) * 1.6;
-                self.view_roll += (target_roll - self.view_roll) * (dt * 12.0).min(1.0);
+                // `quake-2/game/p_view.c:270-316, 1014-1037` + `SV_CalcRoll` (`p_view.c:50-60`).
+                if horiz < 5.0 {
+                    self.q2_bob_time = 0.0;
+                    self.q2_bob_cycle = 0;
+                    self.q2_bob_frac_sin = 0.0;
+                } else if self.on_ground && !self.noclip {
+                    let bobmove_per_ms = if self.crouched {
+                        0.0075
+                    } else if horiz > 210.0 {
+                        0.0025
+                    } else if horiz > 100.0 {
+                        0.00125
+                    } else {
+                        0.000625
+                    };
+                    self.q2_bob_time += bobmove_per_ms * msec_f;
+                    self.q2_bob_cycle = self.q2_bob_time.floor() as u32;
+                    self.q2_bob_frac_sin = (self.q2_bob_time * std::f32::consts::PI).sin().abs();
+                } else {
+                    self.q2_bob_frac_sin = 0.0;
+                }
+                let sign = if side_vel < 0.0 { -1.0 } else { 1.0 };
+                let mag = side_vel.abs();
+                let sv_roll = if mag < 200.0 { mag * 2.0 / 200.0 } else { 2.0 } * sign;
+                let crouch_mult = if self.crouched { 6.0 } else { 1.0 };
+                let bp = fwd_vel * 0.002 + self.q2_bob_frac_sin * 0.002 * horiz * crouch_mult;
+                let mut bob_r = self.q2_bob_frac_sin * 0.002 * horiz * crouch_mult;
+                if (self.q2_bob_cycle & 1) != 0 {
+                    bob_r = -bob_r;
+                }
+                let br = side_vel * 0.005 + bob_r + sv_roll;
+                self.q2_bob_pitch = bp;
+                self.q2_bob_roll = br;
+                self.view_roll = br;
             }
         }
 
-        // Bob & footsteps (suppress footsteps on `SURF_NOSTEPS`).
+        // Bob & footsteps (suppress footsteps on `SURF_NOSTEPS`, Q2 walk/crouch `p_view.c:803`,
+        // and Q3 stealth-walk/crouch/no-input `bg_pmove.c:1347-1400`).
         let mut footstep = false;
-        if self.on_ground && horiz > 80.0 {
-            if self.spec.family != GameFamily::Q3 {
+        let allow_footstep = match self.spec.family {
+            GameFamily::Q1 => self.on_ground && horiz > 80.0,
+            GameFamily::Q2 => self.on_ground && horiz > 225.0 && !self.crouched,
+            GameFamily::Q3 => {
+                self.on_ground && !walk_mode && !self.crouched && has_move_input && horiz > 5.0
+            }
+        };
+        if allow_footstep {
+            if self.spec.family == GameFamily::Q1 {
                 self.bob_phase += dt * 10.5;
             }
             self.step_timer += dt;

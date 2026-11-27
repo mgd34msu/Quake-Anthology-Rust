@@ -416,15 +416,6 @@ impl DisplaySession {
                 // emits `windowID == 0` on mouse clicks/motion — never drop player fire clicks!).
                 let mut routed = Vec::with_capacity(frames.len());
                 for (raw_type, target, event) in frames {
-                    if matches!(
-                        event,
-                        SdlEvent::JoystickAxis { .. }
-                            | SdlEvent::JoystickHat { .. }
-                            | SdlEvent::JoystickButton { .. }
-                            | SdlEvent::JoystickRemoved { .. }
-                    ) {
-                        continue;
-                    }
                     if quake_platform::sdl::is_targeted_event_type(raw_type)
                         && target != 0
                         && target != win_id

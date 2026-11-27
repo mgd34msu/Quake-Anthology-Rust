@@ -25,6 +25,7 @@ use quake_bots::navigation::rerelease_path::{
     rerelease_path_to_goal, RereleasePathQuery, RereleasePathWorld,
 };
 use quake_bots::navigation::NavigationEdge;
+use quake_contracts::content::GameFamily;
 use quake_contracts::math::{bounds, vec3};
 use quake_engine::contracts::{
     CharacterTraceShape, ContentMask, CrouchGate, EntityId, MoveProfile, SpatialQuery,
@@ -1113,4 +1114,255 @@ fn nav_graph_unbounded_multi_edge_kex_nav_roundtrip_and_aas_director_bridge() {
                 .fraction
                 == 1.0
     );
+}
+
+#[test]
+fn camera_bob_roll_death_cam_and_damage_kick_parity() {
+    let floor = make_flat_floor_world();
+
+    // 1. `apply_damage_kick` sibling API + Q2 heavy fall-damage kick (`p_view.c:547-564`).
+    let mut q1_dmg = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+    q1_dmg.apply_damage_kick(30.0, 10.0, Some([0.0, -100.0, 24.0]));
+    assert!(q1_dmg.dmg_time > 0.4 && q1_dmg.dmg_roll.abs() > 1.0);
+    assert!(q1_dmg.view_roll().abs() > 1.0);
+
+    let mut q2_fall = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 30.0], 0.0);
+    q2_fall.velocity = [0.0, 0.0, -650.0]; // delta = 650^2 * 0.0001 = 42.25 > 30
+    let mut idle = PlayerInputState::default();
+    q2_fall.step(1.0 / 60.0, &mut idle, &floor);
+    assert!(q2_fall.on_ground, "Q2 player must land from heavy fall");
+    assert!(
+        q2_fall.dmg_time > 0.0 && q2_fall.dmg_pitch.abs() > 0.0,
+        "Q2 heavy fall (delta > 30) must invoke apply_damage_kick (dmg_time={}, dmg_pitch={})",
+        q2_fall.dmg_time,
+        q2_fall.dmg_pitch
+    );
+
+    // 2a. Q1 vs QW `V_CalcBob` mid-air behavior (`WinQuake/view.c:112-136`, `QW/client/view.c:120-121`).
+    let mut nq = PlayerController::with_movement(GameFamily::Q1, false, [0.0, 0.0, 24.0], 0.0);
+    let mut qw = PlayerController::with_movement(GameFamily::Q1, true, [0.0, 0.0, 24.0], 0.0);
+    let mut run = PlayerInputState {
+        forward: true,
+        ..Default::default()
+    };
+    for _ in 0..18 {
+        nq.step(1.0 / 72.0, &mut run, &floor);
+        qw.step(1.0 / 72.0, &mut run, &floor);
+    }
+    let qw_bob_before_jump = qw.interpolated_eye_origin(1.0)[2] - (qw.origin[2] + 22.0);
+    assert!(
+        qw_bob_before_jump.abs() > 0.05,
+        "QW grounded bob should be non-zero before jumping"
+    );
+    let mut jump = PlayerInputState {
+        forward: true,
+        jump: true,
+        jump_pressed: true,
+        ..Default::default()
+    };
+    nq.step(1.0 / 72.0, &mut jump, &floor);
+    qw.step(1.0 / 72.0, &mut jump, &floor);
+    assert!(!nq.on_ground && !qw.on_ground);
+    let nq_air_1 = nq.interpolated_eye_origin(1.0)[2] - (nq.origin[2] + 22.0);
+    let qw_air_1 = qw.interpolated_eye_origin(1.0)[2] - (qw.origin[2] + 22.0);
+    for _ in 0..8 {
+        nq.step(1.0 / 72.0, &mut run, &floor);
+        qw.step(1.0 / 72.0, &mut run, &floor);
+    }
+    assert!(!nq.on_ground && !qw.on_ground);
+    let nq_air_2 = nq.interpolated_eye_origin(1.0)[2] - (nq.origin[2] + 22.0);
+    let qw_air_2 = qw.interpolated_eye_origin(1.0)[2] - (qw.origin[2] + 22.0);
+    assert!(
+        (nq_air_2 - nq_air_1).abs() > 0.1,
+        "NetQuake V_CalcBob must continue oscillating mid-air ({nq_air_1} -> {nq_air_2})"
+    );
+    assert!(
+        qw_air_1.abs() > 0.05 && (qw_air_2 - qw_air_1).abs() < 1e-4,
+        "QuakeWorld V_CalcBob must freeze airborne bob without snapping to 0 ({qw_air_1} vs {qw_air_2})"
+    );
+
+    // 2b. Q2 `SV_CalcViewOffset` rectified bob + run_pitch/bob_pitch + SV_CalcRoll.
+    let mut q2_bob = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut q2_run = PlayerInputState {
+        forward: true,
+        right: true,
+        ..Default::default()
+    };
+    let mut saw_positive_bob = false;
+    for _ in 0..30 {
+        q2_bob.step(1.0 / 60.0, &mut q2_run, &floor);
+        let eye_bob = q2_bob.interpolated_eye_origin(1.0)[2] - (q2_bob.origin[2] + 22.0);
+        assert!(
+            (-1e-4..=6.01).contains(&eye_bob),
+            "Q2 rectified vertical bob must lie in [0, 6] (got {eye_bob})"
+        );
+        if eye_bob > 0.1 {
+            saw_positive_bob = true;
+        }
+    }
+    assert!(
+        saw_positive_bob,
+        "Q2 running must produce positive rectified bob"
+    );
+    assert!(
+        q2_bob.view_pitch().abs() > 0.2,
+        "Q2 view_pitch() must include run_pitch + bob_pitch (got {})",
+        q2_bob.view_pitch()
+    );
+    assert!(
+        q2_bob.view_roll().abs() > 0.5,
+        "Q2 view_roll() must include SV_CalcRoll + run_roll + bob_roll (got {})",
+        q2_bob.view_roll()
+    );
+
+    // 2c. Q3 `bobCycle` input gate & reset on stop (`bg_pmove.c:1347-1404`).
+    let mut q3_bob = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
+    let mut q3_run = PlayerInputState {
+        forward: true,
+        ..Default::default()
+    };
+    for _ in 0..40 {
+        q3_bob.step(1.0 / 125.0, &mut q3_run, &floor);
+    }
+    assert!(
+        q3_bob.bob_phase > 0.5,
+        "Q3 bob_phase must advance when move input is held"
+    );
+    let phase_at_release = q3_bob.bob_phase;
+    q3_bob.step(1.0 / 125.0, &mut idle, &floor);
+    assert!(
+        (q3_bob.bob_phase - phase_at_release).abs() < 1e-5,
+        "Q3 bob_phase must NOT advance without fmove/smove input"
+    );
+    for _ in 0..120 {
+        q3_bob.step(1.0 / 125.0, &mut idle, &floor);
+    }
+    assert_eq!(
+        q3_bob.bob_phase, 0.0,
+        "Q3 bob_phase must reset to 0 when stopped (xyspeed < 5)"
+    );
+
+    // 3. Death cameras for Q1, QW, Q2, and Q3.
+    let mut dead_nq =
+        PlayerController::with_movement(GameFamily::Q1, false, [0.0, 0.0, 100.0], 0.0);
+    let mut dead_qw = PlayerController::with_movement(GameFamily::Q1, true, [0.0, 0.0, 100.0], 0.0);
+    let mut dead_q2 = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 100.0], 0.0);
+    let mut dead_q3 = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 100.0], 0.0);
+    for p in [&mut dead_nq, &mut dead_qw, &mut dead_q2, &mut dead_q3] {
+        p.is_dead = true;
+    }
+    assert_eq!(dead_nq.interpolated_eye_origin(1.0)[2], 92.0);
+    assert_eq!(dead_nq.view_roll(), 80.0);
+    assert_eq!(dead_qw.interpolated_eye_origin(1.0)[2], 84.0);
+    assert_eq!(dead_qw.view_roll(), 80.0);
+    assert_eq!(dead_q2.interpolated_eye_origin(1.0)[2], 98.0);
+    assert_eq!(dead_q2.view_pitch(), -15.0);
+    assert_eq!(dead_q2.view_roll(), 40.0);
+    assert_eq!(dead_q3.interpolated_eye_origin(1.0)[2], 84.0);
+    assert_eq!(dead_q3.view_pitch(), -15.0);
+    assert_eq!(dead_q3.view_roll(), 40.0);
+}
+
+#[test]
+fn q3_crash_land_knockback_no_overwrite_and_q2_q3_footstep_suppression() {
+    let floor = make_flat_floor_world();
+    let mut idle = PlayerInputState::default();
+
+    // 4a. Q3 light landing (110 u/s in 70..180 u/s) triggers `landed_impact_speed` and resets `bob_phase`.
+    let mut q3_light = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.5], 0.0);
+    q3_light.bob_phase = 2.5;
+    q3_light.velocity = [0.0, 0.0, -110.0];
+    q3_light.step(1.0 / 125.0, &mut idle, &floor);
+    assert!(q3_light.on_ground);
+    assert!(
+        q3_light.landed_impact_speed >= 100.0,
+        "Q3 light landing (110 u/s) must record landed_impact_speed >= 70 (got {})",
+        q3_light.landed_impact_speed
+    );
+    assert_eq!(
+        q3_light.bob_phase, 0.0,
+        "Q3 PM_CrashLand must reset bob_phase to 0"
+    );
+
+    // Q3 landing uses landing-frame pre-impact velocity, NOT stale latched peak `air_fall_speed`.
+    let mut q3_slowed = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 200.0], 0.0);
+    q3_slowed.velocity = [0.0, 0.0, -550.0];
+    q3_slowed.step(1.0 / 125.0, &mut idle, &floor); // latches peak fall speed mid-air
+    q3_slowed.origin = [0.0, 0.0, 24.3];
+    q3_slowed.velocity = [0.0, 0.0, -45.0]; // slowed right before touchdown (< 70 u/s)
+    q3_slowed.step(1.0 / 125.0, &mut idle, &floor);
+    assert!(q3_slowed.on_ground);
+    assert_eq!(
+        q3_slowed.landed_impact_speed, 0.0,
+        "Q3 landing must use landing-frame pre-impact speed, not stale peak air_fall_speed"
+    );
+
+    // 4b. Q3 `apply_knockback` (`g_combat.c:920`) sets timer on `mag > 0` and does NOT overwrite active timer.
+    let mut q3_kb = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
+    q3_kb.apply_knockback([10.0, 0.0, 0.0]);
+    assert!(
+        (q3_kb.knockback_timer - 0.05).abs() < 1e-4,
+        "small knockback (mag > 0) must clamp to 50ms"
+    );
+    q3_kb.apply_knockback([500.0, 0.0, 0.0]);
+    assert!(
+        (q3_kb.knockback_timer - 0.05).abs() < 1e-4,
+        "active knockback_timer must NOT be overwritten (g_combat.c:920)"
+    );
+
+    // 5. Q2 & Q3 stealth-walk and crouch footstep suppression (`p_view.c:803`, `bg_pmove.c:1347-1399`).
+    let mut q2_walk = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut q2_crouch = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut q2_run = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut walk_in = PlayerInputState {
+        forward: true,
+        walk: true,
+        ..Default::default()
+    };
+    let mut crouch_in = PlayerInputState {
+        forward: true,
+        crouch: true,
+        ..Default::default()
+    };
+    let mut run_in = PlayerInputState {
+        forward: true,
+        ..Default::default()
+    };
+    let (mut q2_walk_steps, mut q2_crouch_steps, mut q2_run_steps) = (0, 0, 0);
+    for _ in 0..80 {
+        if q2_walk.step(1.0 / 60.0, &mut walk_in, &floor).2 {
+            q2_walk_steps += 1;
+        }
+        if q2_crouch.step(1.0 / 60.0, &mut crouch_in, &floor).2 {
+            q2_crouch_steps += 1;
+        }
+        if q2_run.step(1.0 / 60.0, &mut run_in, &floor).2 {
+            q2_run_steps += 1;
+        }
+    }
+    assert_eq!(q2_walk_steps, 0, "Q2 walk (<=225 u/s) must be silent");
+    assert_eq!(q2_crouch_steps, 0, "Q2 crouch must be silent");
+    assert!(
+        q2_run_steps > 0,
+        "Q2 full run (>225 u/s) must emit footsteps"
+    );
+
+    let mut q3_walk = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
+    let mut q3_crouch = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
+    let mut q3_run = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
+    let (mut q3_walk_steps, mut q3_crouch_steps, mut q3_run_steps) = (0, 0, 0);
+    for _ in 0..160 {
+        if q3_walk.step(1.0 / 125.0, &mut walk_in, &floor).2 {
+            q3_walk_steps += 1;
+        }
+        if q3_crouch.step(1.0 / 125.0, &mut crouch_in, &floor).2 {
+            q3_crouch_steps += 1;
+        }
+        if q3_run.step(1.0 / 125.0, &mut run_in, &floor).2 {
+            q3_run_steps += 1;
+        }
+    }
+    assert_eq!(q3_walk_steps, 0, "Q3 +walk must be silent");
+    assert_eq!(q3_crouch_steps, 0, "Q3 crouch must be silent");
+    assert!(q3_run_steps > 0, "Q3 full run must emit footsteps");
 }
