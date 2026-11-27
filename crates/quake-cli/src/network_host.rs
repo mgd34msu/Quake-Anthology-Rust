@@ -763,6 +763,7 @@ impl LiveUdpHost {
                                 frame_num,
                             }) = session.channel.as_mut()
                             {
+                                let prev_frame = *frame_num;
                                 *frame_num = frame_num.saturating_add(1);
                                 let mut next_ps = Q2PlayerState::default();
                                 next_ps.pmove.origin = [
@@ -773,12 +774,17 @@ impl LiveUdpHost {
                                 next_ps.viewangles = [pitch, yaw, 0.0];
                                 next_ps.gunindex = weapon_slot as i32;
                                 let mut buf = SizeBuf::new(512);
+                                let (lastframe, ps_from) = if prev_frame == 0 {
+                                    (-1, None)
+                                } else {
+                                    (prev_frame, Some(last_player_state.as_ref()))
+                                };
                                 let params = Q2FrameWriteParams {
                                     framenum: *frame_num,
-                                    lastframe: -1,
+                                    lastframe,
                                     suppress_count: 0,
                                     areabits: &[],
-                                    ps_from: Some(last_player_state.as_ref()),
+                                    ps_from,
                                     ps_to: &next_ps,
                                 };
                                 let _ = write_frame(&params, &mut |_| {}, &mut buf);
@@ -2149,11 +2155,28 @@ impl LiveUdpHost {
                 } else if is_client && op == Q2_SVC_FRAME {
                     let mut reader = MessageReader::new(&payload[1..]);
                     let mut areabits = [0u8; 32];
-                    let _hdr = read_frame_header(&mut areabits, true, &mut reader);
-                    let mut ps = Q2PlayerState::default();
-                    if read_frame_playerstate(&Q2PlayerState::default(), &mut ps, &mut reader)
-                        .is_ok()
+                    let hdr = read_frame_header(&mut areabits, true, &mut reader);
+                    let base_ps = if hdr.deltaframe < 0 {
+                        Q2PlayerState::default()
+                    } else if let Some(NativeChannel::Quake2 {
+                        last_player_state, ..
+                    }) = self.client_channel.as_ref()
                     {
+                        last_player_state.as_ref().clone()
+                    } else {
+                        Q2PlayerState::default()
+                    };
+                    let mut ps = base_ps.clone();
+                    if read_frame_playerstate(&base_ps, &mut ps, &mut reader).is_ok() {
+                        if let Some(NativeChannel::Quake2 {
+                            last_player_state,
+                            frame_num,
+                            ..
+                        }) = self.client_channel.as_mut()
+                        {
+                            **last_player_state = ps.clone();
+                            *frame_num = hdr.serverframe;
+                        }
                         let entry = self.peers.entry(peer).or_insert_with(|| RemotePeerState {
                             addr: peer,
                             name: format!("Q2-{}", peer.port()),

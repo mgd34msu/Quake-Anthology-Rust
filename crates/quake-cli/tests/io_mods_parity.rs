@@ -1082,3 +1082,121 @@ fn app_options_parses_multi_mod_stacks_and_mixed_language_flags() {
     assert_eq!(opts.timedemo.as_deref(), Some("bench.dm_68"));
     assert_eq!(opts.record_demo.as_deref(), Some("rec01.dm2"));
 }
+
+/// Regression test for Q2 `SVC_FRAME` multi-frame delta compression (`sv_ents.c` / `cl_ents.c`):
+/// Frame 1 sends nodelta (`lastframe: -1`) establishing `origin = [128.0, -64.0, 32.0]`;
+/// Frame 2 sends a delta against frame 1 where `origin` is unchanged and only `yaw` + `weapon_slot`
+/// change — proving the client decodes against its stored `last_player_state` and preserves
+/// the unchanged `origin` instead of resetting it to `[0, 0, 0]`.
+#[test]
+fn q2_svc_frame_two_frame_delta_preserves_unchanged_origin() {
+    let mut server = LiveUdpHost::bind_server("q2-server", "127.0.0.1", 0).expect("bind q2 server");
+    server.configure_protocol(34, false);
+    let mut client =
+        LiveUdpHost::open_client("q2-client", &server.local_addr.to_string()).expect("q2 client");
+    client.configure_protocol(34, false);
+
+    for _ in 0..40 {
+        let _ = server.pump("Q2Server", "base1", 1);
+        let _ = client.pump("Q2Client", "base1", 1);
+        if client.connected && !server.active_peers().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(client.connected, "Q2 client must connect");
+
+    // Frame 1: establish full origin + initial angles/weapon.
+    server.send_player_state_now([128.0, -64.0, 32.0], 45.0, -10.0, 3);
+    for _ in 0..20 {
+        let _ = client.pump("Q2Client", "base1", 1);
+        if !client.active_peers().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    let after_f1 = client
+        .active_peers()
+        .into_iter()
+        .next()
+        .expect("client must decode Q2 frame 1");
+    assert!((after_f1.origin[0] - 128.0).abs() < 0.5);
+    assert!((after_f1.origin[1] - (-64.0)).abs() < 0.5);
+    assert!((after_f1.origin[2] - 32.0).abs() < 0.5);
+    assert_eq!(after_f1.weapon_slot, 3);
+
+    // Frame 2: origin UNCHANGED, only yaw + weapon_slot change (delta-omits PS_M_ORIGIN!).
+    server.send_player_state_now([128.0, -64.0, 32.0], 135.0, -10.0, 7);
+    for _ in 0..25 {
+        let _ = client.pump("Q2Client", "base1", 1);
+        if client
+            .active_peers()
+            .first()
+            .is_some_and(|p| p.weapon_slot == 7)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    let after_f2 = client
+        .active_peers()
+        .into_iter()
+        .next()
+        .expect("client must decode Q2 frame 2");
+    assert_eq!(after_f2.weapon_slot, 7, "frame 2 weapon_slot must update");
+    assert!(
+        (after_f2.yaw - 135.0).abs() < 1.0,
+        "frame 2 yaw must update, got {}",
+        after_f2.yaw
+    );
+    assert!(
+        (after_f2.origin[0] - 128.0).abs() < 0.5
+            && (after_f2.origin[1] - (-64.0)).abs() < 0.5
+            && (after_f2.origin[2] - 32.0).abs() < 0.5,
+        "Q2 frame 2 delta must preserve unchanged origin [128, -64, 32], got {:?}",
+        after_f2.origin
+    );
+}
+
+/// Verify standalone `--progs` and `--qvm` paths construct `LiveModSupervisorBridge` cleanly
+/// without requiring `--mod`, and step across multiple ticks.
+#[test]
+fn standalone_progs_and_qvm_config_builds_live_mod_supervisor_bridge() {
+    let dir = temp_dir("standalone_progs_qvm");
+    let progs_path = dir.join("progs.dat");
+    let qvm_path = dir.join("qagame.qvm");
+    fs::write(&progs_path, build_synthetic_quakec_dat()).expect("write progs.dat");
+    fs::write(&qvm_path, build_synthetic_q3_qvm(256)).expect("write qagame.qvm");
+
+    let cfg = ModBridgeConfig {
+        progs_paths: vec![progs_path.to_string_lossy().into_owned()],
+        qvm_paths: vec![qvm_path.to_string_lossy().into_owned()],
+        vm_game: Some(2),
+        ..ModBridgeConfig::default()
+    };
+    let mut bridge = LiveModSupervisorBridge::from_config(&cfg, Box::new(OpenSpaceTraceHost))
+        .expect("standalone --progs + --qvm must construct LiveModSupervisorBridge");
+    assert_eq!(bridge.mounted_mods().len(), 2);
+
+    let mut ent1 = HostEntitySnapshot::new(1, "player");
+    ent1.health = 100.0;
+    bridge.sync_entities_in(&[ent1]);
+    for _ in 0..3 {
+        let rep = bridge
+            .step_tick_with_usercmds(
+                1.0 / 60.0,
+                &[BridgeUserCmd {
+                    entity_id: 1,
+                    msec: 16,
+                    ..BridgeUserCmd::default()
+                }],
+            )
+            .expect("tick standalone bridge");
+        assert_eq!(rep.executed_mods.len(), 2);
+    }
+    let out = bridge.sync_entities_out();
+    let p = out.entities.iter().find(|e| e.id == 1).expect("ent 1");
+    assert!((p.health - 77.0).abs() < 0.01);
+
+    let _ = fs::remove_dir_all(&dir);
+}

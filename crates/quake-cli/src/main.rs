@@ -1757,9 +1757,12 @@ fn run_serving_loop(
     sim: &mut quake_app::simulation_runtime::SharedSimulation,
     cap: u64,
     mut network: Option<network_host::LiveUdpHost>,
+    mut mod_bridge: Option<mod_supervisor_bridge::LiveModSupervisorBridge>,
+    mut demo_ctrl: Option<network_host::demo_persistence::DemoSessionController>,
     map_name: &str,
     pace_realtime: bool,
 ) -> Result<u64, String> {
+    let dt_secs = 1.0f32 / 60.0;
     let mut frame = sim.frame;
     while frame < cap {
         let tick_start = std::time::Instant::now();
@@ -1775,11 +1778,105 @@ fn run_serving_loop(
         }
         frame = sim.tick(1)?;
         let _ = sim.take_owned_events();
+
+        let mut recorded_origin = [0.0f32; 3];
+        let mut recorded_angles = [0.0f32; 3];
+        let mut recorded_health = 100i16;
+        let mut recorded_armor = 0i16;
+
+        if let Some(bridge) = mod_bridge.as_mut() {
+            let clients = sim.client_records();
+            let mut host_snaps = Vec::with_capacity(clients.len().max(1));
+            let mut user_cmds = Vec::with_capacity(clients.len().max(1));
+            if clients.is_empty() {
+                host_snaps.push(mod_supervisor_bridge::HostEntitySnapshot::new(1, "player"));
+                user_cmds.push(mod_supervisor_bridge::BridgeUserCmd {
+                    entity_id: 1,
+                    msec: 16,
+                    ..mod_supervisor_bridge::BridgeUserCmd::default()
+                });
+            } else {
+                for (idx, _client) in clients.iter().enumerate() {
+                    let ent_id = (idx + 1) as u32;
+                    host_snaps.push(mod_supervisor_bridge::HostEntitySnapshot::new(
+                        ent_id, "player",
+                    ));
+                    user_cmds.push(mod_supervisor_bridge::BridgeUserCmd {
+                        entity_id: ent_id,
+                        msec: 16,
+                        ..mod_supervisor_bridge::BridgeUserCmd::default()
+                    });
+                }
+            }
+            bridge.sync_entities_in(&host_snaps);
+            let _report = bridge.step_tick_with_usercmds(dt_secs, &user_cmds)?;
+            for event in bridge.drain_host_events() {
+                if let Some(net) = network.as_mut() {
+                    if let quake_guest::concurrent_supervisor::GuestHostEvent::Print {
+                        source_mod,
+                        text,
+                        ..
+                    } = event
+                    {
+                        net.send_chat(&source_mod, &text);
+                    }
+                }
+            }
+            let sync_out = bridge.sync_entities_out();
+            if let Some(player_ent) = sync_out.entities.iter().find(|e| e.id == 1) {
+                recorded_origin = player_ent.origin;
+                recorded_angles = player_ent.angles;
+                recorded_health = player_ent.health.round() as i16;
+                recorded_armor = player_ent.armor.round() as i16;
+            }
+        }
+
+        if let Some(ctrl) = demo_ctrl.as_mut() {
+            if ctrl.is_recording() {
+                ctrl.record_frame(&network_host::demo_persistence::DemoKeyframe {
+                    time_secs: frame as f32 * dt_secs,
+                    origin: recorded_origin,
+                    angles: recorded_angles,
+                    weapon_slot: 1,
+                    health: recorded_health,
+                    armor: recorded_armor,
+                    map_name: map_name.to_string(),
+                });
+            } else if ctrl.is_playing() {
+                let cam = ctrl.tick_playdemo(dt_secs);
+                if let (Some(kf), Some(net)) = (cam, network.as_mut()) {
+                    net.broadcast_player_state(
+                        kf.origin,
+                        kf.angles[1],
+                        kf.angles[0],
+                        kf.weapon_slot as usize,
+                    );
+                }
+                if !ctrl.is_playing() {
+                    break;
+                }
+            }
+        }
+
         if pace_realtime {
             let elapsed = tick_start.elapsed();
             let target = std::time::Duration::from_millis(16);
             if elapsed < target {
                 std::thread::sleep(target - elapsed);
+            }
+        }
+    }
+    if let Some(ctrl) = demo_ctrl.as_mut() {
+        if ctrl.is_recording() || ctrl.is_playing() {
+            if let Ok(network_host::demo_persistence::DemoCommandOutput::RecordingStopped {
+                path,
+                frames,
+            }) = ctrl.stop()
+            {
+                write_stdout(&format!(
+                    "Stopped demo recording {} ({frames} frames)\n",
+                    path.display()
+                ));
             }
         }
     }
@@ -2621,22 +2718,45 @@ fn run_application(mut options: CliOptions) -> i32 {
         }
     };
     // Build concurrent multi-language guest mod supervisor bridge when local mod paths
-    // or explicit guest artifacts / weapon-behavior overrides are supplied.
-    let mod_bridge_config = mod_supervisor_bridge::ModBridgeConfig {
-        mod_paths: effective.mod_paths.clone(),
-        progs_paths: effective.extra_quake_c_programs.clone(),
-        q2_game_paths: effective.extra_q2_game_libraries.clone(),
-        qvm_paths: effective.extra_qvm_programs.clone(),
-        vm_game: effective.vm_game,
-        weapon_behaviors: effective
+    // or explicit guest artifacts (`--progs`, `--q2-game`, `--qvm`, `--weapon-behavior`) are supplied.
+    let progs_paths: Vec<String> = if !effective.extra_quake_c_programs.is_empty() {
+        effective.extra_quake_c_programs.clone()
+    } else {
+        effective.quake_c_program.iter().cloned().collect()
+    };
+    let q2_game_paths: Vec<String> = if !effective.extra_q2_game_libraries.is_empty() {
+        effective.extra_q2_game_libraries.clone()
+    } else {
+        effective.q2_game_library.iter().cloned().collect()
+    };
+    let qvm_paths = effective.extra_qvm_programs.clone();
+    let weapon_behaviors: Vec<String> = if !effective.extra_weapon_behaviors.is_empty() {
+        effective
             .extra_weapon_behaviors
             .iter()
             .map(|wb| format!("{}/{}", wb.product, wb.id))
-            .collect(),
+            .collect()
+    } else {
+        effective
+            .weapon_behavior
+            .iter()
+            .map(|wb| format!("{}/{}", wb.product, wb.id))
+            .collect()
+    };
+    let mod_bridge_config = mod_supervisor_bridge::ModBridgeConfig {
+        mod_paths: effective.mod_paths.clone(),
+        progs_paths,
+        q2_game_paths,
+        qvm_paths,
+        vm_game: effective.vm_game,
+        weapon_behaviors,
         allow_rerelease_qc: effective.product.contains("rerelease"),
         is_quakeworld: effective.product == "q1-quakeworld",
     };
-    let mut mod_bridge = if !mod_bridge_config.mod_paths.is_empty()
+    let mod_bridge = if !mod_bridge_config.mod_paths.is_empty()
+        || !mod_bridge_config.progs_paths.is_empty()
+        || !mod_bridge_config.q2_game_paths.is_empty()
+        || !mod_bridge_config.qvm_paths.is_empty()
         || !mod_bridge_config.weapon_behaviors.is_empty()
     {
         match mod_supervisor_bridge::LiveModSupervisorBridge::from_config(
@@ -2656,30 +2776,7 @@ fn run_application(mut options: CliOptions) -> i32 {
     } else {
         None
     };
-    if let Some(bridge) = mod_bridge.as_mut() {
-        let host_snaps = [mod_supervisor_bridge::HostEntitySnapshot::new(1, "player")];
-        bridge.sync_entities_in(&host_snaps);
-        let _ = bridge.step_tick_with_usercmds(
-            1.0 / 60.0,
-            &[mod_supervisor_bridge::BridgeUserCmd {
-                entity_id: 1,
-                msec: 16,
-                ..mod_supervisor_bridge::BridgeUserCmd::default()
-            }],
-        );
-        let _events = bridge.drain_host_events();
-        let sync_out = bridge.sync_entities_out();
-        let _ = (
-            sync_out.entities.len(),
-            bridge.is_guest_owned(1),
-            bridge.guest_owned_entity_ids().len(),
-            bridge.mounted_mods().len(),
-            bridge.weapon_overrides().len(),
-            bridge.weapon_override_for_slot(1),
-            bridge.qc_host_kind(),
-            bridge.vm_game(),
-        );
-    }
+    let mut dedicated_demo_ctrl = None;
     if options.app.dedicated {
         let mut demo_ctrl = network_host::demo_persistence::DemoSessionController::new();
         let demo_dir = std::path::Path::new(&options.app.corpus_root);
@@ -2705,6 +2802,7 @@ fn run_application(mut options: CliOptions) -> i32 {
                 write_stdout(&format!(
                     "Playing demo {demo_name} ({format:?}, {frames} frames)\n"
                 ));
+                dedicated_demo_ctrl = Some(demo_ctrl);
             }
         } else if let Some(demo_name) = options.record_demo.as_deref() {
             if let Ok(network_host::demo_persistence::DemoCommandOutput::RecordingStarted {
@@ -2713,6 +2811,7 @@ fn run_application(mut options: CliOptions) -> i32 {
             }) = demo_ctrl.start_record(demo_dir, demo_name, default_demo_fmt, -1)
             {
                 write_stdout(&format!("Recording demo {} ({format:?})\n", path.display()));
+                dedicated_demo_ctrl = Some(demo_ctrl);
             }
         }
     }
@@ -2721,7 +2820,15 @@ fn run_application(mut options: CliOptions) -> i32 {
     let _signals = signal_quit::install_signal_handlers();
     let result = if options.app.dedicated {
         let pace = options.app.frame_limit.is_none() && live_network.is_some();
-        run_serving_loop(&mut sim, cap, live_network, &options.app.map, pace)
+        run_serving_loop(
+            &mut sim,
+            cap,
+            live_network,
+            mod_bridge,
+            dedicated_demo_ctrl,
+            &options.app.map,
+            pace,
+        )
     } else {
         let (width, height) = (
             if options.app.width > 0 {
