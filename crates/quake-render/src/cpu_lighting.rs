@@ -114,7 +114,7 @@ pub fn cull_triangle_lights(
 /// `worldAttributes` in `render/cpu/lighting.ts`.
 pub fn world_attributes(lighting: &BatchLighting, index: usize) -> Result<(Vec3, Vec3), String> {
     match lighting {
-        BatchLighting::Vertex => Ok((
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => Ok((
             Vec3 {
                 x: 0.0,
                 y: 0.0,
@@ -396,6 +396,12 @@ pub fn shade_q2_fragment_into(
             out.r = vertex.x as f64 * texel.r;
             out.g = vertex.y as f64 * texel.g;
             out.b = vertex.z as f64 * texel.b;
+            out.a = vertex.w as f64 * texel.a;
+        }
+        BatchLighting::VertexOverbright { scale } => {
+            out.r = (vertex.x as f64 * texel.r * *scale).clamp(0.0, 1.0);
+            out.g = (vertex.y as f64 * texel.g * *scale).clamp(0.0, 1.0);
+            out.b = (vertex.z as f64 * texel.b * *scale).clamp(0.0, 1.0);
             out.a = vertex.w as f64 * texel.a;
         }
         BatchLighting::Q2World {

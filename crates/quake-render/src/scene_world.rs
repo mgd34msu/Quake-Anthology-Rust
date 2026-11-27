@@ -108,6 +108,19 @@ pub struct SourceSceneMaterials {
     pub sun: RegisteredSceneMaterial,
 }
 
+/// GLQuake `SURF_UNDERWATER` flag (`WinQuake/gl_model.h:221`).
+pub const Q1_SURF_UNDERWATER: i64 = 0x80;
+
+/// GLQuake `DrawGLWaterPoly` / `DrawGLWaterPolyLightmap` (`WinQuake/gl_rsurf.c:608-610`)
+/// per-vertex sinusoidal polygon coordinate warp.
+pub fn warp_underwater_point(point: Vec3f64, time: f64) -> Vec3f64 {
+    Vec3f64 {
+        x: point.x + 8.0 * (point.y * 0.05 + time).sin() * (point.z * 0.05 + time).sin(),
+        y: point.y + 8.0 * (point.x * 0.05 + time).sin() * (point.z * 0.05 + time).sin(),
+        z: point.z,
+    }
+}
+
 /// One prepared world surface (`WorldSurface` in `render/scene/world.ts`,
 /// prepared-input form). `shader_name` is the authored name (remap key).
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +131,8 @@ pub struct WorldSurface {
     pub plane: Option<Plane>,
     pub geometry: MaterialGeometry,
     pub kind: WorldSurfaceKind,
+    /// Per-surface GLQuake `SURF_UNDERWATER` vertex warp + double-sided rendering flag.
+    pub underwater: bool,
 }
 
 /// Q1 sky solid/overlay layer pair (`WorldSurface.q1Sky` in
@@ -197,7 +212,15 @@ impl WorldSurface {
                 q1_sky: None,
                 lightmap: None,
             },
+            underwater: false,
         }
+    }
+
+    /// Enable or disable per-surface GLQuake `SURF_UNDERWATER` vertex warping and
+    /// double-sided rendering (`WinQuake/gl_rsurf.c:588-635, 1275-1276`).
+    pub fn with_underwater(mut self, underwater: bool) -> WorldSurface {
+        self.underwater = underwater;
+        self
     }
 
     /// Attach legacy per-face lightmap data (`WorldSurface.lightmap` in
@@ -260,6 +283,7 @@ impl WorldSurface {
                 flare,
                 skip,
             },
+            underwater: false,
         }
     }
 
@@ -1833,13 +1857,15 @@ impl WorldScene {
             {
                 return Ok(Vec::new());
             }
-            if let Some(plane) = surface.plane {
-                let view_origin = match model {
-                    None => input.camera.origin,
-                    Some(model) => local_point(input.camera.origin, model)?,
-                };
-                if dot3(view_origin, plane.normal) - plane.distance < -0.01 {
-                    return Ok(Vec::new());
+            if !surface.underwater {
+                if let Some(plane) = surface.plane {
+                    let view_origin = match model {
+                        None => input.camera.origin,
+                        Some(model) => local_point(input.camera.origin, model)?,
+                    };
+                    if dot3(view_origin, plane.normal) - plane.distance < -0.01 {
+                        return Ok(Vec::new());
+                    }
                 }
             }
             if q1_sky.is_some() && input.source_sky.is_some() {
@@ -1876,14 +1902,17 @@ impl WorldScene {
         };
         let mirror = matches!(&input.camera.clip, ClipKind::Portal { mirror: true, .. });
         let mirrored = model.is_some_and(|_model| scale < 0.0);
-        let cull = if mirror != mirrored {
+        let cull = if surface.underwater {
+            crate::submissions::CullMode::None
+        } else if mirror != mirrored {
             crate::submissions::CullMode::Back
         } else {
             crate::submissions::CullMode::Front
         };
-        // Portal child views keep the clip-space path (TS gates
-        // world-space emission on `camera.clip.kind === "none"`).
-        let world_space = input.world_space_batches && matches!(input.camera.clip, ClipKind::None);
+        // Portal child views and SURF_UNDERWATER vertex-warped polygons keep the clip-space path.
+        let world_space = !surface.underwater
+            && input.world_space_batches
+            && matches!(input.camera.clip, ClipKind::None);
         let batches: Vec<DrawBatch> = if world_space {
             let projection = |point: Vec3f64| world_space_point(point, model, scale);
             self.legacy_batches(
@@ -1901,7 +1930,16 @@ impl WorldScene {
             .collect()
         } else {
             let projector = create_view_projector(&input.camera, model)?;
-            let projection = |point: Vec3f64| projector_point(&projector, point);
+            let underwater = surface.underwater;
+            let time = input.time;
+            let projection = |point: Vec3f64| {
+                let warped = if underwater {
+                    warp_underwater_point(point, time)
+                } else {
+                    point
+                };
+                projector_point(&projector, warped)
+            };
             self.legacy_batches(
                 input,
                 material,
@@ -4136,6 +4174,7 @@ impl WorldScene {
                         texture.name.clone()
                     };
                     let is_warp = tex_name.starts_with('*');
+                    surface.underwater = (i64::from(info.flags) & Q1_SURF_UNDERWATER) != 0;
                     if let WorldSurfaceKind::Legacy {
                         material,
                         fullbright,

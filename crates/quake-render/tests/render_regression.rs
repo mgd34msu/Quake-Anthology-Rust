@@ -2105,3 +2105,1691 @@ fn q3_flares_and_zero_alloc_gl_buffer_scratch() {
         );
     }
 }
+
+#[test]
+fn camera_spline_relaxes_fov_bounds_when_fov_time_is_zero() {
+    // Q3 `splines.h:707`: startFOV/endFOV may be 0 when fov time == 0.
+    let valid_text = r#"camera {
+        time 5
+        fov { fov 90 startfov 0 endfov 0 time 0 }
+        camera_fixed { pos ( 0 0 0 ) }
+    }"#;
+    let parsed = quake_render::camera_spline::parse_camera(valid_text)
+        .expect("fov_time == 0 must allow start/end FOV == 0");
+    assert_eq!(parsed.fov_value, 90.0);
+    assert_eq!(parsed.fov_time, 0.0);
+
+    // When fov_time > 0, invalid start/end FOV must still be rejected.
+    let invalid_text = r#"camera {
+        time 5
+        fov { fov 90 startfov 0 endfov 120 time 2 }
+        camera_fixed { pos ( 0 0 0 ) }
+    }"#;
+    assert!(
+        quake_render::camera_spline::parse_camera(invalid_text).is_err(),
+        "fov_time > 0 must validate startFOV/endFOV in (0, 180)"
+    );
+}
+
+#[test]
+fn surf_underwater_warps_vertices_and_disables_backface_cull() {
+    use quake_contracts::math::{Axis, Plane, Vec3};
+    use quake_render::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use quake_render::materials::legacy::{create_q1_material, LegacyMaterial, SurfaceLighting};
+    use quake_render::scene_world::{
+        warp_underwater_point, WorldScene, WorldSurface, WorldViewInput,
+    };
+    use quake_render::submissions::{
+        BatchTexturing, CullMode, RenderOperation, RendererImage, SceneOperation,
+    };
+    use quake_render::view::{perspective_projection, ClipKind, SceneCamera};
+    use quake_render::vmath::{Vec2f64, Vec3f64, Vec4f64};
+
+    let p0 = Vec3f64 {
+        x: 100.0,
+        y: 20.0,
+        z: 30.0,
+    };
+    let warped = warp_underwater_point(p0, 1.25);
+    assert!((warped.x - p0.x).abs() > 0.1 || (warped.y - p0.y).abs() > 0.1);
+    assert_eq!(warped.z, p0.z);
+
+    let white = Vec4f64 {
+        x: 255.0,
+        y: 255.0,
+        z: 255.0,
+        w: 255.0,
+    };
+    let n = Vec3f64 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    let geom = MaterialGeometry {
+        vertices: vec![
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 64.0,
+                    y: -32.0,
+                    z: 16.0,
+                },
+                normal: n,
+                tex_coord: Vec2f64::default(),
+                lightmap_coord: Vec2f64::default(),
+                color: white,
+            },
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 64.0,
+                    y: 32.0,
+                    z: 16.0,
+                },
+                normal: n,
+                tex_coord: Vec2f64::default(),
+                lightmap_coord: Vec2f64::default(),
+                color: white,
+            },
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 96.0,
+                    y: 0.0,
+                    z: 16.0,
+                },
+                normal: n,
+                tex_coord: Vec2f64::default(),
+                lightmap_coord: Vec2f64::default(),
+                color: white,
+            },
+        ],
+        indices: vec![0, 1, 2],
+    };
+    let mat = LegacyMaterial::Q1(create_q1_material(
+        "metal1",
+        RendererImage { ordinal: 1 },
+        SurfaceLighting::Unlit,
+        None,
+        Vec::new(),
+        Vec::new(),
+    ));
+    let surface = WorldSurface::legacy(
+        0,
+        "metal1",
+        Some(Plane {
+            normal: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            distance: 16.0,
+        }),
+        geom,
+        mat,
+        None,
+        None,
+    )
+    .with_underwater(true);
+
+    let world = WorldScene::new(vec![surface.clone()]);
+    // Camera is BELOW plane (z = 0 < 16), so backface plane-culling would discard if not underwater.
+    let mut input = WorldViewInput::new(
+        SceneCamera {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            axis: Axis {
+                forward: Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                left: Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                up: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
+            },
+            projection: perspective_projection(90.0, 90.0, 4096.0, Some(4.0)).expect("projection"),
+            clip: ClipKind::None,
+        },
+        vec![0],
+    );
+    input.time = 1.5;
+    let ops = world
+        .surface_operations(&surface, &input, None, None, 0, None)
+        .expect("underwater surface ops");
+    let mut found = false;
+    for op in ops {
+        if let SceneOperation::Group(group) = op {
+            for rop in group.operations {
+                if let RenderOperation::Draw { batches } = rop {
+                    for batch in batches {
+                        assert_eq!(batch.state.cull, CullMode::None);
+                        if let BatchTexturing::Single { vertices } = batch.texturing {
+                            assert_eq!(vertices.len(), 3);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        found,
+        "underwater surface must emit double-sided warped draw batch"
+    );
+}
+
+#[test]
+fn cpu_lighting_vertex_overbright_applies_post_texture_scale() {
+    use quake_contracts::math::{Vec3, Vec4};
+    use quake_render::cpu_lighting::{shade_q2_fragment, CpuLighting};
+    use quake_render::submissions::BatchLighting;
+    use quake_render::triangle_kernel::Sample;
+
+    let lighting = CpuLighting {
+        parameters: BatchLighting::VertexOverbright { scale: 2.0 },
+        depth: None,
+    };
+    let out = shade_q2_fragment(
+        &lighting,
+        Vec3::default(),
+        Vec3::default(),
+        Vec4 {
+            x: 0.6,
+            y: 0.4,
+            z: 0.2,
+            w: 1.0,
+        },
+        &Sample {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 1.0,
+        },
+    )
+    .expect("overbright shade");
+    assert!((out.r - 0.6).abs() < 1e-6);
+    assert!((out.g - 0.4).abs() < 1e-6);
+    assert!((out.b - 0.2).abs() < 1e-6);
+}
+
+#[test]
+fn mixed_era_models_prepare_simultaneously_with_doubleeyes_iqm_and_borrowed_md5() {
+    use quake_contracts::math::{Axis, Vec3, Vec4};
+    use quake_formats::iqm::{DecodedIqmModel, IqmJoint, IqmJointPose, IqmMesh};
+    use quake_formats::md5::{
+        Md5Joint, Md5Mesh, Md5Vertex, Md5Weight, ModelWeights, SkeletonJointPose,
+    };
+    use quake_formats::mdl::{
+        ModelVertex, Q1AliasFrame, Q1AliasFrameSet, Q1AliasModel, Q1TexCoord, Q1Triangle,
+    };
+    use quake_formats::q12_common::{BoundsF64, PackedAliasVertex, SyncType, TimedFrames};
+    use quake_formats::q3_model_text::ModelVector;
+    use quake_formats::quaternion::{Vec3f64 as FmtVec3, Vec4f64 as FmtVec4};
+    use quake_render::models_pose::EntityFlags;
+    use quake_render::models_prepare::{
+        prepare_scene_entity, DecodedModel, EntityPose, Md5DecodedBorrowed, Md5SkinSelection,
+        ModelPreparationContext, SceneEntity,
+    };
+    use quake_render::transform::ModelTransform;
+
+    let identity_axis = Axis {
+        forward: Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        left: Vec3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        },
+        up: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+    };
+    let identity_transform = ModelTransform {
+        origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        axis: identity_axis,
+        scale: Vec3 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        },
+    };
+    let packed_zero = PackedAliasVertex {
+        position: [0, 0, 0],
+        normal_index: 0,
+    };
+    let up = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+
+    // 1. Q1 `progs/eyes.mdl` with GLQuake `doubleeyes` (`z - 30.0`, `2.0x` scale).
+    let mdl = Q1AliasModel {
+        skin_width: 2,
+        skin_height: 2,
+        scale: Vec3 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        },
+        scale_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        bounding_radius: 16.0,
+        eye_position: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        sync: SyncType::Synchronized,
+        flags: 0,
+        size: 1.0,
+        bounds: BoundsF64 {
+            min: FmtVec3 {
+                x: -10.0,
+                y: -10.0,
+                z: -10.0,
+            },
+            max: FmtVec3 {
+                x: 10.0,
+                y: 10.0,
+                z: 10.0,
+            },
+        },
+        skins: vec![TimedFrames::Single {
+            frame: vec![1, 2, 3, 4],
+        }],
+        texture_coordinates: vec![
+            Q1TexCoord {
+                on_seam: false,
+                s: 0,
+                t: 0,
+            },
+            Q1TexCoord {
+                on_seam: false,
+                s: 1,
+                t: 0,
+            },
+            Q1TexCoord {
+                on_seam: false,
+                s: 0,
+                t: 1,
+            },
+        ],
+        triangles: vec![Q1Triangle {
+            front: true,
+            vertices: [0, 1, 2],
+        }],
+        frames: vec![Q1AliasFrameSet::Single {
+            frame: Q1AliasFrame {
+                name: "idle".to_string(),
+                bounds: BoundsF64 {
+                    min: FmtVec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    max: FmtVec3 {
+                        x: 10.0,
+                        y: 10.0,
+                        z: 10.0,
+                    },
+                },
+                origin: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                vertices: vec![
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        normal: up,
+                    },
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 10.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        normal: up,
+                    },
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 0.0,
+                            y: 10.0,
+                            z: 5.0,
+                        },
+                        normal: up,
+                    },
+                ],
+                compressed_bounds: [packed_zero, packed_zero],
+                compressed_vertices: vec![packed_zero; 3],
+            },
+        }],
+    };
+    let eyes_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "progs/eyes.mdl".to_string(),
+        model: DecodedModel::Q1Mdl {
+            model: &mdl,
+            replacement: None,
+        },
+        transform: identity_transform.clone(),
+        previous_origin: identity_transform.origin,
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q1 { bits: 0 },
+        lighting_origin: identity_transform.origin,
+        attachments: Vec::new(),
+    };
+    let ctx = ModelPreparationContext {
+        no_cull: true,
+        ..ModelPreparationContext::default()
+    };
+    let eyes_doubled = prepare_scene_entity(&eyes_entity, &ctx).expect("eyes doubled");
+    assert_eq!(eyes_doubled.surfaces.len(), 1);
+    assert!((eyes_doubled.surfaces[0].geometry.vertices[0].position.z - 70.0).abs() < 1e-4);
+    assert!((eyes_doubled.surfaces[0].geometry.vertices[1].position.x - 20.0).abs() < 1e-4);
+    assert!((eyes_doubled.surfaces[0].geometry.vertices[2].position.z - 80.0).abs() < 1e-4);
+
+    let mut ctx_no_double = ctx.clone();
+    ctx_no_double.options.double_eyes = Some(false);
+    let eyes_normal = prepare_scene_entity(&eyes_entity, &ctx_no_double).expect("eyes normal");
+    assert!((eyes_normal.surfaces[0].geometry.vertices[0].position.z - 100.0).abs() < 1e-4);
+    assert!((eyes_normal.surfaces[0].geometry.vertices[1].position.x - 10.0).abs() < 1e-4);
+    assert!((eyes_normal.surfaces[0].geometry.vertices[2].position.z - 105.0).abs() < 1e-4);
+
+    // 2. Borrowed MD5 (`Md5DecodedBorrowed`) zero-clone slice in the same frame.
+    let md5_joints = vec![Md5Joint {
+        name: "root".to_string(),
+        parent: -1,
+        scale_positions: false,
+    }];
+    let md5_frames = vec![vec![SkeletonJointPose {
+        position: FmtVec3 {
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        orientation: FmtVec4 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        scale: 1.0,
+    }]];
+    let md5_normal = FmtVec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    let md5_meshes = vec![Md5Mesh {
+        shader: "models/test/skin".to_string(),
+        vertices: vec![
+            Md5Vertex {
+                tex_coord: ModelVector {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                weights: ModelWeights { first: 0, count: 1 },
+                normal: md5_normal,
+            },
+            Md5Vertex {
+                tex_coord: ModelVector {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                weights: ModelWeights { first: 1, count: 1 },
+                normal: md5_normal,
+            },
+            Md5Vertex {
+                tex_coord: ModelVector {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                weights: ModelWeights { first: 2, count: 1 },
+                normal: md5_normal,
+            },
+        ],
+        indices: vec![0, 1, 2],
+        weights: vec![
+            Md5Weight {
+                joint: 0,
+                bias: 1.0,
+                position: FmtVec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            },
+            Md5Weight {
+                joint: 0,
+                bias: 1.0,
+                position: FmtVec3 {
+                    x: 4.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            },
+            Md5Weight {
+                joint: 0,
+                bias: 1.0,
+                position: FmtVec3 {
+                    x: 0.0,
+                    y: 4.0,
+                    z: 0.0,
+                },
+            },
+        ],
+    }];
+    let md5_borrowed = Md5DecodedBorrowed::borrowed(
+        &md5_joints,
+        24,
+        &md5_frames,
+        &md5_meshes,
+        Md5SkinSelection::MeshShaders,
+    );
+    let md5_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "models/test/actor.md5mesh".to_string(),
+        model: DecodedModel::Md5Borrowed(&md5_borrowed),
+        transform: identity_transform.clone(),
+        previous_origin: identity_transform.origin,
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q2 { bits: 0 },
+        lighting_origin: identity_transform.origin,
+        attachments: Vec::new(),
+    };
+    let prepared_md5 = prepare_scene_entity(&md5_entity, &ctx).expect("borrowed md5");
+    assert_eq!(prepared_md5.surfaces.len(), 1);
+    assert!(
+        (prepared_md5.surfaces[0].local_geometry.vertices[0]
+            .position
+            .x
+            - 5.0)
+            .abs()
+            < 1e-4
+    );
+
+    // 3. IQM skeletal model in the same frame.
+    let ident_m34 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let iqm = DecodedIqmModel {
+        source: "models/player/hero.iqm".to_string(),
+        version: 2,
+        flags: 0,
+        meshes: vec![IqmMesh {
+            name: "body".to_string(),
+            material: "models/player/hero_skin".to_string(),
+            first_vertex: 0,
+            num_vertexes: 3,
+            first_triangle: 0,
+            num_triangles: 1,
+        }],
+        positions: vec![
+            FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            FmtVec3 {
+                x: 8.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            FmtVec3 {
+                x: 0.0,
+                y: 8.0,
+                z: 0.0,
+            },
+        ],
+        tex_coords: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        normals: vec![
+            FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0
+            };
+            3
+        ],
+        tangents: Vec::new(),
+        blend_indexes: vec![[0, 0, 0, 0]; 3],
+        blend_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+        colors: Vec::new(),
+        triangles: vec![[0, 1, 2]],
+        joints: vec![IqmJoint {
+            name: "root".to_string(),
+            parent: -1,
+            translate: FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            rotate: FmtVec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            scale: FmtVec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+            bind_matrix: ident_m34,
+            inverse_bind_matrix: ident_m34,
+        }],
+        frame_poses: vec![vec![IqmJointPose {
+            translate: FmtVec3 {
+                x: 0.0,
+                y: 12.0,
+                z: 0.0,
+            },
+            rotate: FmtVec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            scale: FmtVec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+        }]],
+        animations: Vec::new(),
+        bounds: Vec::new(),
+        comment: String::new(),
+    };
+    let iqm_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "models/player/hero.iqm".to_string(),
+        model: DecodedModel::Iqm(&iqm),
+        transform: identity_transform,
+        previous_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q3 { bits: 0 },
+        lighting_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        attachments: Vec::new(),
+    };
+    let prepared_iqm = prepare_scene_entity(&iqm_entity, &ctx).expect("iqm");
+    assert_eq!(prepared_iqm.surfaces.len(), 1);
+    assert!(
+        (prepared_iqm.surfaces[0].local_geometry.vertices[0]
+            .position
+            .y
+            - 12.0)
+            .abs()
+            < 1e-4
+    );
+}
+
+#[test]
+fn scene_model_renderer_shadows_overbright_and_q2_occlusion() {
+    use quake_contracts::content::GameFamily;
+    use quake_contracts::identity::create_identity_owner;
+    use quake_contracts::math::{Axis, Bounds, Vec2, Vec3, Vec4};
+    use quake_formats::iqm::{DecodedIqmModel, IqmJoint, IqmJointPose, IqmMesh};
+    use quake_formats::md3::{
+        DecodedMd3Model, Md3Frame, Md3Shader, Md3Surface, Md3Triangle, Md3Vertex,
+    };
+    use quake_formats::mdl::{
+        ModelVertex, Q1AliasFrame, Q1AliasFrameSet, Q1AliasModel, Q1TexCoord, Q1Triangle,
+    };
+    use quake_formats::q12_common::{BoundsF64, PackedAliasVertex, SyncType, TimedFrames};
+    use quake_formats::quaternion::{Vec3f64 as FmtVec3, Vec4f64 as FmtVec4};
+    use quake_render::materials::compile::{
+        compile_implicit_material, compile_shader_script, default_shader_profile, CompiledMaterial,
+    };
+    use quake_render::materials::lighting::{BspLighting, Rgb8Source, TextureProjection};
+    use quake_render::materials::material::{
+        FinishedImagePlayback, FinishedStageBinding, FinishedStageImage, RegisteredImage,
+        RegisteredShaderStage, RegisteredShaderVideo, RegisteredSun, ShaderRegistrationHost,
+        SourceImageRequest,
+    };
+    use quake_render::materials::material_finish::{FinishImplicitShaderInput, ImplicitShaderKind};
+    use quake_render::models_light_sampler::{
+        BspChild, BspEdge, BspFace, BspNode, BspPlane, IndexRange, LegacyBspMap, LegacyTextureInfo,
+        ModelLightSampler, SamplerMap, SamplerSurface, SamplerSurfaceMaterial, SamplerWorld,
+    };
+    use quake_render::models_pose::EntityFlags;
+    use quake_render::models_prepare::{DecodedModel, EntityPose, ModelSourceOptions, SceneEntity};
+    use quake_render::models_renderer::{
+        ModelRenderProvider, ModelViewInput, RendererWorld, SceneModelRenderer, ShaderRegistry,
+        StagedCompiled,
+    };
+    use quake_render::resources::{
+        MediaClock, Palette, RendererResourceOwner, ResolvedResourceReference, ResourceProvenance,
+        ResourceResolution, SceneImageRegistry,
+    };
+    use quake_render::submissions::{
+        scene_model_batches, BatchLighting, BatchTexturing, BlendFactor, CullMode, Q2FragmentLight,
+        Q2ShadowAtlas, Q2ShadowProjection, RenderOperation, RendererImage, TextureBinding,
+    };
+    use quake_render::textures::{SceneAsset, SceneAssetReader, SceneTextureLoader};
+    use quake_render::transform::ModelTransform;
+    use quake_render::view::{perspective_projection, ClipKind, SceneCamera};
+    use quake_render::vmath::{Vec3f64, Vec4f64};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    struct NullReader;
+    impl SceneAssetReader for NullReader {
+        fn read(&self, _path: &str) -> Result<Option<SceneAsset>, String> {
+            Ok(None)
+        }
+    }
+
+    struct TestShaderHost {
+        white_ordinal: u64,
+    }
+    impl TestShaderHost {
+        fn white_reg(&self) -> RegisteredImage {
+            RegisteredImage {
+                frame: FinishedStageImage {
+                    ordinal: self.white_ordinal,
+                },
+                tmu: 0,
+            }
+        }
+    }
+    impl ShaderRegistrationHost for TestShaderHost {
+        fn white_image(&self) -> RegisteredImage {
+            self.white_reg()
+        }
+        fn default_image(&self) -> RegisteredImage {
+            self.white_reg()
+        }
+        fn lightmap_image(&self) -> RegisteredImage {
+            self.white_reg()
+        }
+        fn find_image(&mut self, _request: &SourceImageRequest) -> Option<RegisteredImage> {
+            Some(self.white_reg())
+        }
+        fn play_shader_cinematic(&mut self, _name: &str) -> Option<RegisteredShaderVideo> {
+            None
+        }
+        fn apply_sun(&mut self, _sun: &RegisteredSun) {}
+        fn initialize_sky_tex_coords(&mut self, _height: f64) {}
+        fn print_warning(&mut self, _message: &str) {}
+    }
+
+    struct TestShaders {
+        materials: HashMap<u64, CompiledMaterial>,
+        stencil_id: u64,
+        projection_id: u64,
+        opaque_id: u64,
+    }
+    impl TestShaders {
+        fn new(white_ordinal: u64) -> Self {
+            let mut host = TestShaderHost { white_ordinal };
+            let white_stage = RegisteredShaderStage::Loaded {
+                tmu: 0,
+                binding: FinishedStageBinding::Images {
+                    playback: FinishedImagePlayback::Single {
+                        image: FinishedStageImage {
+                            ordinal: white_ordinal,
+                        },
+                    },
+                },
+            };
+            let mut opaque = compile_implicit_material(&FinishImplicitShaderInput {
+                kind: ImplicitShaderKind::Default,
+                name: "models/test/body".to_string(),
+                base_image: white_stage.clone(),
+                profile: default_shader_profile(),
+                white_image: Some(white_stage),
+                lightmap_index: None,
+                lightmap_image: None,
+            });
+            opaque.finished.sort = 3;
+            let script = r#"
+                stencilShadow {
+                    sort opaque
+                    {
+                        map *white
+                    }
+                }
+                projectionShadow {
+                    deformVertexes projectionShadow
+                    sort decal
+                    {
+                        map *white
+                        blendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA
+                    }
+                }
+            "#;
+            let compiled_list =
+                compile_shader_script(script, &mut host, Some("test.shader"), -1, None)
+                    .expect("compile test shaders");
+            let mut materials = HashMap::new();
+            materials.insert(1, opaque);
+            materials.insert(2, compiled_list[0].clone());
+            materials.insert(3, compiled_list[1].clone());
+            Self {
+                materials,
+                opaque_id: 1,
+                stencil_id: 2,
+                projection_id: 3,
+            }
+        }
+    }
+    impl ShaderRegistry for TestShaders {
+        fn register(&mut self, _name: &str) -> Result<StagedCompiled, String> {
+            Ok(StagedCompiled { id: self.opaque_id })
+        }
+        fn has_cinematic(&self, _name: &str) -> bool {
+            false
+        }
+        fn source_material(&self, role: &str) -> Option<StagedCompiled> {
+            match role {
+                "stencilShadow" => Some(StagedCompiled {
+                    id: self.stencil_id,
+                }),
+                "projectionShadow" => Some(StagedCompiled {
+                    id: self.projection_id,
+                }),
+                _ => None,
+            }
+        }
+        fn compiled_material(&self, id: u64) -> Option<CompiledMaterial> {
+            self.materials.get(&id).cloned()
+        }
+    }
+
+    // Minimal legacy BSP with a horizontal lit floor at z = 0 spanning [-256, 256] in XY.
+    let floor_bsp = LegacyBspMap {
+        kind: 0,
+        planes: vec![BspPlane {
+            normal: Vec3f64 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            distance: 0.0,
+        }],
+        vertices: vec![
+            Vec3f64 {
+                x: -256.0,
+                y: -256.0,
+                z: 0.0,
+            },
+            Vec3f64 {
+                x: 256.0,
+                y: -256.0,
+                z: 0.0,
+            },
+            Vec3f64 {
+                x: 256.0,
+                y: 256.0,
+                z: 0.0,
+            },
+            Vec3f64 {
+                x: -256.0,
+                y: 256.0,
+                z: 0.0,
+            },
+        ],
+        edges: vec![
+            BspEdge { vertices: [0, 1] },
+            BspEdge { vertices: [1, 2] },
+            BspEdge { vertices: [2, 3] },
+            BspEdge { vertices: [3, 0] },
+        ],
+        surface_edges: vec![0, 1, 2, 3],
+        nodes: vec![BspNode {
+            plane: 0,
+            children: [BspChild::Leaf { index: 0 }, BspChild::Leaf { index: 1 }],
+            faces: IndexRange { first: 0, count: 1 },
+        }],
+        faces: vec![BspFace {
+            plane: 0,
+            back: false,
+            edges: IndexRange { first: 0, count: 4 },
+            texture_info: 0,
+            styles: vec![0],
+            lighting_offset: Some(0),
+        }],
+        texture_info: vec![LegacyTextureInfo::Q1 {
+            projection: TextureProjection {
+                s: Vec4f64 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                t: Vec4f64 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+            },
+            texture: 0,
+            flags: 0,
+        }],
+        lighting: BspLighting::Rgb8 {
+            samples: Arc::new(vec![180u8; 34 * 34 * 3]),
+            source: Rgb8Source::Bsp,
+        },
+        lightgrid: None,
+        decoupled_lightmaps: vec![None],
+    };
+
+    let make_sampler = || {
+        ModelLightSampler::new(SamplerWorld {
+            map: SamplerMap::Legacy(floor_bsp.clone()),
+            surfaces: vec![SamplerSurface::Legacy {
+                index: 0,
+                material: SamplerSurfaceMaterial::Q1 {
+                    surface: "ordinary".to_string(),
+                },
+                lightmap: None,
+            }],
+            q3_lightmap_overbright: None,
+            q2_light_modulate: Some(1.0),
+            sun_direction: None,
+        })
+        .expect("floor sampler")
+    };
+
+    let id_owner = create_identity_owner("test-session");
+    let owner = Rc::new(RendererResourceOwner {
+        session: id_owner.session().clone(),
+        generation: 1,
+    });
+    let images = SceneImageRegistry::new(owner, MediaClock::system());
+    let palette = Rc::new(Palette {
+        colors: vec![200u8; 256 * 3],
+        source: ResolvedResourceReference {
+            id: "gfx/palette.lmp".to_string(),
+            requested_path: "gfx/palette.lmp".to_string(),
+            provenance: ResourceProvenance::Loose {
+                mount: "test".to_string(),
+                member_path: "gfx/palette.lmp".to_string(),
+            },
+            digest: "test".to_string(),
+            byte_length: 768,
+            resolution: ResourceResolution::DefaultOrder {
+                plan: "test".to_string(),
+                rank: 0,
+            },
+        },
+    });
+    let textures = Rc::new(SceneTextureLoader::new(
+        images,
+        Rc::new(RefCell::new(NullReader)),
+        Some(palette.clone()),
+        None,
+        Some(224),
+        false,
+    ));
+    let white_image = RendererImage { ordinal: 42 };
+    let fog_image = RendererImage { ordinal: 43 };
+
+    let identity_axis = Axis {
+        forward: Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        left: Vec3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        },
+        up: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+    };
+    let camera = SceneCamera {
+        origin: Vec3 {
+            x: -64.0,
+            y: 0.0,
+            z: 32.0,
+        },
+        axis: identity_axis.clone(),
+        projection: perspective_projection(90.0, 90.0, 4096.0, Some(4.0)).expect("projection"),
+        clip: ClipKind::None,
+    };
+
+    // (a) + (b): Q1 MDL over floor -> planar_shadow_batch + overbright_models default (1.0x) vs Some(true) (2.0x)
+    let packed_zero = PackedAliasVertex {
+        position: [0, 0, 0],
+        normal_index: 0,
+    };
+    let up = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    let mdl = Q1AliasModel {
+        skin_width: 2,
+        skin_height: 2,
+        scale: Vec3 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        },
+        scale_origin: Vec3::default(),
+        bounding_radius: 16.0,
+        eye_position: Vec3::default(),
+        sync: SyncType::Synchronized,
+        flags: 0,
+        size: 1.0,
+        bounds: BoundsF64 {
+            min: FmtVec3 {
+                x: -10.0,
+                y: -10.0,
+                z: 0.0,
+            },
+            max: FmtVec3 {
+                x: 10.0,
+                y: 10.0,
+                z: 20.0,
+            },
+        },
+        skins: vec![TimedFrames::Single {
+            frame: vec![1, 2, 3, 4],
+        }],
+        texture_coordinates: vec![
+            Q1TexCoord {
+                on_seam: false,
+                s: 0,
+                t: 0,
+            },
+            Q1TexCoord {
+                on_seam: false,
+                s: 1,
+                t: 0,
+            },
+            Q1TexCoord {
+                on_seam: false,
+                s: 0,
+                t: 1,
+            },
+        ],
+        triangles: vec![Q1Triangle {
+            front: true,
+            vertices: [0, 1, 2],
+        }],
+        frames: vec![Q1AliasFrameSet::Single {
+            frame: Q1AliasFrame {
+                name: "idle".to_string(),
+                bounds: BoundsF64 {
+                    min: FmtVec3 {
+                        x: -10.0,
+                        y: -10.0,
+                        z: 0.0,
+                    },
+                    max: FmtVec3 {
+                        x: 10.0,
+                        y: 10.0,
+                        z: 20.0,
+                    },
+                },
+                origin: Vec3::default(),
+                vertices: vec![
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 0.0,
+                            y: -8.0,
+                            z: 4.0,
+                        },
+                        normal: up,
+                    },
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 0.0,
+                            y: 8.0,
+                            z: 4.0,
+                        },
+                        normal: up,
+                    },
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 18.0,
+                        },
+                        normal: up,
+                    },
+                ],
+                compressed_bounds: [packed_zero, packed_zero],
+                compressed_vertices: vec![packed_zero; 3],
+            },
+        }],
+    };
+    let q1_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "progs/soldier.mdl".to_string(),
+        model: DecodedModel::Q1Mdl {
+            model: &mdl,
+            replacement: None,
+        },
+        transform: ModelTransform {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 24.0,
+            },
+            axis: identity_axis.clone(),
+            scale: Vec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+        },
+        previous_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 24.0,
+        },
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q1 { bits: 0 },
+        lighting_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 24.0,
+        },
+        attachments: Vec::new(),
+    };
+
+    let mut q1_renderer = SceneModelRenderer::new(
+        ModelRenderProvider {
+            family: GameFamily::Q1,
+            model_policy: None,
+            palette: Some(palette.clone()),
+            textures: textures.clone(),
+            shaders: Box::new(TestShaders::new(textures.white.image.ordinal)),
+        },
+        RendererWorld {
+            sampler: make_sampler(),
+            map_kind: 3,
+            fog_entries: Vec::new(),
+            white_image,
+            fog_image,
+        },
+    );
+    let q1_opts_default = ModelSourceOptions {
+        planar_shadow: true,
+        ..ModelSourceOptions::default()
+    };
+    q1_renderer
+        .preload(std::slice::from_ref(&q1_entity), &q1_opts_default)
+        .expect("preload q1");
+    let q1_input = ModelViewInput {
+        camera: camera.clone(),
+        time: 0.0,
+        q1_styles: None,
+        q2_styles: None,
+        lights: &[],
+        q3_lights: &[],
+        q2_fragment_lights: None,
+        q2_shadow_atlas: None,
+        world_space_batches: false,
+        identity_light: Some(1.0),
+        model_shadows: None,
+        no_world_model: false,
+    };
+    let prepared_q1 = q1_renderer
+        .prepare(&q1_entity, &q1_input, &q1_opts_default)
+        .expect("prepare q1");
+    let groups_default = q1_renderer
+        .draw_groups(&prepared_q1, &q1_input, &q1_opts_default)
+        .expect("draw q1 default");
+    let batches_default = scene_model_batches(&groups_default);
+    assert!(
+        batches_default.len() >= 2,
+        "planar_shadow must emit model batch + planar shadow batch"
+    );
+    // (b) default overbright_models is 1.0x (`BatchLighting::Vertex`)
+    assert_eq!(batches_default[0].lighting, BatchLighting::Vertex);
+    // (a) planar shadow batch properties
+    let shadow_batch = batches_default.last().expect("shadow batch");
+    assert_eq!(shadow_batch.state.polygon_offset, Some((-1.0, -2.0)));
+    assert!(!shadow_batch.state.depth_write);
+    assert_eq!(shadow_batch.state.cull, CullMode::Front);
+    assert_eq!(shadow_batch.state.blend_source, BlendFactor::SrcAlpha);
+    assert_eq!(
+        shadow_batch.state.blend_destination,
+        BlendFactor::OneMinusSrcAlpha
+    );
+    match &*shadow_batch.texture {
+        TextureBinding::BindImage { image } => assert_eq!(image.ordinal, white_image.ordinal),
+        other => panic!("expected white_image binding on planar shadow, got {other:?}"),
+    }
+    match &shadow_batch.texturing {
+        BatchTexturing::Single { vertices } => {
+            assert_eq!(vertices.len(), 3);
+            for v in vertices {
+                assert_eq!(v.color.x, 0.0);
+                assert_eq!(v.color.y, 0.0);
+                assert_eq!(v.color.z, 0.0);
+                assert!((v.color.w - 0.5).abs() < 1e-6);
+            }
+        }
+        other => panic!("expected Single texturing on planar shadow, got {other:?}"),
+    }
+
+    // (b) opt-in overbright_models: Some(true) -> BatchLighting::VertexOverbright { scale: 2.0 }
+    let q1_opts_overbright = ModelSourceOptions {
+        overbright_models: Some(true),
+        ..ModelSourceOptions::default()
+    };
+    let groups_overbright = q1_renderer
+        .draw_groups(&prepared_q1, &q1_input, &q1_opts_overbright)
+        .expect("draw q1 overbright");
+    let batches_overbright = scene_model_batches(&groups_overbright);
+    assert_eq!(
+        batches_overbright[0].lighting,
+        BatchLighting::VertexOverbright { scale: 2.0 }
+    );
+
+    // (c) BatchLighting::Q2ModelShadow occlusion attachment when Q2 fragment lights + atlas provided
+    let ident_m34 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let q2_iqm = DecodedIqmModel {
+        source: "models/monsters/soldier/tris.iqm".to_string(),
+        version: 2,
+        flags: 0,
+        meshes: vec![IqmMesh {
+            name: "body".to_string(),
+            material: "models/monsters/soldier/skin".to_string(),
+            first_vertex: 0,
+            num_vertexes: 3,
+            first_triangle: 0,
+            num_triangles: 1,
+        }],
+        positions: vec![
+            FmtVec3 {
+                x: 0.0,
+                y: -8.0,
+                z: 0.0,
+            },
+            FmtVec3 {
+                x: 0.0,
+                y: 8.0,
+                z: 0.0,
+            },
+            FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 16.0,
+            },
+        ],
+        tex_coords: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        normals: vec![
+            FmtVec3 {
+                x: -1.0,
+                y: 0.0,
+                z: 0.0,
+            };
+            3
+        ],
+        tangents: Vec::new(),
+        blend_indexes: vec![[0, 0, 0, 0]; 3],
+        blend_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+        colors: Vec::new(),
+        triangles: vec![[0, 1, 2]],
+        joints: vec![IqmJoint {
+            name: "root".to_string(),
+            parent: -1,
+            translate: FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            rotate: FmtVec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            scale: FmtVec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+            bind_matrix: ident_m34,
+            inverse_bind_matrix: ident_m34,
+        }],
+        frame_poses: vec![vec![IqmJointPose {
+            translate: FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            rotate: FmtVec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            scale: FmtVec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+        }]],
+        animations: Vec::new(),
+        bounds: Vec::new(),
+        comment: String::new(),
+    };
+    let q2_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "models/monsters/soldier/tris.iqm".to_string(),
+        model: DecodedModel::Iqm(&q2_iqm),
+        transform: ModelTransform {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 24.0,
+            },
+            axis: identity_axis.clone(),
+            scale: Vec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+        },
+        previous_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 24.0,
+        },
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q2 { bits: 0 },
+        lighting_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 24.0,
+        },
+        attachments: Vec::new(),
+    };
+    let q2_opts = ModelSourceOptions::default();
+    q1_renderer
+        .preload(std::slice::from_ref(&q2_entity), &q2_opts)
+        .expect("preload q2 in same renderer");
+    let frag_lights = [Q2FragmentLight {
+        origin: Vec3 {
+            x: -24.0,
+            y: 0.0,
+            z: 48.0,
+        },
+        radius: 256.0,
+        color: Vec3 {
+            x: 1.0,
+            y: 0.9,
+            z: 0.8,
+        },
+        scale: 1.0,
+        cone: None,
+        fraction: Some(Vec3 {
+            x: 0.5,
+            y: 0.5,
+            z: 0.5,
+        }),
+        shadow: Q2ShadowProjection::Point {
+            atlas_rect: Vec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.5,
+                w: 0.5,
+            },
+        },
+    }];
+    let atlas = Q2ShadowAtlas {
+        id: 99,
+        texel_size: 1.0 / 512.0,
+        near_plane: 1.0,
+    };
+    let q2_input = ModelViewInput {
+        q2_fragment_lights: Some(&frag_lights),
+        q2_shadow_atlas: Some(atlas),
+        ..q1_input
+    };
+    let prepared_q2 = q1_renderer
+        .prepare(&q2_entity, &q2_input, &q2_opts)
+        .expect("prepare q2");
+    let groups_q2 = q1_renderer
+        .draw_groups(&prepared_q2, &q2_input, &q2_opts)
+        .expect("draw q2");
+    let batches_q2 = scene_model_batches(&groups_q2);
+    match &batches_q2[0].lighting {
+        BatchLighting::Q2ModelShadow {
+            world_positions,
+            lights,
+            shade_scale,
+            atlas: bound_atlas,
+        } => {
+            assert_eq!(world_positions.len(), 3);
+            assert!(!lights.is_empty());
+            assert!(*shade_scale > 0.0);
+            assert_eq!(bound_atlas.id, 99);
+        }
+        other => panic!("expected BatchLighting::Q2ModelShadow, got {other:?}"),
+    }
+
+    // (d) Q3 model_shadow_groups (stencil mode 2 & projection mode 3) + prepare_shadow_casters
+    let md3 = DecodedMd3Model {
+        source: "models/players/sarge/lower.md3".to_string(),
+        byte_length: 0,
+        name: "lower".to_string(),
+        flags: 0,
+        skin_count: 1,
+        frames: vec![Md3Frame {
+            bounds: Bounds {
+                min: Vec3 {
+                    x: -16.0,
+                    y: -16.0,
+                    z: 0.0,
+                },
+                max: Vec3 {
+                    x: 16.0,
+                    y: 16.0,
+                    z: 32.0,
+                },
+            },
+            origin: Vec3::default(),
+            radius: 32.0,
+            name: "idle".to_string(),
+        }],
+        tags: vec![Vec::new()],
+        surfaces: vec![Md3Surface {
+            name: "body".to_string(),
+            flags: 0,
+            shaders: vec![Md3Shader {
+                name: "models/test/body".to_string(),
+                index: 0,
+            }],
+            triangles: vec![
+                Md3Triangle { indices: [0, 1, 2] },
+                Md3Triangle { indices: [0, 2, 3] },
+                Md3Triangle { indices: [0, 3, 1] },
+                Md3Triangle { indices: [1, 3, 2] },
+            ],
+            tex_coords: vec![
+                Vec2 { x: 0.0, y: 0.0 },
+                Vec2 { x: 1.0, y: 0.0 },
+                Vec2 { x: 0.5, y: 1.0 },
+                Vec2 { x: 0.5, y: 0.5 },
+            ],
+            frames: vec![vec![
+                Md3Vertex {
+                    position: Vec3 {
+                        x: -8.0,
+                        y: -8.0,
+                        z: 0.0,
+                    },
+                    normal: Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: -1.0,
+                    },
+                },
+                Md3Vertex {
+                    position: Vec3 {
+                        x: 8.0,
+                        y: -8.0,
+                        z: 0.0,
+                    },
+                    normal: Vec3 {
+                        x: 1.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                },
+                Md3Vertex {
+                    position: Vec3 {
+                        x: 0.0,
+                        y: 8.0,
+                        z: 0.0,
+                    },
+                    normal: Vec3 {
+                        x: 0.0,
+                        y: 1.0,
+                        z: 0.0,
+                    },
+                },
+                Md3Vertex {
+                    position: Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 16.0,
+                    },
+                    normal: Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 1.0,
+                    },
+                },
+            ]],
+        }],
+    };
+    let q3_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "models/players/sarge/lower.md3".to_string(),
+        model: DecodedModel::Q3Md3(&md3),
+        transform: ModelTransform {
+            origin: Vec3 {
+                x: 40.0,
+                y: 12.0,
+                z: 24.0,
+            },
+            axis: identity_axis,
+            scale: Vec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+        },
+        previous_origin: Vec3 {
+            x: 40.0,
+            y: 12.0,
+            z: 24.0,
+        },
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q3 { bits: 256 },
+        lighting_origin: Vec3 {
+            x: 40.0,
+            y: 12.0,
+            z: 24.0,
+        },
+        attachments: Vec::new(),
+    };
+    let mut q3_renderer = SceneModelRenderer::new(
+        ModelRenderProvider {
+            family: GameFamily::Q3,
+            model_policy: None,
+            palette: Some(palette),
+            textures: textures.clone(),
+            shaders: Box::new(TestShaders::new(textures.white.image.ordinal)),
+        },
+        RendererWorld {
+            sampler: make_sampler(),
+            map_kind: 2,
+            fog_entries: Vec::new(),
+            white_image,
+            fog_image,
+        },
+    );
+    let q3_opts = ModelSourceOptions::default();
+    q3_renderer
+        .preload(std::slice::from_ref(&q3_entity), &q3_opts)
+        .expect("preload q3");
+    let q3_stencil_input = ModelViewInput {
+        camera: camera.clone(),
+        time: 0.0,
+        q1_styles: None,
+        q2_styles: None,
+        lights: &[],
+        q3_lights: &[],
+        q2_fragment_lights: None,
+        q2_shadow_atlas: None,
+        world_space_batches: false,
+        identity_light: Some(1.0),
+        model_shadows: Some(2),
+        no_world_model: false,
+    };
+    let prepared_q3 = q3_renderer
+        .prepare(&q3_entity, &q3_stencil_input, &q3_opts)
+        .expect("prepare q3");
+    let groups_stencil = q3_renderer
+        .draw_groups(&prepared_q3, &q3_stencil_input, &q3_opts)
+        .expect("draw q3 stencil");
+    let stencil_vol = groups_stencil
+        .iter()
+        .flat_map(|g| g.operations.iter())
+        .find_map(|op| match op {
+            RenderOperation::ShadowVolume(vol) => Some(vol),
+            _ => None,
+        })
+        .expect("r_shadows 2 must emit a ShadowVolume group");
+    assert_eq!(stencil_vol.white_image.ordinal, white_image.ordinal);
+    assert!(!stencil_vol.positions.is_empty());
+    assert!(!stencil_vol.indices.is_empty());
+
+    let q3_proj_input = ModelViewInput {
+        model_shadows: Some(3),
+        ..q3_stencil_input
+    };
+    let groups_proj = q3_renderer
+        .draw_groups(&prepared_q3, &q3_proj_input, &q3_opts)
+        .expect("draw q3 projection shadow");
+    assert!(
+        groups_proj.len() >= 2,
+        "r_shadows 3 with RF_SHADOW_PLANE must emit model + projectionShadow group"
+    );
+
+    let casters = q3_renderer
+        .prepare_shadow_casters(std::slice::from_ref(&q3_entity), &q3_proj_input, &q3_opts)
+        .expect("prepare_shadow_casters");
+    assert_eq!(casters.len(), 1);
+    assert!(!casters[0].meshes.is_empty());
+    // Vertices in shadow caster must be world-transformed around origin (40, 12, 24).
+    let avg_x: f32 = casters[0].meshes[0]
+        .positions
+        .iter()
+        .map(|v| v.x)
+        .sum::<f32>()
+        / casters[0].meshes[0].positions.len() as f32;
+    assert!(
+        (avg_x - 40.0).abs() < 4.0,
+        "shadow caster vertices must be world-transformed around entity origin x=40, got avg_x={avg_x}"
+    );
+}

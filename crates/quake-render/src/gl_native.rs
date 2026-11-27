@@ -166,6 +166,8 @@ pub struct NativeGlDevice {
     active_client_tmu: usize,
     anisotropy_level: f32,
     max_anisotropy: f32,
+    bound_texture: u32,
+    mipmapped_textures: std::collections::HashSet<u32>,
     gl_matrix_mode: GlMatrixModeFn,
     gl_load_identity: GlLoadIdentityFn,
     gl_load_matrixf: GlLoadMatrixfFn,
@@ -296,6 +298,8 @@ impl NativeGlDevice {
             active_client_tmu: 0,
             anisotropy_level: 1.0,
             max_anisotropy: 1.0,
+            bound_texture: 0,
+            mipmapped_textures: std::collections::HashSet::new(),
             gl_matrix_mode: load_gl_proc!(loader, "glMatrixMode", GlMatrixModeFn),
             gl_load_identity: load_gl_proc!(loader, "glLoadIdentity", GlLoadIdentityFn),
             gl_load_matrixf: load_gl_proc!(loader, "glLoadMatrixf", GlLoadMatrixfFn),
@@ -405,6 +409,8 @@ impl NativeGlDevice {
         });
         if let Ok(ref mut dev) = dev {
             dev.init_modern_gpu_buffers();
+            // Ensure Classic default starts with GL_MULTISAMPLE disabled on FBO 0.
+            dev.set_msaa(false);
         }
         dev
     }
@@ -451,9 +457,22 @@ impl NativeGlDevice {
         self.stream_offset = [0; 7];
     }
 
-    /// Set hardware anisotropic filtering level (1.0 = Classic Accurate, up to 16.0 = Modern).
+    /// Set hardware anisotropic filtering level (1.0 = Classic Accurate, up to 16.0 = Modern)
+    /// and immediately re-apply it across all resident mipmapped textures (including `16x -> 1x` reset).
     pub fn set_anisotropy(&mut self, level: f32) {
-        self.anisotropy_level = level.clamp(1.0, self.max_anisotropy);
+        let target = level.clamp(1.0, self.max_anisotropy.max(1.0)).max(1.0);
+        self.anisotropy_level = target;
+        if let Some(f) = self.gl_tex_parameterf {
+            let prev = self.bound_texture;
+            let ids: Vec<u32> = self.mipmapped_textures.iter().copied().collect();
+            for tex_id in ids {
+                unsafe {
+                    (self.gl_bind_texture)(0xde1, tex_id);
+                    f(0xde1, 0x84fe, target);
+                }
+            }
+            unsafe { (self.gl_bind_texture)(0xde1, prev) };
+        }
     }
 
     /// Maximum supported hardware anisotropy on this GL context.
@@ -943,21 +962,35 @@ impl GlDevice for NativeGlDevice {
 
     fn delete_textures(&mut self, names: &[u32]) {
         if !names.is_empty() {
+            for &name in names {
+                self.mipmapped_textures.remove(&name);
+                if self.bound_texture == name {
+                    self.bound_texture = 0;
+                }
+            }
             unsafe { (self.gl_delete_textures)(names.len() as i32, names.as_ptr()) };
         }
     }
 
     fn bind_texture(&mut self, name: u32) {
+        self.bound_texture = name;
         unsafe { (self.gl_bind_texture)(0xde1, name) };
     }
 
     fn tex_parameteri(&mut self, parameter: u32, value: i32) {
         unsafe { (self.gl_tex_parameteri)(0xde1, parameter, value) };
-        // When configuring min filter (0x2801) with mipmaps and Modern AF > 1x, apply hardware anisotropy.
-        if parameter == 0x2801 && self.anisotropy_level > 1.0 && (0x2700..=0x2703).contains(&value)
-        {
-            if let Some(f) = self.gl_tex_parameterf {
-                unsafe { f(0xde1, 0x84fe, self.anisotropy_level) };
+        // Track resident mipmapped textures and always apply anisotropy (`level.max(1.0)`),
+        // including `1.0` so switching `16x -> 1x` resets GL_TEXTURE_MAX_ANISOTROPY_EXT cleanly.
+        if parameter == 0x2801 {
+            if (0x2700..=0x2703).contains(&value) {
+                if self.bound_texture != 0 {
+                    self.mipmapped_textures.insert(self.bound_texture);
+                }
+                if let Some(f) = self.gl_tex_parameterf {
+                    unsafe { f(0xde1, 0x84fe, self.anisotropy_level.max(1.0)) };
+                }
+            } else if self.bound_texture != 0 {
+                self.mipmapped_textures.remove(&self.bound_texture);
             }
         }
     }

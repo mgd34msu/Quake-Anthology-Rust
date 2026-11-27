@@ -660,6 +660,40 @@ pub fn create_md5_model(
     })
 }
 
+/// Interpolate positions and orientations directly from a borrowed frame slice
+/// (zero-copy over cached pose slices).
+pub fn sample_md5_pose_slice(
+    frames: &[Vec<SkeletonJointPose>],
+    frame: i64,
+    previous_frame: i64,
+    back_lerp: f64,
+) -> Result<Vec<SkeletonJointPose>, String> {
+    if frame < 0 || previous_frame < 0 || !back_lerp.is_finite() || frames.is_empty() {
+        return Err("Invalid MD5 frame selection".to_string());
+    }
+    let current = &frames[(frame % frames.len() as i64) as usize];
+    if back_lerp == 0.0 || frame == previous_frame {
+        return Ok(current.clone());
+    }
+    let previous = &frames[(previous_frame % frames.len() as i64) as usize];
+    Ok(current
+        .iter()
+        .enumerate()
+        .map(|(index, joint)| {
+            let old = &previous[index];
+            SkeletonJointPose {
+                position: vec3(
+                    old.position.x * back_lerp + joint.position.x * (1.0 - back_lerp),
+                    old.position.y * back_lerp + joint.position.y * (1.0 - back_lerp),
+                    old.position.z * back_lerp + joint.position.z * (1.0 - back_lerp),
+                ),
+                orientation: slerp_quaternion(&old.orientation, &joint.orientation, back_lerp),
+                scale: joint.scale,
+            }
+        })
+        .collect())
+}
+
 /// Interpolate positions and orientations; Q2 uses the new frame's scale
 /// directly (`sampleMd5Pose` in `formats/q3-model/md5.ts`).
 pub fn sample_md5_pose(
@@ -697,26 +731,30 @@ pub fn sample_md5_pose(
 
 /// Directly skin the mesh at joints with no additional frame
 /// interpolation (`skinMd5Mesh` in `formats/q3-model/md5.ts`).
+/// Uses a flat Vec indexed by `joint_index` instead of per-draw HashMap hashing.
 pub fn skin_md5_mesh(mesh: &Md5Mesh, joints: &[SkeletonJointPose]) -> Vec<(Vec3f64, Vec3f64)> {
-    let mut rotations: HashMap<usize, QuaternionRotationRows> = HashMap::new();
+    let rotations: Vec<QuaternionRotationRows> = joints
+        .iter()
+        .map(|joint| quaternion_rotation_rows(&joint.orientation))
+        .collect();
     mesh.vertices
         .iter()
         .map(|vertex| {
             let mut position = vec3(0.0, 0.0, 0.0);
             let mut normal = vec3(0.0, 0.0, 0.0);
-            for i in 0..vertex.weights.count as usize {
-                let weight = mesh.weights[(vertex.weights.first as usize) + i].clone();
-                let joint = joints[weight.joint as usize].clone();
-                let rows = *rotations
-                    .entry(weight.joint as usize)
-                    .or_insert_with(|| quaternion_rotation_rows(&joint.orientation));
-                let rotated = rotate_quaternion_rows(&rows, weight.position);
+            let first = vertex.weights.first as usize;
+            let count = vertex.weights.count as usize;
+            for weight in &mesh.weights[first..first + count] {
+                let joint_index = weight.joint as usize;
+                let joint = &joints[joint_index];
+                let rows = &rotations[joint_index];
+                let rotated = rotate_quaternion_rows(rows, weight.position);
                 let point = vec3(
                     joint.position.x + joint.scale * rotated.x,
                     joint.position.y + joint.scale * rotated.y,
                     joint.position.z + joint.scale * rotated.z,
                 );
-                let direction = rotate_quaternion_rows(&rows, vertex.normal);
+                let direction = rotate_quaternion_rows(rows, vertex.normal);
                 position = vec3(
                     position.x + weight.bias * point.x,
                     position.y + weight.bias * point.y,

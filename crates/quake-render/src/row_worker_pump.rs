@@ -98,6 +98,9 @@ pub fn default_band_rows(height: usize, workers: usize) -> usize {
 #[derive(Clone, Debug)]
 enum SendableLighting {
     Vertex,
+    VertexOverbright {
+        scale: f64,
+    },
     Q2World {
         pass: Q2WorldPass,
         atlas: Option<Q2ShadowAtlas>,
@@ -118,6 +121,7 @@ impl SendableLighting {
     fn from_batch(l: &BatchLighting) -> Self {
         match l {
             BatchLighting::Vertex => Self::Vertex,
+            BatchLighting::VertexOverbright { scale } => Self::VertexOverbright { scale: *scale },
             BatchLighting::Q2World {
                 pass,
                 atlas,
@@ -149,6 +153,7 @@ impl SendableLighting {
     fn to_batch(&self) -> BatchLighting {
         match self {
             Self::Vertex => BatchLighting::Vertex,
+            Self::VertexOverbright { scale } => BatchLighting::VertexOverbright { scale: *scale },
             Self::Q2World {
                 pass,
                 atlas,

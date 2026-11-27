@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use quake_audio::engine::{
     AudioAudience, AudioDevice, AudioDeviceError, AudioDeviceFactory, AudioDeviceOptions,
@@ -21,7 +20,8 @@ use quake_audio::music::{BoxStream, MusicPlayer, MusicVolumeMode, PcmStream, Sha
 use quake_audio::output::{AudioOutputFormat, EncodedPcm, DEFAULT_AUDIO_OUTPUT_FORMAT};
 use quake_audio::realtime::{
     geometry_occlusion_lpf, probe_acoustic_environment, spsc_channel, AcousticEnvironment,
-    AcousticProbeHit, RealtimeAudioCommand, RealtimeAudioMixer, SharedPcmClip, SpscProducer,
+    AcousticProbeHit, RealtimeAudioCommand, RealtimeAudioMixer, SharedPcmClip, SpatialVoiceProfile,
+    SpscConsumer, SpscProducer,
 };
 use quake_audio::streams::MemoryPcmStream;
 use quake_audio::types::SoundFamily;
@@ -230,24 +230,100 @@ fn family_tag(family: GameFamily) -> u8 {
     }
 }
 
+/// Unified continuous [`PcmStream`] feeding [`RealtimeAudioMixer`] directly into [`UnifiedAudio`]'s
+/// single SDL2 output device so Classic SFX, music, and HRTF/EFX spatial SFX share one output
+/// device, sample rate, and lifecycle.
+struct RealtimeDspStream {
+    mixer: RealtimeAudioMixer,
+    rx: SpscConsumer<RealtimeAudioCommand>,
+    active: Arc<AtomicBool>,
+    buf: Vec<i16>,
+    pos_frames: usize,
+}
+
+impl RealtimeDspStream {
+    fn new(
+        sample_rate: u32,
+        rx: SpscConsumer<RealtimeAudioCommand>,
+        active: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            mixer: RealtimeAudioMixer::new(sample_rate),
+            rx,
+            active,
+            buf: Vec::new(),
+            pos_frames: 0,
+        }
+    }
+}
+
+impl PcmStream for RealtimeDspStream {
+    fn sample_rate(&self) -> u32 {
+        self.mixer.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn frame_count(&self) -> usize {
+        usize::MAX
+    }
+
+    fn position_frames(&self) -> usize {
+        self.pos_frames
+    }
+
+    fn read(&mut self, max_frames: i64) -> Result<Option<PcmSound>, String> {
+        self.mixer.drain_commands(&self.rx);
+        let want = max_frames.clamp(1, 2048) as usize;
+        self.buf.resize(want * 2, 0);
+        if self.active.load(Ordering::Relaxed) {
+            self.mixer.mix_i16_stereo(want, &mut self.buf);
+        } else {
+            self.buf.fill(0);
+        }
+        self.pos_frames = self.pos_frames.wrapping_add(want);
+        Ok(Some(PcmSound {
+            sample_rate: self.mixer.sample_rate,
+            channels: 2,
+            samples: self.buf.clone(),
+            frame_count: want,
+            loop_start: None,
+        }))
+    }
+
+    fn seek(&mut self, _frame: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.mixer.clear_voices();
+    }
+
+    fn stream_identity(&self) -> *const () {
+        self as *const Self as *const ()
+    }
+}
+
 /// Live audio controller for the graphical CLI session (SFX + OGG/WAV streaming music +
-/// dedicated background lock-free `f32` spatial HRTF/EFX reverb DSP thread, Items 12 & 22).
+/// unified `f32` spatial HRTF/EFX reverb DSP stream on one SDL2 output device).
 pub struct LiveAudioHost {
     engine: UnifiedAudio<'static>,
     identity: IdentityOwner,
     seat: SeatId,
     /// Pre-converted cache storing both classic `PcmSound` and zero-alloc `Arc<[f32]>` [`SharedPcmClip`].
     wav_cache: HashMap<SoundCacheKey, Option<(PcmSound, SharedPcmClip)>>,
-    /// Lock-free SPSC channel feeding the dedicated background `f32` HRTF/EFX DSP thread.
+    /// Lock-free SPSC channel feeding the unified `RealtimeDspStream` attached to `self.engine`.
     realtime_tx: SpscProducer<RealtimeAudioCommand>,
-    dsp_stop: Arc<AtomicBool>,
     dsp_active: Arc<AtomicBool>,
-    dsp_thread: Option<JoinHandle<()>>,
     pub hrtf_enabled: bool,
     pub reverb_enabled: bool,
     pub geometry_occlusion: bool,
     pub environment: AcousticEnvironment,
     pub last_listener_origin: Vec3,
+    last_listener_axis: Axis,
+    last_listener_underwater: bool,
     pub volume: f64,
     pub music_volume: f64,
     pub selected_device: Option<String>,
@@ -255,6 +331,9 @@ pub struct LiveAudioHost {
     pub allow_hardware: bool,
     pub hardware_active: bool,
     pub active_music_track: Option<String>,
+    /// Opt-in flag allowing Classic editions to fall back to Rerelease `.ogg` music tracks.
+    /// Defaults to `false` so Classic Q1/QW/Q2/Q3 never bleed Rerelease music unexpectedly.
+    pub allow_rerelease_music_fallback: bool,
     last_music_key: Option<String>,
 }
 
@@ -306,6 +385,13 @@ fn remap_q2_track(track: i64, remastered: bool, campaign: &str) -> i64 {
     track
 }
 
+fn is_classic_edition_product(product: &str) -> bool {
+    product.starts_with("q1-classic")
+        || product.starts_with("q2-classic")
+        || product == "qw"
+        || product.starts_with("q3-")
+}
+
 fn alternate_music_product(product: &str) -> Option<&'static str> {
     match product {
         "q1-classic-id1" => Some("q1-rerelease-id1"),
@@ -320,6 +406,51 @@ fn alternate_music_product(product: &str) -> Option<&'static str> {
 }
 
 impl LiveAudioHost {
+    fn attach_realtime_dsp_bus(
+        engine: &mut UnifiedAudio<'static>,
+        dsp_active: &Arc<AtomicBool>,
+    ) -> SpscProducer<RealtimeAudioCommand> {
+        let (realtime_tx, realtime_rx) = spsc_channel::<RealtimeAudioCommand>(256);
+        let stream =
+            RealtimeDspStream::new(engine.sample_rate, realtime_rx, Arc::clone(dsp_active));
+        let mut player = MusicPlayer::new(
+            i64::from(engine.sample_rate),
+            SoundFamily::Q1,
+            MusicVolumeMode::Immediate,
+        );
+        let _ = player.set_volume(1.0);
+        player.start(Box::new(stream), None);
+        let target = AudioStreamTarget {
+            id: "realtime-dsp".to_string(),
+            audience: AudioAudience::World,
+            gain: 1.0,
+        };
+        let _ = engine.attach_music(target, player);
+        realtime_tx
+    }
+
+    fn sync_realtime_dsp_state(&mut self) {
+        let _ = self
+            .realtime_tx
+            .try_push(RealtimeAudioCommand::SetSpatialMode {
+                hrtf_enabled: self.hrtf_enabled,
+                reverb_enabled: self.reverb_enabled,
+            });
+        let _ = self
+            .realtime_tx
+            .try_push(RealtimeAudioCommand::SetEnvironment(self.environment));
+        let _ = self
+            .realtime_tx
+            .try_push(RealtimeAudioCommand::SetMasterVolume(self.volume as f32));
+        let _ = self
+            .realtime_tx
+            .try_push(RealtimeAudioCommand::SetListener {
+                origin: self.last_listener_origin,
+                axis: self.last_listener_axis.clone(),
+                underwater: self.last_listener_underwater,
+            });
+    }
+
     /// Open audio output (real SDL2 hardware when interactive, silent when hidden/headless).
     pub fn open(interactive: bool) -> Self {
         let start = Instant::now();
@@ -353,6 +484,23 @@ impl LiveAudioHost {
         );
         let identity = create_identity_owner("cli-audio");
         let seat = identity.seat(0);
+        let default_axis = Axis {
+            forward: Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            left: Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            up: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+        };
         let _ = engine.set_effects_volume(0.7);
         let _ = engine.set_listeners(&[AudioListener {
             seat: seat.clone(),
@@ -362,94 +510,30 @@ impl LiveAudioHost {
                 y: 0.0,
                 z: 0.0,
             },
-            axis: Axis {
-                forward: Vec3 {
-                    x: 1.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-                left: Vec3 {
-                    x: 0.0,
-                    y: 1.0,
-                    z: 0.0,
-                },
-                up: Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 1.0,
-                },
-            },
+            axis: default_axis.clone(),
             gain: 1.0,
             underwater: false,
         }]);
-        let (realtime_tx, realtime_rx) = spsc_channel::<RealtimeAudioCommand>(256);
-        let dsp_stop = Arc::new(AtomicBool::new(false));
         let dsp_active = Arc::new(AtomicBool::new(false));
-        let dsp_stop_bg = Arc::clone(&dsp_stop);
-        let dsp_active_bg = Arc::clone(&dsp_active);
-        let dsp_thread = std::thread::Builder::new()
-            .name("quake-realtime-dsp".to_string())
-            .spawn(move || {
-                let mut mixer = RealtimeAudioMixer::new(48_000);
-                let mut pcm_buf = vec![0i16; 512 * 2];
-                let mut hw_dev: Option<NativeSdlAudioDevice> = None;
-                let mut hw_tried = false;
-                while !dsp_stop_bg.load(Ordering::Relaxed) {
-                    mixer.drain_commands(&realtime_rx);
-                    if !dsp_active_bg.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-                    if interactive && !hw_tried {
-                        hw_tried = true;
-                        let opts = SdlAudioOptions {
-                            sample_rate: 48_000,
-                            channels: 2,
-                            sample_bits: 16,
-                            device_name: None,
-                            buffer_frames: 512,
-                        };
-                        if let Ok(mut dev) = NativeSdlAudioDevice::open(opts) {
-                            let _ = dev.resume();
-                            hw_dev = Some(dev);
-                        }
-                    }
-                    if let Some(dev) = hw_dev.as_mut() {
-                        let queued = dev.queued_frames().unwrap_or(0);
-                        if queued < 2048 {
-                            mixer.mix_i16_stereo(512, &mut pcm_buf);
-                            let _ = dev.queue_i16(&pcm_buf);
-                        } else {
-                            std::thread::sleep(Duration::from_millis(4));
-                        }
-                    } else {
-                        mixer.mix_i16_stereo(512, &mut pcm_buf);
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                if let Some(mut dev) = hw_dev {
-                    let _ = dev.close();
-                }
-            })
-            .ok();
-        Self {
+        let realtime_tx = Self::attach_realtime_dsp_bus(&mut engine, &dsp_active);
+        let mut host = Self {
             engine,
             identity,
             seat,
             wav_cache: HashMap::new(),
             realtime_tx,
-            dsp_stop,
             dsp_active,
-            dsp_thread,
             hrtf_enabled: false,
             reverb_enabled: false,
-            geometry_occlusion: true,
+            geometry_occlusion: false,
             environment: AcousticEnvironment::ClassicDry,
             last_listener_origin: Vec3 {
                 x: 0.0,
                 y: 0.0,
                 z: 0.0,
             },
+            last_listener_axis: default_axis,
+            last_listener_underwater: false,
             volume: 0.7,
             music_volume: 0.25,
             selected_device: None,
@@ -457,8 +541,11 @@ impl LiveAudioHost {
             allow_hardware: interactive,
             hardware_active: factory.opened_hardware,
             active_music_track: None,
+            allow_rerelease_music_fallback: false,
             last_music_key: None,
-        }
+        };
+        host.sync_realtime_dsp_state();
+        host
     }
 
     /// Configure enhanced spatial audio (HRTF binaural + BSP room EFX reverb, Item 22).
@@ -583,7 +670,8 @@ impl LiveAudioHost {
         }
     }
 
-    /// Reopen the audio output device with a new device name and/or format.
+    /// Reopen the unified audio output device with a new device name and/or format,
+    /// synchronizing both Classic SFX/music and the realtime HRTF/EFX DSP bus onto one device.
     pub fn reopen_output(
         &mut self,
         device_name: Option<String>,
@@ -600,19 +688,25 @@ impl LiveAudioHost {
         self.hardware_active = factory.opened_hardware;
         let _ = self.engine.set_effects_volume(self.volume);
         let _ = self.engine.set_music_volume("world", self.music_volume);
+        self.realtime_tx = Self::attach_realtime_dsp_bus(&mut self.engine, &self.dsp_active);
+        self.sync_realtime_dsp_state();
         Ok(())
     }
 
-    /// Clear cached decoded WAV assets (e.g., after switching products).
+    /// Clear cached decoded WAV assets and active realtime DSP voices (e.g., after switching products).
     pub fn clear_cache(&mut self) {
         self.wav_cache.clear();
+        let _ = self.realtime_tx.try_push(RealtimeAudioCommand::ClearVoices);
     }
 
-    /// Set master effects volume (`0.0..=1.0`).
+    /// Set master effects volume (`0.0..=1.0`) across both Classic and realtime DSP mixers.
     pub fn set_volume(&mut self, volume: f64) {
         let clamped = volume.clamp(0.0, 1.0);
         self.volume = clamped;
         let _ = self.engine.set_effects_volume(clamped);
+        let _ = self
+            .realtime_tx
+            .try_push(RealtimeAudioCommand::SetMasterVolume(clamped as f32));
     }
 
     /// Set live music volume (`0.0..=1.0`).
@@ -665,21 +759,38 @@ impl LiveAudioHost {
         }
     }
 
-    /// Start startup/menu music matching TS `StartupAudio.open` + `selectMenuTrack`:
-    /// prefers `q2-rerelease-baseq2` `music/track77.ogg`, falling back to active product's
-    /// `music/track02` / `music/02` / `music/sonic5`, or explicit `menu_track` setting.
+    /// Start startup/menu music strictly respecting Classic vs Rerelease edition isolation:
+    /// - Classic Q1 (`q1-classic-*`), QuakeWorld (`qw`), and Classic Q2 (`q2-classic-*`) menus are
+    ///   silent by default (`WinQuake/menu.c`, `quake-2/client/menu.c`), never pulling Q2 Rerelease
+    ///   `track77.ogg` unless explicitly requested.
+    /// - Q3 (`q3-*`) plays `music/fla22k_02` from the active Q3 product (`q3_ui/ui_menu.c`).
+    /// - Q2 Rerelease (`q2-rerelease-*`) plays `q2-rerelease-baseq2` `music/track77`.
     pub fn start_menu_music(
         &mut self,
         catalog: Option<&SyncInstalledCatalog>,
         active_product: &str,
         menu_track: &str,
     ) {
-        let key = format!("menu:{active_product}:{menu_track}");
+        let key = format!(
+            "menu:{active_product}:{menu_track}:{}",
+            self.allow_rerelease_music_fallback
+        );
         if self.last_music_key.as_deref() == Some(key.as_str()) {
             return;
         }
         let trimmed = menu_track.trim();
         if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            self.stop_music();
+            self.last_music_key = Some(key);
+            return;
+        }
+        let is_auto = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto");
+        // Classic Q1 / QW / Classic Q2 have silent main menus by default (no Q2 Rerelease bleed!).
+        if is_auto
+            && (active_product.starts_with("q1-classic")
+                || active_product.starts_with("q2-classic")
+                || active_product == "qw")
+        {
             self.stop_music();
             self.last_music_key = Some(key);
             return;
@@ -697,32 +808,41 @@ impl LiveAudioHost {
             GameFamily::Q1
         };
 
-        // TS startup.ts:530: theme product is q2-rerelease-baseq2 with music/track77.
-        if cat.products.iter().any(|p| {
-            p.expectation_id == "q2-rerelease-baseq2"
-                && matches!(
-                    p.availability,
-                    quake_content::catalog_index::SyncAvailability::Installed
-                )
-        }) {
+        let allow_q2r_theme = active_product.starts_with("q2-rerelease")
+            || ((active_product.is_empty() || active_product == "anthology")
+                && self.allow_rerelease_music_fallback);
+        if allow_q2r_theme
+            && cat.products.iter().any(|p| {
+                p.expectation_id == "q2-rerelease-baseq2"
+                    && matches!(
+                        p.availability,
+                        quake_content::catalog_index::SyncAvailability::Installed
+                    )
+            })
+        {
             sources.push((
                 "q2-rerelease-baseq2",
                 GameFamily::Q2,
                 vec!["music/track77".to_string()],
             ));
         }
-        let fallback_names = match active_fam {
-            GameFamily::Q1 => vec!["music/track02".to_string(), "music/02".to_string()],
-            GameFamily::Q2 => vec!["music/02".to_string(), "music/track02".to_string()],
-            GameFamily::Q3 => vec!["music/sonic5".to_string()],
-        };
-        sources.push((active_product, active_fam, fallback_names));
-        if let Some(alt) = alternate_music_product(active_product) {
-            sources.push((
-                alt,
-                active_fam,
-                vec!["music/track02".to_string(), "music/02".to_string()],
-            ));
+
+        if !active_product.is_empty() {
+            let fallback_names = match active_fam {
+                GameFamily::Q1 => vec!["music/track02".to_string(), "music/02".to_string()],
+                GameFamily::Q2 => vec!["music/02".to_string(), "music/track02".to_string()],
+                GameFamily::Q3 => vec!["music/fla22k_02".to_string()],
+            };
+            sources.push((active_product, active_fam, fallback_names));
+            if self.allow_rerelease_music_fallback {
+                if let Some(alt) = alternate_music_product(active_product) {
+                    sources.push((
+                        alt,
+                        active_fam,
+                        vec!["music/track02".to_string(), "music/02".to_string()],
+                    ));
+                }
+            }
         }
 
         let explicit_num = trimmed
@@ -811,10 +931,13 @@ impl LiveAudioHost {
             .map(|p| p.campaign)
             .unwrap_or("");
 
-        // Build ordered readers: primary product first, then alternate edition fallback.
+        // Build ordered readers: primary product first; only fall back to Rerelease `.ogg`
+        // tracks on Classic editions when explicitly opted in via `allow_rerelease_music_fallback`.
         let mut prod_chain = vec![map_product];
-        if let Some(alt) = alternate_music_product(map_product) {
-            prod_chain.push(alt);
+        if !is_classic_edition_product(map_product) || self.allow_rerelease_music_fallback {
+            if let Some(alt) = alternate_music_product(map_product) {
+                prod_chain.push(alt);
+            }
         }
 
         // Q3 `music` field can be `"intro loop"` (two space-separated paths) or a single path.
@@ -915,6 +1038,8 @@ impl LiveAudioHost {
     /// and enables underwater low-pass filtering when submerged).
     pub fn set_listener(&mut self, origin: Vec3, axis: Axis, underwater: bool) {
         self.last_listener_origin = origin;
+        self.last_listener_axis = axis.clone();
+        self.last_listener_underwater = underwater;
         let _ = self
             .realtime_tx
             .try_push(RealtimeAudioCommand::SetListener {
@@ -981,7 +1106,7 @@ impl LiveAudioHost {
         );
     }
 
-    /// Play a world-positioned sound resource from the product catalog.
+    /// Play a world-positioned sound resource from the product catalog (default `attenuation = 1.0`, `channel = 0`).
     pub fn play_at(
         &mut self,
         reader: &CatalogSceneAssetReader,
@@ -990,6 +1115,22 @@ impl LiveAudioHost {
         position: Vec3,
         volume: f64,
     ) {
+        self.play_at_with_attenuation(reader, family, resource, position, volume, 1.0, 0);
+    }
+
+    /// Play a world-positioned sound resource with explicit Quake attenuation (`0=ATTN_NONE`,
+    /// `1=ATTN_NORM`, `2=ATTN_IDLE`, `3=ATTN_STATIC`) and channel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_at_with_attenuation(
+        &mut self,
+        reader: &CatalogSceneAssetReader,
+        family: GameFamily,
+        resource: &str,
+        position: Vec3,
+        volume: f64,
+        attenuation: f64,
+        channel: i64,
+    ) {
         self.play_ex(
             reader,
             family,
@@ -997,9 +1138,9 @@ impl LiveAudioHost {
             SoundOrigin::Fixed { position },
             None,
             None,
-            0,
+            channel,
             volume,
-            1.0,
+            attenuation,
             0.0,
             None,
         );
@@ -1070,7 +1211,27 @@ impl LiveAudioHost {
         );
     }
 
-    /// Play a UI menu sound (`open`, `close`, `move`, `change`, `reject`).
+    /// Resolve the canonical UI menu sound path per `WinQuake/menu.c`, `quake-2/client/menu.c`,
+    /// and `quake-iii-arena/code/q3_ui/ui_qmenu.c:1733-1736`.
+    pub fn ui_sound_path(family: GameFamily, event: &str) -> &'static str {
+        match (family, event) {
+            (GameFamily::Q1 | GameFamily::Q2, "move") => "misc/menu1.wav",
+            (GameFamily::Q1 | GameFamily::Q2, "enter" | "open" | "change" | "confirm") => {
+                "misc/menu2.wav"
+            }
+            (GameFamily::Q1 | GameFamily::Q2, "back" | "close" | "reject" | "buzz") => {
+                "misc/menu3.wav"
+            }
+            (GameFamily::Q3, "enter" | "open" | "change" | "confirm") => "sound/misc/menu1.wav",
+            (GameFamily::Q3, "move") => "sound/misc/menu2.wav",
+            (GameFamily::Q3, "back" | "close") => "sound/misc/menu3.wav",
+            (GameFamily::Q3, "reject" | "buzz") => "sound/misc/menu4.wav",
+            (GameFamily::Q3, _) => "sound/misc/menu2.wav",
+            _ => "misc/menu1.wav",
+        }
+    }
+
+    /// Play a UI menu sound (`enter`/`open`, `move`, `back`/`close`, `reject`/`buzz`).
     #[allow(dead_code)]
     pub fn play_ui_sound(
         &mut self,
@@ -1078,18 +1239,7 @@ impl LiveAudioHost {
         family: GameFamily,
         event: &str,
     ) {
-        let path = match (family, event) {
-            (GameFamily::Q1, "move") => "misc/menu1.wav",
-            (GameFamily::Q1, "open" | "change") => "misc/menu2.wav",
-            (GameFamily::Q1, "close" | "reject") => "misc/menu3.wav",
-            (GameFamily::Q2, "move") => "misc/menu1.wav",
-            (GameFamily::Q2, "open" | "change") => "misc/menu2.wav",
-            (GameFamily::Q2, "close" | "reject") => "misc/menu3.wav",
-            (GameFamily::Q3, "move") => "sound/misc/menu2.wav",
-            (GameFamily::Q3, "open" | "change") => "sound/misc/menu1.wav",
-            (GameFamily::Q3, "close" | "reject") => "sound/misc/menu3.wav",
-            _ => "misc/menu1.wav",
-        };
+        let path = Self::ui_sound_path(family, event);
         self.play_local(reader, family, path, 0.75);
     }
 
@@ -1159,12 +1309,9 @@ impl LiveAudioHost {
                         Ok(pcm) => {
                             // `AudioMixer` enforces mono SFX (`S_LoadSound`); reject stereo cleanly.
                             if pcm.channels == 1 && pcm.frame_count > 0 {
-                                // Pre-convert ONCE into zero-alloc `Arc<[f32]>` `SharedPcmClip`!
-                                let clip = SharedPcmClip::from_i16(
-                                    pcm.sample_rate,
-                                    pcm.channels,
-                                    &pcm.samples,
-                                );
+                                // Pre-convert ONCE into zero-alloc `Arc<[f32]>` `SharedPcmClip`
+                                // preserving WAV `cue`/`smpl` `loop_start`.
+                                let clip = SharedPcmClip::from_pcm_sound(&pcm);
                                 decoded = Some((pcm, clip));
                                 break;
                             }
@@ -1185,9 +1332,10 @@ impl LiveAudioHost {
                     (None, SoundOrigin::Fixed { position }) => (None, Some(*position)),
                     _ => (None, None),
                 };
+                let profile = SpatialVoiceProfile::for_family(family_to_sound_family(family));
                 let _ = self
                     .realtime_tx
-                    .try_push(RealtimeAudioCommand::PlayActorVoice {
+                    .try_push(RealtimeAudioCommand::PlayProfiledVoice {
                         clip,
                         actor_slot,
                         channel: channel as i32,
@@ -1196,6 +1344,7 @@ impl LiveAudioHost {
                         attenuation: attenuation.max(0.0) as f32,
                         occlusion_lpf: occlusion_lpf.clamp(0.0, 1.0),
                         looping: false,
+                        profile,
                     });
                 return;
             }
@@ -1224,12 +1373,10 @@ impl LiveAudioHost {
         let _ = self.engine.pump(None, work_ms.max(0.0));
     }
 
-    /// Close audio output and shut down the dedicated real-time DSP thread cleanly.
+    /// Close the unified audio output device and all attached streams cleanly.
     pub fn close(&mut self) {
-        self.dsp_stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.dsp_thread.take() {
-            let _ = handle.join();
-        }
+        self.dsp_active.store(false, Ordering::Relaxed);
+        self.engine.stop_music("realtime-dsp");
         self.stop_music();
         self.engine.close();
     }
@@ -1238,5 +1385,45 @@ impl LiveAudioHost {
 impl Drop for LiveAudioHost {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q3_ui_menu_sound_paths_match_ui_qmenu_c() {
+        assert_eq!(
+            LiveAudioHost::ui_sound_path(GameFamily::Q3, "enter"),
+            "sound/misc/menu1.wav"
+        );
+        assert_eq!(
+            LiveAudioHost::ui_sound_path(GameFamily::Q3, "move"),
+            "sound/misc/menu2.wav"
+        );
+        assert_eq!(
+            LiveAudioHost::ui_sound_path(GameFamily::Q3, "back"),
+            "sound/misc/menu3.wav"
+        );
+        assert_eq!(
+            LiveAudioHost::ui_sound_path(GameFamily::Q3, "reject"),
+            "sound/misc/menu4.wav"
+        );
+    }
+
+    #[test]
+    fn classic_menu_music_does_not_bleed_rerelease_track77() {
+        let mut host = LiveAudioHost::open(false);
+        assert!(!host.geometry_occlusion);
+        assert!(!host.allow_rerelease_music_fallback);
+        host.start_menu_music(None, "q1-classic-id1", "auto");
+        assert!(host.active_music_track.is_none());
+        host.start_menu_music(None, "q2-classic-baseq2", "auto");
+        assert!(host.active_music_track.is_none());
+        host.set_volume(0.5);
+        assert!((host.volume - 0.5).abs() < 1e-6);
+        host.clear_cache();
+        host.close();
     }
 }

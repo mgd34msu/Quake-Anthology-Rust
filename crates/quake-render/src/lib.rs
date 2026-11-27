@@ -14,7 +14,6 @@
     clippy::doc_lazy_continuation
 )]
 
-pub mod alias_lighting;
 pub mod attachment;
 pub mod camera_spline;
 pub mod cg_borders;

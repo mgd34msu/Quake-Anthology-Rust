@@ -29,11 +29,12 @@ use quake_core::math::{angles_to_axis, dot3, length3, vec3, vector_to_angles};
 use quake_formats::animation::{
     build_mdl_geometry, interpolate_alias_frames, map_md2_geometry, sample_timed_frame, AliasFrame,
 };
+use quake_formats::iqm::{sample_iqm_skin_matrices, skin_iqm_mesh, DecodedIqmModel};
 use quake_formats::md2::Q2AliasModel;
 use quake_formats::md3::{interpolate_md3_frames, DecodedMd3Model};
 use quake_formats::md4::{skin_md4_surface, DecodedMd4Model};
 use quake_formats::md5::{
-    sample_md5_pose, skin_md5_mesh, DecodedMd5Model, Md5Joint, Md5Mesh, SkeletonJointPose,
+    sample_md5_pose_slice, skin_md5_mesh, DecodedMd5Model, Md5Joint, Md5Mesh, SkeletonJointPose,
 };
 use quake_formats::mdl::{ModelVertex, Q1AliasModel};
 use quake_formats::q12_common::TimedFrames;
@@ -149,13 +150,42 @@ pub enum Md5SkinTiming {
 }
 
 /// `Md5Model` lift: formats types behind one view (see module note).
+/// Generic over frame storage `F` (`Vec<Vec<SkeletonJointPose>>` default for legacy callers,
+/// or `&'a [Vec<SkeletonJointPose>]` via [`Md5DecodedBorrowed`] for zero-clone frame borrowing).
 #[derive(Clone, Debug)]
-pub struct Md5Decoded<'a> {
+pub struct Md5Decoded<'a, F = Vec<Vec<SkeletonJointPose>>> {
     pub joints: &'a [Md5Joint],
     pub frame_rate: i64,
-    pub frames: Vec<Vec<SkeletonJointPose>>,
+    pub frames: F,
     pub meshes: &'a [Md5Mesh],
     pub skin_selection: Md5SkinSelection,
+}
+
+/// Zero-clone borrowed MD5 view referencing cached skeleton frames directly.
+pub type Md5DecodedBorrowed<'a> = Md5Decoded<'a, &'a [Vec<SkeletonJointPose>]>;
+
+impl<'a> Md5DecodedBorrowed<'a> {
+    pub fn borrowed(
+        joints: &'a [Md5Joint],
+        frame_rate: i64,
+        frames: &'a [Vec<SkeletonJointPose>],
+        meshes: &'a [Md5Mesh],
+        skin_selection: Md5SkinSelection,
+    ) -> Self {
+        Self {
+            joints,
+            frame_rate,
+            frames,
+            meshes,
+            skin_selection,
+        }
+    }
+}
+
+impl<'a, F: AsRef<[Vec<SkeletonJointPose>]>> Md5Decoded<'a, F> {
+    pub fn frame_slice(&self) -> &[Vec<SkeletonJointPose>] {
+        self.frames.as_ref()
+    }
 }
 
 /// Replacement alias attachment: the owning entity's replacement resource
@@ -182,6 +212,8 @@ pub enum DecodedModel<'a> {
     Q3Md3(&'a DecodedMd3Model),
     Q3Md4(&'a DecodedMd4Model),
     Md5(&'a Md5Decoded<'a>),
+    Md5Borrowed(&'a Md5DecodedBorrowed<'a>),
+    Iqm(&'a DecodedIqmModel),
     Q1Spr(&'a Q1SpriteModel),
     Q2Sp2(&'a Q2SpriteModel),
     BrushModel,
@@ -240,6 +272,21 @@ impl<'a> SceneEntity<'a> {
                     },
                 },
             },
+            DecodedModel::Md5Borrowed(model) => DecodedModelLite::Md5 {
+                frames: model.frames.len(),
+                skin: match &model.skin_selection {
+                    Md5SkinSelection::MeshShaders => Md5SkinKind::MeshShaders,
+                    Md5SkinSelection::Q1MdlReplacement { .. } => Md5SkinKind::Q1MdlReplacement,
+                    Md5SkinSelection::Q2Md2Replacement {
+                        source_frame_count, ..
+                    } => Md5SkinKind::Q2Md2Replacement {
+                        source_frame_count: *source_frame_count,
+                    },
+                },
+            },
+            DecodedModel::Iqm(model) => DecodedModelLite::Other {
+                frames: model.frame_poses.len().max(1),
+            },
             DecodedModel::Q1Spr(model) => DecodedModelLite::Other {
                 frames: model.frames.len(),
             },
@@ -273,6 +320,9 @@ pub struct ModelSourceOptions {
     pub planar_shadow: bool,
     pub player: bool,
     pub overbright_models: Option<bool>,
+    /// GLQuake `gl_doubleeyes` (default `true` when `None`): applies `z - 30.0` and `2.0x` scale
+    /// on `progs/eyes.mdl` (`WinQuake/gl_rmain.c:541-545`).
+    pub double_eyes: Option<bool>,
     pub player_colors: Option<(f64, f64)>,
 }
 
@@ -1215,17 +1265,36 @@ pub fn prepare_entity_at_transform<'e>(
                         fullbright: true,
                     },
                 };
+                let apply_double_eyes = context.options.double_eyes.unwrap_or(true)
+                    && resource_id.eq_ignore_ascii_case("progs/eyes.mdl");
+                let so_x = f64::from(model.scale_origin.x);
+                let so_y = f64::from(model.scale_origin.y);
+                let so_z = f64::from(model.scale_origin.z);
                 let vertices: Vec<VertexInput> = geometry
                     .vertices
                     .iter()
-                    .map(|vertex| VertexInput {
-                        position: f64_vec(vertex.position),
-                        normal: f64_vec(vertex.normal),
-                        tex_coord: Vec2f64 {
-                            x: f64::from(vertex.tex_coord.x),
-                            y: f64::from(vertex.tex_coord.y),
-                        },
-                        color: None,
+                    .map(|vertex| {
+                        let base_pos = f64_vec(vertex.position);
+                        let position = if apply_double_eyes {
+                            // `WinQuake/gl_rmain.c:541-545`: translate by `scale_origin - (0,0,30)`
+                            // and double `scale` (`p' = so + (0,0,-30) + 2*(p - so)`).
+                            vec3f(
+                                2.0 * base_pos.x - so_x,
+                                2.0 * base_pos.y - so_y,
+                                2.0 * base_pos.z - so_z - 30.0,
+                            )
+                        } else {
+                            base_pos
+                        };
+                        VertexInput {
+                            position,
+                            normal: f64_vec(vertex.normal),
+                            tex_coord: Vec2f64 {
+                                x: f64::from(vertex.tex_coord.x),
+                                y: f64::from(vertex.tex_coord.y),
+                            },
+                            color: None,
+                        }
                     })
                     .collect();
                 let (cull, alpha_test) = alias_surface_state();
@@ -1479,70 +1548,119 @@ pub fn prepare_entity_at_transform<'e>(
                 }
             }
             DecodedModel::Md5(view) => {
-                let (pose_frame, pose_previous, pose_lerp) =
-                    md5_pose_frames(view, frame, previous_frame, back_lerp, context);
-                let joints = match &entity.pose {
-                    EntityPose::Skeleton(joints) => joints.clone(),
-                    EntityPose::Frame { .. } => {
-                        sample_md5_pose(&md5_adapter(view), pose_frame, pose_previous, pose_lerp)?
-                    }
-                };
-                let images = md5_images(view, entity, shell.is_some(), context)?;
-                for (index, mesh) in view.meshes.iter().enumerate() {
-                    let skinned = skin_md5_mesh(mesh, &joints);
+                prepare_md5_model_surfaces(
+                    view.frame_slice(),
+                    view.meshes,
+                    &view.skin_selection,
+                    entity,
+                    frame,
+                    previous_frame,
+                    back_lerp,
+                    shell.is_some(),
+                    translucent,
+                    mirror_weapon,
+                    context,
+                    &mut preparer,
+                )?;
+            }
+            DecodedModel::Md5Borrowed(view) => {
+                prepare_md5_model_surfaces(
+                    view.frame_slice(),
+                    view.meshes,
+                    &view.skin_selection,
+                    entity,
+                    frame,
+                    previous_frame,
+                    back_lerp,
+                    shell.is_some(),
+                    translucent,
+                    mirror_weapon,
+                    context,
+                    &mut preparer,
+                )?;
+            }
+            DecodedModel::Iqm(model) => {
+                let skin_matrices =
+                    sample_iqm_skin_matrices(model, frame, previous_frame, back_lerp)?;
+                for (index, mesh) in model.meshes.iter().enumerate() {
+                    let fallback_name = format!("mesh{index}");
+                    let mesh_name = if mesh.name.is_empty() {
+                        fallback_name.as_str()
+                    } else {
+                        mesh.name.as_str()
+                    };
+                    let skinned = skin_iqm_mesh(model, mesh, &skin_matrices);
+                    let image = match shell {
+                        None => selected_shader(
+                            mesh_name,
+                            std::slice::from_ref(&mesh.material),
+                            false,
+                            entity.skin,
+                            &context.options,
+                        )?,
+                        Some(_) => ModelImageSelection::White,
+                    };
                     let inputs: Vec<VertexInput> = skinned
                         .iter()
                         .enumerate()
-                        .map(|(vertex_index, (position, normal))| {
-                            let uv_vertex = at(&mesh.vertices, vertex_index, "MD5 UV")?;
-                            let tex_coord = Vec2f64 {
-                                x: uv_vertex.tex_coord.x,
-                                y: uv_vertex.tex_coord.y,
+                        .map(|(local_idx, (position, normal))| {
+                            let global_idx = mesh.first_vertex + local_idx;
+                            let uv = model
+                                .tex_coords
+                                .get(global_idx)
+                                .copied()
+                                .unwrap_or([0.0, 0.0]);
+                            let vert_color = model.colors.get(global_idx).map(|c| Vec4f64 {
+                                x: c.x * 255.0,
+                                y: c.y * 255.0,
+                                z: c.z * 255.0,
+                                w: c.w * 255.0,
+                            });
+                            let position = Vec3f64 {
+                                x: position.x,
+                                y: position.y,
+                                z: position.z,
                             };
-                            let (position, normal) = (
-                                Vec3f64 {
-                                    x: position.x,
-                                    y: position.y,
-                                    z: position.z,
-                                },
-                                Vec3f64 {
-                                    x: normal.x,
-                                    y: normal.y,
-                                    z: normal.z,
-                                },
-                            );
-                            let (position, normal) = if shell.is_some() {
-                                (add3f(position, scale3f(normal, 4.0)), normal)
+                            let normal = Vec3f64 {
+                                x: normal.x,
+                                y: normal.y,
+                                z: normal.z,
+                            };
+                            let pos = if shell.is_some() {
+                                add3f(position, scale3f(normal, 4.0))
                             } else {
-                                (position, normal)
+                                position
                             };
-                            Ok(VertexInput {
-                                position,
+                            VertexInput {
+                                position: pos,
                                 normal,
-                                tex_coord,
-                                color: None,
-                            })
+                                tex_coord: Vec2f64 { x: uv[0], y: uv[1] },
+                                color: vert_color,
+                            }
                         })
-                        .collect::<Result<Vec<_>, String>>()?;
-                    let image = at(&images, index, "MD5 material")?.clone();
-                    let cull = if matches!(
-                        view.skin_selection,
-                        Md5SkinSelection::Q1MdlReplacement { .. }
-                            | Md5SkinSelection::Q2Md2Replacement { .. }
-                    ) {
-                        CullKind::Front
-                    } else {
-                        CullKind::Back
-                    };
+                        .collect();
+                    let tri_start = mesh.first_triangle;
+                    let tri_end = tri_start + mesh.num_triangles;
+                    let base = mesh.first_vertex as u32;
+                    let indices: Vec<i64> = model.triangles[tri_start..tri_end]
+                        .iter()
+                        .flat_map(|tri| {
+                            [
+                                i64::from(tri[0].saturating_sub(base)),
+                                i64::from(tri[1].saturating_sub(base)),
+                                i64::from(tri[2].saturating_sub(base)),
+                            ]
+                        })
+                        .collect();
                     preparer.append(
-                        &format!("mesh{index}"),
+                        mesh_name,
                         image,
                         &inputs,
-                        &mesh.indices,
+                        &indices,
                         shell.is_some(),
                         false,
                         surface_depth_hack(context, entity),
-                        cull,
+                        CullKind::Back,
                         AlphaTest::None,
                         translucent,
                         mirror_weapon,
@@ -1667,6 +1785,9 @@ pub fn prepare_entity_at_transform<'e>(
         let tag_model = match model {
             DecodedModel::Q3Md3(m) => crate::models_grip::TagModel::Q3Md3(m),
             DecodedModel::Md5(view) => crate::models_grip::TagModel::Md5(&md5_adapter_ref(view)),
+            DecodedModel::Md5Borrowed(view) => {
+                crate::models_grip::TagModel::Md5(&md5_adapter_borrowed(view))
+            }
             _ => crate::models_grip::TagModel::Other,
         };
         let tag_pose = match &entity.pose {
@@ -1809,7 +1930,9 @@ fn md3_world_envelope_adapted(
     )
 }
 
-pub(crate) fn md5_adapter(view: &Md5Decoded) -> DecodedMd5Model {
+pub(crate) fn md5_adapter<F: AsRef<[Vec<SkeletonJointPose>]>>(
+    view: &Md5Decoded<'_, F>,
+) -> DecodedMd5Model {
     DecodedMd5Model {
         mesh_source: String::new(),
         mesh_command_line: String::new(),
@@ -1823,6 +1946,7 @@ pub(crate) fn md5_adapter(view: &Md5Decoded) -> DecodedMd5Model {
             base_frame: Vec::new(),
             frames: view
                 .frames
+                .as_ref()
                 .iter()
                 .map(|joints| quake_formats::md5::Md5AnimationFrame {
                     bounds: quake_core::math::BoundsOut {
@@ -1844,21 +1968,118 @@ fn md5_adapter_ref(view: &Md5Decoded) -> DecodedMd5Model {
     md5_adapter(view)
 }
 
-fn md5_pose_frames(
-    view: &Md5Decoded,
+fn md5_adapter_borrowed(view: &Md5DecodedBorrowed) -> DecodedMd5Model {
+    md5_adapter(view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_md5_model_surfaces<'e, 'c>(
+    frames: &[Vec<SkeletonJointPose>],
+    meshes: &[Md5Mesh],
+    skin_selection: &Md5SkinSelection,
+    entity: &SceneEntity<'e>,
+    frame: i64,
+    previous_frame: i64,
+    back_lerp: f64,
+    shell: bool,
+    translucent: bool,
+    mirror_weapon: bool,
+    context: &'c ModelPreparationContext,
+    preparer: &mut Preparer<'e, 'c>,
+) -> Result<(), String> {
+    let (pose_frame, pose_previous, pose_lerp) = md5_pose_frames_slice(
+        frames.len(),
+        skin_selection,
+        frame,
+        previous_frame,
+        back_lerp,
+        context,
+    );
+    let joints = match &entity.pose {
+        EntityPose::Skeleton(joints) => joints.clone(),
+        EntityPose::Frame { .. } => {
+            sample_md5_pose_slice(frames, pose_frame, pose_previous, pose_lerp)?
+        }
+    };
+    let images = md5_images_parts(meshes, skin_selection, entity, shell, context)?;
+    for (index, mesh) in meshes.iter().enumerate() {
+        let skinned = skin_md5_mesh(mesh, &joints);
+        let inputs: Vec<VertexInput> = skinned
+            .iter()
+            .enumerate()
+            .map(|(vertex_index, (position, normal))| {
+                let uv_vertex = at(&mesh.vertices, vertex_index, "MD5 UV")?;
+                let tex_coord = Vec2f64 {
+                    x: uv_vertex.tex_coord.x,
+                    y: uv_vertex.tex_coord.y,
+                };
+                let (position, normal) = (
+                    Vec3f64 {
+                        x: position.x,
+                        y: position.y,
+                        z: position.z,
+                    },
+                    Vec3f64 {
+                        x: normal.x,
+                        y: normal.y,
+                        z: normal.z,
+                    },
+                );
+                let (position, normal) = if shell {
+                    (add3f(position, scale3f(normal, 4.0)), normal)
+                } else {
+                    (position, normal)
+                };
+                Ok(VertexInput {
+                    position,
+                    normal,
+                    tex_coord,
+                    color: None,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let image = at(&images, index, "MD5 material")?.clone();
+        let cull = if matches!(
+            skin_selection,
+            Md5SkinSelection::Q1MdlReplacement { .. } | Md5SkinSelection::Q2Md2Replacement { .. }
+        ) {
+            CullKind::Front
+        } else {
+            CullKind::Back
+        };
+        preparer.append(
+            &format!("mesh{index}"),
+            image,
+            &inputs,
+            &mesh.indices,
+            shell,
+            false,
+            surface_depth_hack(context, entity),
+            cull,
+            AlphaTest::None,
+            translucent,
+            mirror_weapon,
+        );
+    }
+    Ok(())
+}
+
+fn md5_pose_frames_slice(
+    frame_count: usize,
+    skin_selection: &Md5SkinSelection,
     frame: i64,
     previous_frame: i64,
     back_lerp: f64,
     context: &ModelPreparationContext,
 ) -> (i64, i64, f64) {
-    let elapsed = match &view.skin_selection {
+    let elapsed = match skin_selection {
         Md5SkinSelection::Q1MdlReplacement {
             timing: Md5SkinTiming::ElapsedTime { frame_rate },
             ..
         } => Some(((context.time_seconds + context.options.sync_base) * frame_rate).floor() as i64),
         _ => None,
     };
-    let count = view.frames.len() as i64;
+    let count = (frame_count as i64).max(1);
     let elapsed_frame = elapsed.map(|value| ((value % count) + count) % count);
     match elapsed_frame {
         Some(frame) => (frame, frame, 0.0),
@@ -1866,15 +2087,16 @@ fn md5_pose_frames(
     }
 }
 
-fn md5_images(
-    view: &Md5Decoded,
+fn md5_images_parts(
+    meshes: &[Md5Mesh],
+    skin_selection: &Md5SkinSelection,
     entity: &SceneEntity,
     shell: bool,
     context: &ModelPreparationContext,
 ) -> Result<Vec<ModelImageSelection>, String> {
-    let mut images = Vec::with_capacity(view.meshes.len());
-    for (index, _mesh) in view.meshes.iter().enumerate() {
-        let shaders: Vec<String> = match &view.skin_selection {
+    let mut images = Vec::with_capacity(meshes.len());
+    for (index, _mesh) in meshes.iter().enumerate() {
+        let shaders: Vec<String> = match skin_selection {
             Md5SkinSelection::Q2Md2Replacement { skins, .. } => skins.clone(),
             Md5SkinSelection::Q1MdlReplacement {
                 mesh_skin_groups, ..
@@ -1889,7 +2111,7 @@ fn md5_images(
                 }
                 names
             }
-            Md5SkinSelection::MeshShaders => vec![view.meshes[index].shader.clone()],
+            Md5SkinSelection::MeshShaders => vec![meshes[index].shader.clone()],
         };
         let image = match shell {
             false => selected_shader(
@@ -1954,6 +2176,10 @@ fn model_effect_flags(model: &DecodedModel) -> i64 {
             Md5SkinSelection::Q1MdlReplacement { flags, .. } => *flags,
             _ => 0,
         },
+        DecodedModel::Md5Borrowed(view) => match &view.skin_selection {
+            Md5SkinSelection::Q1MdlReplacement { flags, .. } => *flags,
+            _ => 0,
+        },
         _ => 0,
     }
 }
@@ -1978,6 +2204,8 @@ fn entity_count_frames(entity: &SceneEntity) -> i64 {
         DecodedModel::Q3Md3(model) => model.frames.len() as i64,
         DecodedModel::Q3Md4(model) => model.model.frames.len() as i64,
         DecodedModel::Md5(model) => model.frames.len() as i64,
+        DecodedModel::Md5Borrowed(model) => model.frames.len() as i64,
+        DecodedModel::Iqm(model) => model.frame_poses.len().max(1) as i64,
         DecodedModel::Q1Spr(model) => model.frames.len() as i64,
         DecodedModel::Q2Sp2(model) => model.frames.len() as i64,
     }

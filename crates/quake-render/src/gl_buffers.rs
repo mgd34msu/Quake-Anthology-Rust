@@ -113,7 +113,7 @@ pub fn pack_geometry_into(batch: &DrawBatch, arrays: &mut GeometryArrays) -> Res
     }
     let lighting = &batch.lighting;
     match lighting {
-        BatchLighting::Vertex => {}
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => {}
         BatchLighting::Q2World {
             world_positions, ..
         }
@@ -133,7 +133,7 @@ pub fn pack_geometry_into(batch: &DrawBatch, arrays: &mut GeometryArrays) -> Res
         }
     }
     let world_count = match lighting {
-        BatchLighting::Vertex => 0,
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => 0,
         _ => vertex_count * 3,
     };
     let normal_count = match lighting {
@@ -174,7 +174,7 @@ pub fn pack_geometry_into(batch: &DrawBatch, arrays: &mut GeometryArrays) -> Res
         }
     }
     match lighting {
-        BatchLighting::Vertex => {}
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => {}
         BatchLighting::Q2World {
             world_positions,
             normals,

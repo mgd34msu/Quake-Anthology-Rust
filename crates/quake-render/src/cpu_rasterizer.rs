@@ -1426,7 +1426,7 @@ impl SoftwareRenderer {
     /// `store_depth_pixels_ordinal`.
     pub fn fragment_lighting(&self, batch: &DrawBatch) -> CpuLighting {
         let depth = match &batch.lighting {
-            BatchLighting::Vertex => None,
+            BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => None,
             BatchLighting::Q2World { atlas, .. } => atlas
                 .as_ref()
                 .and_then(|atlas| self.images.depth_image_ordinal(atlas.id as u64).ok()),
@@ -1474,7 +1474,10 @@ impl SoftwareRenderer {
             }),
             BatchTexturing::Single { .. } => None,
         };
-        let vertex_lighting = if matches!(batch.lighting, BatchLighting::Vertex) {
+        let vertex_lighting = if matches!(
+            batch.lighting,
+            BatchLighting::Vertex | BatchLighting::VertexOverbright { .. }
+        ) {
             Some(crate::cpu_lighting::CpuTriangleLighting {
                 parameters: self.fragment_lighting(batch).parameters,
                 depth: None,
@@ -1603,11 +1606,14 @@ pub fn indexed_vertex(batch: &DrawBatch, offset: usize) -> Result<CpuVertex, Str
 
 /// Prepare-time batch validation (`prepareBatch`, memoization skipped).
 pub fn validate_batch(batch: &DrawBatch) -> Result<(), String> {
-    if !matches!(batch.lighting, BatchLighting::Vertex) {
+    if !matches!(
+        batch.lighting,
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. }
+    ) {
         let lights = match &batch.lighting {
             BatchLighting::Q2World { lights, .. } => lights.len(),
             BatchLighting::Q2ModelShadow { lights, .. } => lights.len(),
-            BatchLighting::Vertex => 0,
+            BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => 0,
         };
         if lights > 8 {
             return Err(range_error(

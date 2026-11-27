@@ -55,7 +55,7 @@ pub struct DisplaySession {
 }
 
 impl DisplaySession {
-    /// Open the requested renderer (`want_gl`), optionally hidden or headless.
+    /// Open the requested renderer (`want_gl`) with Classic default `msaa = false`.
     ///
     /// Fallback chain:
     /// 1. If `want_gl` and not forced headless: open SDL2 GL window -> `NativeGlDevice` -> `GlRenderer`.
@@ -68,6 +68,24 @@ impl DisplaySession {
         want_gl: bool,
         hidden: bool,
         gamma: f64,
+        owner: Rc<RendererResourceOwner>,
+    ) -> Result<Self, String> {
+        Self::open_with_options(title, width, height, want_gl, hidden, gamma, false, owner)
+    }
+
+    /// Open the requested renderer (`want_gl`) with explicit opt-in `msaa` on `FBO 0`.
+    /// When `msaa == false` (Classic default), `FBO 0` requests `multisample_buffers = 0` and
+    /// `multisample_samples = 0` so single-sample FBO passes (`GlObjectOpacity`, `Q2FogPass`,
+    /// `GlOutputGamma`) work without multisample errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_options(
+        title: &str,
+        width: usize,
+        height: usize,
+        want_gl: bool,
+        hidden: bool,
+        gamma: f64,
+        msaa: bool,
         owner: Rc<RendererResourceOwner>,
     ) -> Result<Self, String> {
         let force_headless = std::env::var("QUAKE_HEADLESS")
@@ -85,6 +103,7 @@ impl DisplaySession {
                         height,
                         hidden,
                         gamma,
+                        msaa,
                         owner.clone(),
                     ) {
                         Ok(session) => return Ok(session),
@@ -129,6 +148,7 @@ impl DisplaySession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_open_gl(
         host_rc: Rc<RefCell<NativeSdlVideoHost>>,
         title: &str,
@@ -136,6 +156,7 @@ impl DisplaySession {
         height: usize,
         hidden: bool,
         gamma: f64,
+        msaa: bool,
         owner: Rc<RendererResourceOwner>,
     ) -> Result<Self, String> {
         let mut opts = SdlWindowOptions::cpu(title, width as i64, height as i64);
@@ -145,8 +166,13 @@ impl DisplaySession {
         opts.color_bits = 32;
         opts.depth_bits = 24;
         opts.stencil_bits = 8;
-        opts.multisample_buffers = 1;
-        opts.multisample_samples = 4;
+        if msaa {
+            opts.multisample_buffers = 1;
+            opts.multisample_samples = 4;
+        } else {
+            opts.multisample_buffers = 0;
+            opts.multisample_samples = 0;
+        }
         opts.allow_software_gl = true;
 
         let window = {
@@ -178,7 +204,7 @@ impl DisplaySession {
                 let _ = swap_win.borrow().swap(&mut *host);
             }),
         );
-        let device = match device {
+        let mut device = match device {
             Ok(d) => d,
             Err(err) => {
                 let mut host = host_rc.borrow_mut();
@@ -186,6 +212,7 @@ impl DisplaySession {
                 return Err(err);
             }
         };
+        device.set_msaa(msaa);
         let caps = device.query_capabilities();
         let mut gl_renderer =
             match GlRenderer::with_device(device, owner, draw_w as u32, draw_h as u32, caps) {

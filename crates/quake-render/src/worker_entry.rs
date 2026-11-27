@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod worker_entry;` to crates/quake-render/src/lib.rs (orchestrator-owned; this task must not edit lib.rs).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Render worker entry: `serveRenderWorker` / `servePort` lifecycle.
 //! Port of `src/render/worker-entry.ts` (the one-line bootstrap)
