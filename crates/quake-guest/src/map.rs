@@ -4,7 +4,11 @@
 //! `guest/pe/loader.ts`.
 
 use crate::pe::{parse_pe, parse_pe_full, PeFile};
+use crate::sparse_memory::{GuestMapOptions, GuestPermissions, SparseGuestMemory};
 use crate::tls::TlsTemplate;
+
+/// Upper bound on contiguous PE virtual image size (256 MiB, matching `map_pe_image_full`).
+pub const MAX_PE_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeError {
@@ -57,10 +61,23 @@ pub fn map_pe_image(bytes: &[u8]) -> Result<MappedImage, PeError> {
         let virtual_address = u32_at(bytes, entry + 12)? as usize;
         let size_of_raw_data = u32_at(bytes, entry + 16)? as usize;
         let _ = virtual_size;
-        max_end = max_end.max(virtual_address + size_of_raw_data);
-        total = total.max(virtual_address + size_of_raw_data);
+        let section_end = virtual_address
+            .checked_add(size_of_raw_data)
+            .ok_or_else(|| PeError::Truncated("section range overflow".to_string()))?;
+        if section_end > MAX_PE_IMAGE_BYTES {
+            return Err(PeError::Truncated(
+                "PE image exceeds the explicit allocation limit".to_string(),
+            ));
+        }
+        max_end = max_end.max(section_end);
+        total = total.max(section_end);
     }
     total = total.max(bytes.len().min(1024 * 1024));
+    if total > MAX_PE_IMAGE_BYTES {
+        return Err(PeError::Truncated(
+            "PE image exceeds the explicit allocation limit".to_string(),
+        ));
+    }
     let mut image = vec![0u8; total];
     // Copy headers.
     let header_len = section_table + number_of_sections * 40;
@@ -423,4 +440,51 @@ pub fn map_pe_image_full(
         unwind,
         load_configuration,
     })
+}
+
+fn parse_guest_permissions(name: &str) -> GuestPermissions {
+    match name {
+        "read" => GuestPermissions::Read,
+        "read-write" => GuestPermissions::ReadWrite,
+        "read-execute" => GuestPermissions::ReadExecute,
+        "read-write-execute" => GuestPermissions::ReadWriteExecute,
+        "execute" => GuestPermissions::Execute,
+        _ => GuestPermissions::None,
+    }
+}
+
+/// Map a PE32 / PE32+ image sparsely into [`SparseGuestMemory`] at its
+/// preferred base (e.g. `0x1_8000_0000` on PE64) or at an explicit rebased
+/// `base` (applying base relocations). Never allocates `0..image_base`.
+pub fn map_pe_into_sparse_memory(
+    bytes: &[u8],
+    memory: &mut SparseGuestMemory,
+    base: Option<u64>,
+    maximum_image_bytes: Option<u32>,
+) -> Result<MappedPeImage, String> {
+    let mapped = map_pe_image_full(bytes, base, maximum_image_bytes)?;
+    for region in &mapped.mappings {
+        let rva = region
+            .address
+            .checked_sub(mapped.base)
+            .ok_or_else(|| "PE sparse map: mapping precedes image base".to_string())?
+            as usize;
+        let len = region.byte_length as usize;
+        if rva > mapped.image.len() || len > mapped.image.len() - rva {
+            return Err(format!(
+                "PE sparse map: region {} ({rva:#x}+{len:#x}) exceeds image length",
+                region.label
+            ));
+        }
+        memory
+            .map(GuestMapOptions {
+                base: region.address,
+                byte_length: len,
+                permissions: parse_guest_permissions(region.permissions),
+                label: region.label.clone(),
+                bytes: Some(mapped.image[rva..rva + len].to_vec()),
+            })
+            .map_err(|e| format!("PE sparse map failed for {}: {e}", region.label))?;
+    }
+    Ok(mapped)
 }

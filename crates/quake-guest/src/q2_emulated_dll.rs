@@ -58,12 +58,59 @@ use crate::x87::X87Memory;
 
 /// Rerelease `GAME_API_VERSION = 2023`.
 pub const RERELEASE_API_VERSION: i32 = 2023;
+/// Classic API v3 32-bit `trace_t` byte length (`quake-2/game/q_shared.h:445-455`).
+pub const CLASSIC_Q2_TRACE_BYTES: usize = 56;
+/// Rerelease API v2023 64-bit `trace_t` byte length (`rerelease/game.h:345-359`).
+pub const RERELEASE_Q2_TRACE_BYTES: usize = 96;
+/// Classic API v3 32-bit `cvar_t` byte length (`quake-2/game/q_shared.h:316-325`).
+pub const CLASSIC_Q2_CVAR_BYTES: usize = 28;
+/// Rerelease API v2023 64-bit `cvar_t` byte length (`rerelease/game.h:193-203`).
+pub const RERELEASE_Q2_CVAR_BYTES: usize = 56;
+
+/// Encode an unobstructed Classic API v3 32-bit `trace_t` (56 bytes, all
+/// fields initialized including `ent` at `52..56`).
+pub fn encode_classic_trace_32(endpos: [f32; 3], ent: u32) -> [u8; CLASSIC_Q2_TRACE_BYTES] {
+    let mut bytes = [0u8; CLASSIC_Q2_TRACE_BYTES];
+    // allsolid(0..4) = 0, startsolid(4..8) = 0
+    bytes[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&endpos[0].to_le_bytes());
+    bytes[16..20].copy_from_slice(&endpos[1].to_le_bytes());
+    bytes[20..24].copy_from_slice(&endpos[2].to_le_bytes());
+    // plane(24..44) = 0, surface(44..48) = 0, contents(48..52) = 0
+    bytes[52..56].copy_from_slice(&ent.to_le_bytes());
+    bytes
+}
+
+/// Encode an unobstructed Rerelease API v2023 64-bit `trace_t` (96 bytes:
+/// `allsolid` +0, `startsolid` +1, `fraction` +4, `endpos` 8..20, `plane`
+/// 20..40, `surface` 40..48, `contents` 48..52, `ent` 56..64, `plane2`
+/// 64..84, `surface2` 88..96 — zero uninitialized bytes).
+pub fn encode_rerelease_trace_64(endpos: [f32; 3], ent: u64) -> [u8; RERELEASE_Q2_TRACE_BYTES] {
+    let mut bytes = [0u8; RERELEASE_Q2_TRACE_BYTES];
+    // allsolid(0) = 0, startsolid(1) = 0, pad(2..4) = 0
+    bytes[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&endpos[0].to_le_bytes());
+    bytes[12..16].copy_from_slice(&endpos[1].to_le_bytes());
+    bytes[16..20].copy_from_slice(&endpos[2].to_le_bytes());
+    // plane(20..40) = 0, surface(40..48) = 0, contents(48..52) = 0, pad(52..56) = 0
+    bytes[56..64].copy_from_slice(&ent.to_le_bytes());
+    // plane2(64..84) = 0, pad(84..88) = 0, surface2(88..96) = 0
+    bytes
+}
 
 /// Edition of an emulated Q2 Windows DLL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmulatedQ2Edition {
     ClassicApi3,
     RereleaseApi2023,
+}
+
+#[derive(Clone, Debug)]
+struct GuestCvarRecord {
+    address: u64,
+    value: String,
+    flags: u32,
+    modified_count: i32,
 }
 
 /// Shared host state backing emulated `game_import_t` callbacks.
@@ -73,7 +120,7 @@ struct EmulatedQ2ImportState {
     heap_cursor: u64,
     heap_limit: u64,
     tagged_allocs: Vec<(u64, i32)>,
-    cvars: HashMap<String, u64>,
+    cvars: HashMap<String, GuestCvarRecord>,
     configstrings: HashMap<i32, String>,
     models: Vec<String>,
     sounds: Vec<String>,
@@ -374,67 +421,114 @@ fn upsert_guest_cvar(
     scope: &mut RunnerScope<'_>,
     state: &mut EmulatedQ2ImportState,
     name: &str,
-    value: &str,
+    value: Option<&str>,
     flags: i32,
+    overwrite: bool,
 ) -> Result<u64, String> {
-    let val_num = value.trim().parse::<f32>().unwrap_or(0.0);
-    let val_ptr = write_guest_cstring(scope, state, value)?;
-    if let Some(&record_addr) = state.cvars.get(name) {
-        if state.pointer_bytes == 4 {
-            scope
-                .memory_mut()
-                .write(record_addr + 4, &(val_ptr as u32).to_le_bytes())
-                .map_err(|e| e.to_string())?;
-            scope
-                .memory_mut()
-                .write(record_addr + 16, &1i32.to_le_bytes())
-                .map_err(|e| e.to_string())?;
-            scope
-                .memory_mut()
-                .write(record_addr + 20, &val_num.to_le_bytes())
-                .map_err(|e| e.to_string())?;
-        } else {
-            // Rerelease x64 cvar_t: name(0), string(8), latched_string(16), flags(24),
-            // modified(28), value(32), next(40), integer(48)
-            scope
-                .memory_mut()
-                .write(record_addr + 8, &val_ptr.to_le_bytes())
-                .map_err(|e| e.to_string())?;
-            scope
-                .memory_mut()
-                .write(record_addr + 28, &1i32.to_le_bytes())
-                .map_err(|e| e.to_string())?;
-            scope
-                .memory_mut()
-                .write(record_addr + 32, &val_num.to_le_bytes())
-                .map_err(|e| e.to_string())?;
+    if let Some(existing) = state.cvars.get_mut(name) {
+        let record_addr = existing.address;
+        if !overwrite {
+            let new_flags = existing.flags | (flags as u32);
+            if new_flags != existing.flags {
+                existing.flags = new_flags;
+                let flags_off = if state.pointer_bytes == 4 { 12 } else { 24 };
+                scope
+                    .memory_mut()
+                    .write(record_addr + flags_off, &new_flags.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(record_addr);
+        }
+        let Some(new_val) = value else {
+            return Ok(record_addr);
+        };
+        if existing.value != new_val {
+            let next_count = crate::native_so::next_modified_count(existing.modified_count);
+            existing.value = new_val.to_string();
+            existing.modified_count = next_count;
+            let val_num = new_val.trim().parse::<f32>().unwrap_or(0.0);
+            let val_int = val_num as i32;
+            let val_ptr = write_guest_cstring(scope, state, new_val)?;
+            if state.pointer_bytes == 4 {
+                scope
+                    .memory_mut()
+                    .write(record_addr + 4, &(val_ptr as u32).to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                scope
+                    .memory_mut()
+                    .write(record_addr + 16, &1i32.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                scope
+                    .memory_mut()
+                    .write(record_addr + 20, &val_num.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            } else {
+                // Rerelease x64 cvar_t: name(0), string(8), latched_string(16), flags(24),
+                // modified_count(28), value(32), next(40), integer(48)
+                scope
+                    .memory_mut()
+                    .write(record_addr + 8, &val_ptr.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                scope
+                    .memory_mut()
+                    .write(record_addr + 28, &next_count.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                scope
+                    .memory_mut()
+                    .write(record_addr + 32, &val_num.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                scope
+                    .memory_mut()
+                    .write(record_addr + 48, &val_int.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
         }
         return Ok(record_addr);
     }
+    let Some(init_val) = value else {
+        return Ok(0);
+    };
+    let val_num = init_val.trim().parse::<f32>().unwrap_or(0.0);
+    let val_int = val_num as i32;
+    let val_ptr = write_guest_cstring(scope, state, init_val)?;
     let name_ptr = write_guest_cstring(scope, state, name)?;
-    let record_size = if state.pointer_bytes == 4 { 28 } else { 56 };
+    let record_size = if state.pointer_bytes == 4 {
+        CLASSIC_Q2_CVAR_BYTES as u64
+    } else {
+        RERELEASE_Q2_CVAR_BYTES as u64
+    };
     let record_addr = state.alloc_aligned(record_size, 8)?;
     let mut rec = vec![0u8; record_size as usize];
     if state.pointer_bytes == 4 {
         rec[0..4].copy_from_slice(&(name_ptr as u32).to_le_bytes());
         rec[4..8].copy_from_slice(&(val_ptr as u32).to_le_bytes());
-        rec[8..12].copy_from_slice(&(state.empty_string_addr as u32).to_le_bytes());
+        rec[8..12].copy_from_slice(&0u32.to_le_bytes());
         rec[12..16].copy_from_slice(&flags.to_le_bytes());
-        rec[16..20].copy_from_slice(&0i32.to_le_bytes());
+        rec[16..20].copy_from_slice(&1i32.to_le_bytes());
         rec[20..24].copy_from_slice(&val_num.to_le_bytes());
     } else {
         rec[0..8].copy_from_slice(&name_ptr.to_le_bytes());
         rec[8..16].copy_from_slice(&val_ptr.to_le_bytes());
-        rec[16..24].copy_from_slice(&state.empty_string_addr.to_le_bytes());
-        rec[24..28].copy_from_slice(&flags.to_le_bytes());
-        rec[28..32].copy_from_slice(&0i32.to_le_bytes());
+        rec[16..24].copy_from_slice(&0u64.to_le_bytes());
+        rec[24..28].copy_from_slice(&(flags as u32).to_le_bytes());
+        // Rerelease `modified_count` starts at 1 ("never zero", `rerelease/game.h:199`).
+        rec[28..32].copy_from_slice(&1i32.to_le_bytes());
         rec[32..36].copy_from_slice(&val_num.to_le_bytes());
+        rec[48..52].copy_from_slice(&val_int.to_le_bytes());
     }
     scope
         .memory_mut()
         .write(record_addr, &rec)
         .map_err(|e| e.to_string())?;
-    state.cvars.insert(name.to_string(), record_addr);
+    state.cvars.insert(
+        name.to_string(),
+        GuestCvarRecord {
+            address: record_addr,
+            value: init_val.to_string(),
+            flags: flags as u32,
+            modified_count: 1,
+        },
+    );
     Ok(record_addr)
 }
 
@@ -492,15 +586,23 @@ fn make_q2_import_callback(
                     }
                     "cvar" => {
                         let cname = read_arg_cstring(scope, args, 0);
-                        let cval = read_arg_cstring(scope, args, 1);
+                        let cval =
+                            (arg_as_u64(args, 1) != 0).then(|| read_arg_cstring(scope, args, 1));
                         let flags = arg_as_i32(args, 2);
-                        let addr = upsert_guest_cvar(scope, &mut st, &cname, &cval, flags)?;
+                        let addr = upsert_guest_cvar(
+                            scope,
+                            &mut st,
+                            &cname,
+                            cval.as_deref(),
+                            flags,
+                            false,
+                        )?;
                         Ok(ptr_val(addr))
                     }
                     "cvar_set" | "cvar_forceset" => {
                         let cname = read_arg_cstring(scope, args, 0);
                         let cval = read_arg_cstring(scope, args, 1);
-                        let addr = upsert_guest_cvar(scope, &mut st, &cname, &cval, 0)?;
+                        let addr = upsert_guest_cvar(scope, &mut st, &cname, Some(&cval), 0, true)?;
                         Ok(ptr_val(addr))
                     }
                     "configstring" => {
@@ -572,20 +674,50 @@ fn make_q2_import_callback(
                     "argv" | "args" => Ok(ptr_val(st.empty_string_addr)),
                     "GetExtension" => Ok(ptr_val(0)),
                     "trace" | "clip" => {
-                        // Write a clean unobstructed trace_t (fraction = 1.0, endpos = end)
-                        // into the caller's sret buffer when returning an aggregate.
+                        let read_vec3 = |ptr: u64| -> [f32; 3] {
+                            if ptr == 0 {
+                                return [0.0; 3];
+                            }
+                            match scope.memory().copy(ptr, 12) {
+                                Ok(b) => [
+                                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                                    f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                                    f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                                ],
+                                Err(_) => [0.0; 3],
+                            }
+                        };
+                        // Classic API v3 returns a 56-byte `trace_t` aggregate via
+                        // `AbiResult::Memory` (`x86_abi_leave` writes all 56 bytes,
+                        // including `ent` at 52..56, into the caller's hidden sret).
+                        if let Some(GuestValueLayout::Aggregate { layout }) = &signature.result {
+                            let endpos = read_vec3(arg_as_u64(args, 3));
+                            let trace_bytes = encode_classic_trace_32(endpos, 0);
+                            return Ok(GuestCallResult::Value(GuestCallValue::Aggregate {
+                                layout: layout.clone(),
+                                bytes: trace_bytes.to_vec(),
+                            }));
+                        }
+                        // Rerelease API v2023 passes the hidden Win64 `sret` pointer in
+                        // `args[0]` (`RCX`) and expects the full 96-byte `trace_t` layout
+                        // with zero uninitialized bytes.
                         let sret = arg_as_u64(args, 0);
                         if sret != 0 {
                             let end_arg_idx = if name == "clip" { 5 } else { 4 };
-                            let end_ptr = arg_as_u64(args, end_arg_idx);
-                            let mut trace_bytes = [0u8; 64];
-                            trace_bytes[8..12].copy_from_slice(&1.0f32.to_le_bytes());
-                            if end_ptr != 0 {
-                                if let Ok(end_vec) = scope.memory().copy(end_ptr, 12) {
-                                    trace_bytes[12..24].copy_from_slice(&end_vec);
-                                }
+                            let endpos = read_vec3(arg_as_u64(args, end_arg_idx));
+                            if st.pointer_bytes == 8 {
+                                let trace_bytes = encode_rerelease_trace_64(endpos, 0);
+                                scope
+                                    .memory_mut()
+                                    .write(sret, &trace_bytes)
+                                    .map_err(|e| e.to_string())?;
+                            } else {
+                                let trace_bytes = encode_classic_trace_32(endpos, 0);
+                                scope
+                                    .memory_mut()
+                                    .write(sret, &trace_bytes)
+                                    .map_err(|e| e.to_string())?;
                             }
-                            let _ = scope.memory_mut().write(sret, &trace_bytes[..52]);
                             return Ok(ptr_val(sret));
                         }
                         Ok(GuestCallResult::Void)
@@ -643,13 +775,40 @@ impl EmulatedQ2DllHost {
     /// [`SparseGuestMemory`], populate all `game_import_t` callbacks, run
     /// `DllMain`, and bind `GetGameAPI` (verifying API version 3 or 2023).
     pub fn load(module: &str, pe_bytes: &[u8], instruction_budget: u64) -> Result<Self, String> {
+        Self::load_with_base(module, pe_bytes, None, instruction_budget)
+    }
+
+    /// Load a Windows Q2 DLL into [`SparseGuestMemory`], optionally rebasing
+    /// the image to `base` via PE base relocations.
+    pub fn load_with_base(
+        module: &str,
+        pe_bytes: &[u8],
+        base: Option<u64>,
+        instruction_budget: u64,
+    ) -> Result<Self, String> {
         if pe_bytes.is_empty() {
             return Err("Guest PE artifact is empty".to_string());
         }
         if instruction_budget == 0 {
             return Err("Guest instruction budget must be positive".to_string());
         }
-        let mapped = map_pe_image_full(pe_bytes, None, None)
+        match crate::native_so::detect_guest_module_format(pe_bytes) {
+            crate::native_so::GuestModuleFormat::Pe32
+            | crate::native_so::GuestModuleFormat::Pe64 => {}
+            crate::native_so::GuestModuleFormat::Elf32
+            | crate::native_so::GuestModuleFormat::Elf64 => {
+                return Err(
+                    "ELF shared library cannot be loaded by EmulatedQ2DllHost; dispatch to NativeQ2Library or elf_load"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "Guest PE artifact has unsupported module format {other:?}"
+                ));
+            }
+        }
+        let mapped = map_pe_image_full(pe_bytes, base, None)
             .map_err(|e| format!("Guest PE mapping failed: {e}"))?;
         let pointer_bytes = mapped.file.pointer_bytes;
         let edition = match pointer_bytes {
@@ -664,21 +823,34 @@ impl EmulatedQ2DllHost {
             .ok_or_else(|| "PE image end overflow".to_string())?;
 
         // Choose sparse regions right above the mapped PE image (works identically
-        // whether image_base is 0x1000_0000 on PE32 or 0x1_8000_0000 on PE32+!).
-        let region_base = (image_end + 0x1_0000) & !0xffff;
-        let trap_base = region_base;
+        // whether image_base is 0x1000_0000 on PE32 or 0x1_8000_0000 on PE32+!),
+        // falling back below the image when image_base sits near the address limit.
         let trap_len: usize = 0x8000; // 32 KB: enough for >2000 16-byte INT3 trampolines
-        let return_address = trap_base + trap_len as u64;
         let return_len: usize = 0x1000;
-        let teb_base = return_address + return_len as u64;
         let teb_len: usize = 0x4000;
-        let stack_base = teb_base + teb_len as u64;
         let stack_len: usize = 0x4_0000; // 256 KB guest stack
+        let scratch_len: usize = 0x2_0000; // 128 KB call scratch
+        let heap_len: usize = 0x100_0000; // 16 MB sparse guest heap
+        let aux_total =
+            (trap_len + return_len + teb_len + stack_len + scratch_len + heap_len) as u64;
+        let addr_limit: u128 = 1u128 << (pointer_bytes as u32 * 8);
+        let above_base = image_end.checked_add(0x1_0000).map(|v| v & !0xffff);
+        let region_base = match above_base {
+            Some(candidate) if (candidate as u128) + (aux_total as u128) <= addr_limit => candidate,
+            _ if image_base >= 0x1000_0000 + aux_total => 0x1000_0000,
+            _ => {
+                return Err(format!(
+                    "Unable to place sparse runtime regions around PE image base {image_base:#x}"
+                ));
+            }
+        };
+        let trap_base = region_base;
+        let return_address = trap_base + trap_len as u64;
+        let teb_base = return_address + return_len as u64;
+        let stack_base = teb_base + teb_len as u64;
         let stack_top = stack_base + stack_len as u64 - 0x100;
         let scratch_base = stack_base + stack_len as u64;
-        let scratch_len: usize = 0x2_0000; // 128 KB call scratch
         let heap_base = scratch_base + scratch_len as u64;
-        let heap_len: usize = 0x100_0000; // 16 MB sparse guest heap
 
         let mut memory = SparseGuestMemory::new(
             module.to_string(),
@@ -1077,8 +1249,17 @@ impl EmulatedQ2DllHost {
         self.edition
     }
 
+    pub fn image_base(&self) -> u64 {
+        self.image_base
+    }
+
     pub fn import_table_address(&self) -> u64 {
         self.import_table_addr
+    }
+
+    /// Read arbitrary guest bytes from sparse memory.
+    pub fn read_bytes(&self, address: u64, len: usize) -> Result<Vec<u8>, String> {
+        X87Memory::copy(&self.memory, address, len).map_err(|e| e.to_string())
     }
 
     pub fn export_table_address(&self) -> Option<u64> {
