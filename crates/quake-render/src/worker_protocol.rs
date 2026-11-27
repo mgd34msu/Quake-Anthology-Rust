@@ -1125,7 +1125,7 @@ impl WireEncoder {
     fn try_lighting(&mut self, value: &BatchLighting) -> WireResult<WireValue> {
         let atlas_image = |encoder: &mut WireEncoder| -> WireResult<WireValue> {
             match &value {
-                BatchLighting::Vertex => unreachable!(),
+                BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => unreachable!(),
                 BatchLighting::Q2World { atlas, .. } => match atlas {
                     None => Ok(WireValue::Null),
                     Some(atlas) => encoder.try_atlas(atlas),
@@ -1137,6 +1137,10 @@ impl WireEncoder {
             BatchLighting::Vertex => {
                 Ok(WireValue::record(vec![("kind", WireValue::text("vertex"))]))
             }
+            BatchLighting::VertexOverbright { scale } => Ok(WireValue::record(vec![
+                ("kind", WireValue::text("vertex-overbright")),
+                ("scale", WireValue::Number(*scale)),
+            ])),
             BatchLighting::Q2World {
                 pass,
                 lights,
@@ -2069,6 +2073,11 @@ impl WireDecoder {
         let p = wire_record(value)?;
         match field(p, "kind")? {
             WireValue::Text(kind) if kind == "vertex" => Ok(BatchLighting::Vertex),
+            WireValue::Text(kind) if kind == "vertex-overbright" => {
+                Ok(BatchLighting::VertexOverbright {
+                    scale: wire_number(field(p, "scale")?)?,
+                })
+            }
             WireValue::Text(kind) if kind == "q2-model-shadow" => {
                 let world_positions = wire_list(field(p, "worldPositions")?)?;
                 let world_positions = world_positions

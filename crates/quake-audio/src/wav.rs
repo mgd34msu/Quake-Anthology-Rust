@@ -340,11 +340,145 @@ pub fn read_wav_info<'a>(
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WavEncoding {
+    Pcm,
+    MuLaw,
+    ImaAdpcm { samples_per_block: usize },
+}
+
 struct WavFormat {
+    encoding: WavEncoding,
     sample_rate: u32,
     channels: u16,
     bytes_per_sample: usize,
     block_align: u16,
+}
+
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+fn decode_mulaw_sample(byte: u8) -> i16 {
+    let u = !byte;
+    let sign = (u & 0x80) != 0;
+    let exponent = ((u >> 4) & 0x07) as i32;
+    let mantissa = (u & 0x0f) as i32;
+    let mut t = ((mantissa << 3) + 0x84) << exponent;
+    t -= 0x84;
+    if sign {
+        -(t as i16)
+    } else {
+        t as i16
+    }
+}
+
+fn ima_step_nibble(nibble: u8, predictor: &mut i32, step_index: &mut i32) -> i16 {
+    let step = IMA_STEP_TABLE[(*step_index).clamp(0, 88) as usize];
+    let mut diff = step >> 3;
+    if (nibble & 1) != 0 {
+        diff += step >> 2;
+    }
+    if (nibble & 2) != 0 {
+        diff += step >> 1;
+    }
+    if (nibble & 4) != 0 {
+        diff += step;
+    }
+    if (nibble & 8) != 0 {
+        *predictor -= diff;
+    } else {
+        *predictor += diff;
+    }
+    *predictor = (*predictor).clamp(-32768, 32767);
+    *step_index = (*step_index + IMA_INDEX_TABLE[(nibble & 0x0f) as usize]).clamp(0, 88);
+    *predictor as i16
+}
+
+fn decode_ima_adpcm(
+    data: &[u8],
+    channels: usize,
+    block_align: usize,
+    samples_per_block: usize,
+) -> (Vec<i16>, usize) {
+    if channels == 0 || block_align < channels * 4 || data.len() < channels * 4 {
+        return (Vec::new(), 0);
+    }
+    let full_blocks = data.len() / block_align;
+    let mut samples = Vec::with_capacity(full_blocks * samples_per_block * channels);
+    let mut total_frames = 0usize;
+    let mut offset = 0usize;
+    while offset + channels * 4 <= data.len() {
+        let block_end = (offset + block_align).min(data.len());
+        let block = &data[offset..block_end];
+        offset = block_end;
+
+        let mut predictors = [0i32; 2];
+        let mut step_indexes = [0i32; 2];
+        for ch in 0..channels {
+            let hdr = ch * 4;
+            predictors[ch] = i16::from_le_bytes([block[hdr], block[hdr + 1]]) as i32;
+            step_indexes[ch] = (block[hdr + 2] as i32).clamp(0, 88);
+            samples.push(predictors[ch] as i16);
+        }
+        let mut block_frames = 1usize;
+        let mut pos = channels * 4;
+        if channels == 1 {
+            while pos < block.len() && block_frames < samples_per_block {
+                let byte = block[pos];
+                pos += 1;
+                samples.push(ima_step_nibble(
+                    byte & 0x0f,
+                    &mut predictors[0],
+                    &mut step_indexes[0],
+                ));
+                block_frames += 1;
+                if block_frames < samples_per_block {
+                    samples.push(ima_step_nibble(
+                        (byte >> 4) & 0x0f,
+                        &mut predictors[0],
+                        &mut step_indexes[0],
+                    ));
+                    block_frames += 1;
+                }
+            }
+        } else {
+            // Stereo IMA-ADPCM interleaves 4-byte (8-nibble) words per channel.
+            while pos + 8 <= block.len() && block_frames < samples_per_block {
+                let mut left_chunk = [0i16; 8];
+                let mut right_chunk = [0i16; 8];
+                for i in 0..4 {
+                    let b = block[pos + i];
+                    left_chunk[i * 2] =
+                        ima_step_nibble(b & 0x0f, &mut predictors[0], &mut step_indexes[0]);
+                    left_chunk[i * 2 + 1] =
+                        ima_step_nibble((b >> 4) & 0x0f, &mut predictors[0], &mut step_indexes[0]);
+                }
+                for i in 0..4 {
+                    let b = block[pos + 4 + i];
+                    right_chunk[i * 2] =
+                        ima_step_nibble(b & 0x0f, &mut predictors[1], &mut step_indexes[1]);
+                    right_chunk[i * 2 + 1] =
+                        ima_step_nibble((b >> 4) & 0x0f, &mut predictors[1], &mut step_indexes[1]);
+                }
+                pos += 8;
+                let emit = (samples_per_block - block_frames).min(8);
+                for i in 0..emit {
+                    samples.push(left_chunk[i]);
+                    samples.push(right_chunk[i]);
+                }
+                block_frames += emit;
+            }
+        }
+        total_frames += block_frames;
+    }
+    (samples, total_frames)
 }
 
 fn parse_format(
@@ -363,11 +497,11 @@ fn parse_format(
         );
     }
     let encoding = reader.u16()?;
-    if encoding != 1 {
+    if encoding != 1 && encoding != 7 && encoding != 17 {
         return reject(
             source,
             chunk_offset,
-            format!("unsupported WAV encoding {encoding}; only PCM is supported"),
+            format!("unsupported WAV encoding {encoding}; only PCM, mu-law, and IMA-ADPCM are supported"),
         );
     }
     let channels = reader.u16()?;
@@ -385,6 +519,77 @@ fn parse_format(
     let byte_rate = reader.u32()?;
     let block_align = reader.u16()?;
     let bits_per_sample = reader.u16()?;
+
+    if encoding == 7 {
+        // ITU-T G.711 mu-law (8-bit compressed samples -> 16-bit PCM).
+        if bits_per_sample != 8 {
+            return reject(
+                source,
+                chunk_offset + 14,
+                format!("unsupported mu-law WAV sample width {bits_per_sample} bits"),
+            );
+        }
+        let expected_block_align = channels;
+        if block_align != expected_block_align {
+            return reject(
+                source,
+                chunk_offset + 12,
+                format!("WAV block alignment {block_align} does not match {expected_block_align}"),
+            );
+        }
+        return Ok(WavFormat {
+            encoding: WavEncoding::MuLaw,
+            sample_rate,
+            channels,
+            bytes_per_sample: 2,
+            block_align,
+        });
+    }
+
+    if encoding == 17 {
+        // Microsoft/DVI IMA-ADPCM (4-bit compressed -> 16-bit PCM).
+        if bits_per_sample != 4 {
+            return reject(
+                source,
+                chunk_offset + 14,
+                format!("unsupported IMA-ADPCM WAV sample width {bits_per_sample} bits"),
+            );
+        }
+        let min_block_align = channels * 4;
+        if block_align < min_block_align {
+            return reject(
+                source,
+                chunk_offset + 12,
+                format!("IMA-ADPCM block alignment {block_align} is smaller than header {min_block_align}"),
+            );
+        }
+        let derived = 1
+            + ((usize::from(block_align) - usize::from(min_block_align)) * 2)
+                / usize::from(channels);
+        let samples_per_block = if reader.length() >= 20 {
+            let cb_size = reader.u16()?;
+            if cb_size >= 2 {
+                let spb = usize::from(reader.u16()?);
+                if spb > 0 {
+                    spb
+                } else {
+                    derived
+                }
+            } else {
+                derived
+            }
+        } else {
+            derived
+        };
+        return Ok(WavFormat {
+            encoding: WavEncoding::ImaAdpcm { samples_per_block },
+            sample_rate,
+            channels,
+            bytes_per_sample: 2,
+            block_align,
+        });
+    }
+
     if bits_per_sample != 8 && bits_per_sample != 16 && bits_per_sample != 24 {
         return reject(
             source,
@@ -416,6 +621,7 @@ fn parse_format(
         );
     }
     Ok(WavFormat {
+        encoding: WavEncoding::Pcm,
         sample_rate,
         channels,
         bytes_per_sample,
@@ -581,35 +787,65 @@ fn decode_pcm(
     let Some(data) = data else {
         return reject(source, 12, "missing WAV data chunk");
     };
-    if data.length % format.block_align as usize != 0 {
-        return reject(
-            source,
-            data.offset,
-            format!(
-                "WAV data length {} is not a multiple of block alignment {}",
-                data.length, format.block_align
-            ),
-        );
-    }
-    let frame_count = data.length / format.block_align as usize;
-    let sample_count = frame_count * format.channels as usize;
     let loop_start = cue_loop_start.or(sampler_loop_start);
-    let samples = if format.bytes_per_sample == 3 {
-        let mut samples = Vec::with_capacity(sample_count);
-        for index in 0..sample_count {
-            let mut reader = BinaryReader::with_source(bytes, source);
-            reader.seek(data.offset + index * 3 + 1)?;
-            samples.push(reader.i16()?);
+    let (samples, frame_count) = match format.encoding {
+        WavEncoding::MuLaw => {
+            if data.length % format.block_align as usize != 0 {
+                return reject(
+                    source,
+                    data.offset,
+                    format!(
+                        "WAV data length {} is not a multiple of block alignment {}",
+                        data.length, format.block_align
+                    ),
+                );
+            }
+            let fc = data.length / format.block_align as usize;
+            let raw = &bytes[data.offset..data.offset + data.length];
+            let decoded: Vec<i16> = raw.iter().map(|&b| decode_mulaw_sample(b)).collect();
+            (decoded, fc)
         }
-        samples
-    } else {
-        pcm_samples(
-            source,
-            bytes,
-            data.offset,
-            format.bytes_per_sample,
-            sample_count,
-        )?
+        WavEncoding::ImaAdpcm { samples_per_block } => {
+            let raw = &bytes[data.offset..data.offset + data.length];
+            decode_ima_adpcm(
+                raw,
+                usize::from(format.channels),
+                usize::from(format.block_align),
+                samples_per_block,
+            )
+        }
+        WavEncoding::Pcm => {
+            if data.length % format.block_align as usize != 0 {
+                return reject(
+                    source,
+                    data.offset,
+                    format!(
+                        "WAV data length {} is not a multiple of block alignment {}",
+                        data.length, format.block_align
+                    ),
+                );
+            }
+            let fc = data.length / format.block_align as usize;
+            let sample_count = fc * format.channels as usize;
+            let decoded = if format.bytes_per_sample == 3 {
+                let mut samples = Vec::with_capacity(sample_count);
+                for index in 0..sample_count {
+                    let mut reader = BinaryReader::with_source(bytes, source);
+                    reader.seek(data.offset + index * 3 + 1)?;
+                    samples.push(reader.i16()?);
+                }
+                samples
+            } else {
+                pcm_samples(
+                    source,
+                    bytes,
+                    data.offset,
+                    format.bytes_per_sample,
+                    sample_count,
+                )?
+            };
+            (decoded, fc)
+        }
     };
     if let Some(loop_start) = loop_start {
         if loop_start >= frame_count {
@@ -710,3 +946,73 @@ pub fn decode_quake_wav(bytes: &[u8], source: &str) -> Result<DecodedWav, Binary
 }
 
 // Legacy subset API retained for existing callers.
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+
+    fn build_wav(fmt_chunk: &[u8], data_chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        let riff_size =
+            (4 + 8 + fmt_chunk.len() + (fmt_chunk.len() & 1) + 8 + data_chunk.len()) as u32;
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&(fmt_chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(fmt_chunk);
+        if fmt_chunk.len() & 1 == 1 {
+            out.push(0);
+        }
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(data_chunk);
+        out
+    }
+
+    #[test]
+    fn decodes_mulaw_wav() {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&7u16.to_le_bytes()); // mu-law
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&22050u32.to_le_bytes());
+        fmt.extend_from_slice(&22050u32.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // block_align
+        fmt.extend_from_slice(&8u16.to_le_bytes()); // bits
+                                                    // 0xff -> 0 (silence), 0x80 -> +max, 0x00 -> -max
+        let data = [0xffu8, 0x80, 0x00, 0xfe];
+        let wav = build_wav(&fmt, &data);
+        let decoded = decode_wav(&wav).expect("mu-law WAV should decode");
+        assert_eq!(decoded.sample_rate(), 22050);
+        assert_eq!(decoded.channels(), 1);
+        assert_eq!(decoded.frame_count(), 4);
+        assert_eq!(decoded.samples()[0], 0);
+        assert!(decoded.samples()[1] > 30000);
+        assert!(decoded.samples()[2] < -30000);
+    }
+
+    #[test]
+    fn decodes_ima_adpcm_mono_wav() {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&17u16.to_le_bytes()); // IMA-ADPCM
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&22050u32.to_le_bytes());
+        fmt.extend_from_slice(&11025u32.to_le_bytes());
+        fmt.extend_from_slice(&8u16.to_le_bytes()); // block_align: 4-byte hdr + 4 data bytes = 9 samples
+        fmt.extend_from_slice(&4u16.to_le_bytes()); // 4-bit
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // cbSize
+        fmt.extend_from_slice(&9u16.to_le_bytes()); // samples_per_block
+        let mut block = Vec::new();
+        block.extend_from_slice(&1000i16.to_le_bytes()); // predictor
+        block.push(10); // step_index
+        block.push(0); // reserved
+        block.extend_from_slice(&[0x04, 0x84, 0x12, 0x00]); // 8 nibbles
+        let wav = build_wav(&fmt, &block);
+        let decoded = decode_wav(&wav).expect("IMA-ADPCM WAV should decode");
+        assert_eq!(decoded.sample_rate(), 22050);
+        assert_eq!(decoded.channels(), 1);
+        assert_eq!(decoded.frame_count(), 9);
+        assert_eq!(decoded.samples()[0], 1000);
+        assert_ne!(decoded.samples()[1], 1000);
+    }
+}

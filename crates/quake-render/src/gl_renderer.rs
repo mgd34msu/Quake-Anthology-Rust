@@ -879,7 +879,7 @@ impl<D: GlDevice + 'static> GlRenderer<D> {
                 crate::submissions::BatchPrimitive::Triangles => 1.0,
             };
             let atlas = match &batch.lighting {
-                BatchLighting::Vertex => None,
+                BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => None,
                 BatchLighting::Q2World { atlas, .. } => atlas.as_ref().map(|atlas| atlas.id),
                 BatchLighting::Q2ModelShadow { atlas, .. } => Some(atlas.id),
             };
@@ -1791,7 +1791,7 @@ impl<D: GlDevice> GlPreparedDraw<D> {
         inner.opened()?;
         check_phase_begin(self.phase, inner.active_arrays)?;
         let atlas = match &self.batch.lighting {
-            BatchLighting::Vertex => None,
+            BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => None,
             BatchLighting::Q2World { atlas, .. } => atlas.as_ref().map(|atlas| atlas.id),
             BatchLighting::Q2ModelShadow { atlas, .. } => Some(atlas.id),
         };

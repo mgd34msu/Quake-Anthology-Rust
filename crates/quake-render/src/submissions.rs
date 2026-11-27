@@ -177,6 +177,10 @@ pub enum Q2WorldPass {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BatchLighting {
     Vertex,
+    /// Post-texture vertex overbright scale (e.g. opt-in 2.0x GLQuake alias overbright).
+    VertexOverbright {
+        scale: f64,
+    },
     Q2World {
         pass: Q2WorldPass,
         atlas: Option<Rc<Q2ShadowAtlas>>,
@@ -865,6 +869,10 @@ fn same_atlas(a: &Option<Rc<Q2ShadowAtlas>>, b: &Option<Rc<Q2ShadowAtlas>>) -> b
 fn same_lighting(a: &BatchLighting, b: &BatchLighting) -> bool {
     match (a, b) {
         (BatchLighting::Vertex, BatchLighting::Vertex) => true,
+        (
+            BatchLighting::VertexOverbright { scale: scale_a },
+            BatchLighting::VertexOverbright { scale: scale_b },
+        ) => scale_a == scale_b,
         (
             BatchLighting::Q2World {
                 pass: pass_a,

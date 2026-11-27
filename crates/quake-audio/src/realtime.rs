@@ -275,6 +275,72 @@ impl AcousticEnvironment {
     }
 }
 
+/// Per-voice spatial attenuation and stereo panning curve so Q1, Q2, Q3, and custom voices
+/// mix simultaneously in the same audio buffer without any session-wide family lock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialVoiceProfile {
+    /// Distance within which sound stays at full volume (`0.0` Q1, `80.0` Q2/Q3).
+    pub full_volume_dist: f32,
+    /// Linear distance falloff multiplier (`0.001` Q1, `0.0005` Q2, `0.0008` Q3).
+    pub dist_mult: f32,
+    /// Linear distance falloff multiplier when `attenuation == 3.0` (`ATTN_STATIC`: `0.001` in Q2).
+    pub static_dist_mult: f32,
+    /// Stereo pan gain multiplier (`1.0` for Q1 `1.0 ± pan`, `0.5` for Q2/Q3 `0.5 * (1.0 ± pan)`).
+    pub stereo_pan_scale: f32,
+    /// Enable Doppler pitch shifting for moving voices (`false` Q1/Q2, `true` Q3).
+    pub doppler: bool,
+}
+
+impl SpatialVoiceProfile {
+    /// Quake 1 (`WinQuake/snd_dma.c:558-568`): `0u` full-volume, `0.001` falloff (`1000u`), `1.0 ± pan`.
+    pub const fn q1() -> Self {
+        Self {
+            full_volume_dist: 0.0,
+            dist_mult: 0.001,
+            static_dist_mult: 0.001,
+            stereo_pan_scale: 1.0,
+            doppler: false,
+        }
+    }
+
+    /// Quake 2 (`quake-2/client/snd_dma.c:660-715`): `80u` full-volume, `0.0005` (`0.001` at `attn=3`), `0.5 * (1.0 ± pan)`.
+    pub const fn q2() -> Self {
+        Self {
+            full_volume_dist: 80.0,
+            dist_mult: 0.0005,
+            static_dist_mult: 0.001,
+            stereo_pan_scale: 0.5,
+            doppler: false,
+        }
+    }
+
+    /// Quake III Arena (`quake-iii-arena/code/client/snd_dma.c:1005-1035`): `80u` full-volume, `0.0008` (`1330u`), `0.5 * (1.0 ± pan)`.
+    pub const fn q3() -> Self {
+        Self {
+            full_volume_dist: 80.0,
+            dist_mult: 0.0008,
+            static_dist_mult: 0.0008,
+            stereo_pan_scale: 0.5,
+            doppler: true,
+        }
+    }
+
+    /// Select the exact `qsrc` spatial profile for a [`crate::types::SoundFamily`].
+    pub const fn for_family(family: crate::types::SoundFamily) -> Self {
+        match family {
+            crate::types::SoundFamily::Q1 => Self::q1(),
+            crate::types::SoundFamily::Q2 => Self::q2(),
+            crate::types::SoundFamily::Q3 => Self::q3(),
+        }
+    }
+}
+
+impl Default for SpatialVoiceProfile {
+    fn default() -> Self {
+        Self::q1()
+    }
+}
+
 /// Shared immutable `f32` PCM clip backed directly by `Arc<[f32]>` so cloning and
 /// queuing clips across the SPSC command ring performs zero heap allocations.
 #[derive(Clone, Debug)]
@@ -283,6 +349,9 @@ pub struct SharedPcmClip {
     pub channels: u16,
     /// Normalized `[-1.0, 1.0]` samples (`len == frame_count * channels`).
     pub samples: Arc<[f32]>,
+    /// Optional WAV `cue`/`smpl` loop-start frame index so looped clips wrap seamlessly
+    /// to `loop_start` instead of restarting at frame `0`.
+    pub loop_start: Option<usize>,
 }
 
 impl SharedPcmClip {
@@ -292,6 +361,7 @@ impl SharedPcmClip {
             sample_rate: sample_rate.max(8000),
             channels: channels.clamp(1, 2),
             samples,
+            loop_start: None,
         }
     }
 
@@ -305,6 +375,18 @@ impl SharedPcmClip {
         let inv = 1.0f32 / 32768.0;
         let floats: Vec<f32> = samples.iter().map(|&s| s as f32 * inv).collect();
         Self::from_arc_f32(Arc::from(floats), sample_rate, channels)
+    }
+
+    /// Construct from a decoded [`crate::wav::PcmSound`], preserving `cue`/`smpl` `loop_start`.
+    pub fn from_pcm_sound(pcm: &crate::wav::PcmSound) -> Self {
+        Self::from_i16(pcm.sample_rate, pcm.channels, &pcm.samples).with_loop_start(pcm.loop_start)
+    }
+
+    /// Attach a WAV `cue`/`smpl` loop-start frame offset.
+    pub fn with_loop_start(mut self, loop_start: Option<usize>) -> Self {
+        let total = self.frame_count();
+        self.loop_start = loop_start.filter(|&ls| ls < total);
+        self
     }
 
     pub fn frame_count(&self) -> usize {
@@ -346,6 +428,29 @@ pub enum RealtimeAudioCommand {
         volume: f32,
         attenuation: f32,
         occlusion_lpf: f32,
+    },
+    /// Full actor-tracked voice command with explicit per-voice [`SpatialVoiceProfile`].
+    PlayProfiledVoice {
+        clip: SharedPcmClip,
+        actor_slot: Option<usize>,
+        channel: i32,
+        origin: Option<Vec3>,
+        volume: f32,
+        attenuation: f32,
+        occlusion_lpf: f32,
+        looping: bool,
+        profile: SpatialVoiceProfile,
+    },
+    /// Start or seamlessly refresh a looping voice with an explicit [`SpatialVoiceProfile`].
+    PlayProfiledLooping {
+        clip: SharedPcmClip,
+        actor_slot: Option<usize>,
+        channel: i32,
+        origin: Option<Vec3>,
+        volume: f32,
+        attenuation: f32,
+        occlusion_lpf: f32,
+        profile: SpatialVoiceProfile,
     },
     /// Stop looping voice(s) matching `(actor_slot, channel)` (or all loops on `actor_slot` if
     /// `channel == CHAN_REPLACE_ACTOR`).
@@ -399,6 +504,8 @@ struct ActiveVoice {
     origin: Option<Vec3>,
     volume: f32,
     attenuation: f32,
+    /// Per-voice spatial falloff & panning curve (Q1 / Q2 / Q3 / custom simultaneously).
+    profile: SpatialVoiceProfile,
     /// Target low-pass wall occlusion in `[0.0, 1.0]` (`0.0` = clear/open, `1.0` = heavily occluded).
     occlusion_lpf: f32,
     /// Smoothed per-sample occlusion value to prevent clicks when crossing wall edges.
@@ -792,6 +899,34 @@ impl RealtimeAudioMixer {
         occlusion_lpf: f32,
         looping: bool,
     ) {
+        self.play_voice_with_profile(
+            clip,
+            actor_slot,
+            channel,
+            origin,
+            volume,
+            attenuation,
+            occlusion_lpf,
+            looping,
+            SpatialVoiceProfile::default(),
+        );
+    }
+
+    /// Start a voice with an explicit per-voice [`SpatialVoiceProfile`] (so Q1, Q2, and Q3
+    /// voices mix simultaneously in the same buffer with exact `qsrc` curves).
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_voice_with_profile(
+        &mut self,
+        clip: SharedPcmClip,
+        actor_slot: Option<usize>,
+        channel: i32,
+        origin: Option<Vec3>,
+        volume: f32,
+        attenuation: f32,
+        occlusion_lpf: f32,
+        looping: bool,
+        profile: SpatialVoiceProfile,
+    ) {
         if clip.frame_count() == 0 {
             return;
         }
@@ -808,6 +943,7 @@ impl RealtimeAudioMixer {
             origin,
             volume: volume.clamp(0.0, 2.0),
             attenuation: attenuation.max(0.0),
+            profile,
             occlusion_lpf: occ,
             current_occlusion_lpf: occ,
             looping,
@@ -835,6 +971,31 @@ impl RealtimeAudioMixer {
         attenuation: f32,
         occlusion_lpf: f32,
     ) {
+        self.play_looping_with_profile(
+            clip,
+            actor_slot,
+            channel,
+            origin,
+            volume,
+            attenuation,
+            occlusion_lpf,
+            SpatialVoiceProfile::default(),
+        );
+    }
+
+    /// Start or seamlessly refresh a looping voice with an explicit [`SpatialVoiceProfile`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_looping_with_profile(
+        &mut self,
+        clip: SharedPcmClip,
+        actor_slot: Option<usize>,
+        channel: i32,
+        origin: Option<Vec3>,
+        volume: f32,
+        attenuation: f32,
+        occlusion_lpf: f32,
+        profile: SpatialVoiceProfile,
+    ) {
         if clip.frame_count() == 0 {
             return;
         }
@@ -850,10 +1011,13 @@ impl RealtimeAudioMixer {
             existing.origin = origin;
             existing.volume = vol;
             existing.attenuation = attn;
+            existing.profile = profile;
             existing.occlusion_lpf = occ;
             return;
         }
-        self.play_voice(clip, actor_slot, channel, origin, vol, attn, occ, true);
+        self.play_voice_with_profile(
+            clip, actor_slot, channel, origin, vol, attn, occ, true, profile,
+        );
     }
 
     /// Stop active looping voice(s) matching `(actor_slot, channel)` (or all looping voices on
@@ -1010,6 +1174,50 @@ impl RealtimeAudioMixer {
                     occlusion_lpf,
                 );
             }
+            RealtimeAudioCommand::PlayProfiledVoice {
+                clip,
+                actor_slot,
+                channel,
+                origin,
+                volume,
+                attenuation,
+                occlusion_lpf,
+                looping,
+                profile,
+            } => {
+                self.play_voice_with_profile(
+                    clip,
+                    actor_slot,
+                    channel,
+                    origin,
+                    volume,
+                    attenuation,
+                    occlusion_lpf,
+                    looping,
+                    profile,
+                );
+            }
+            RealtimeAudioCommand::PlayProfiledLooping {
+                clip,
+                actor_slot,
+                channel,
+                origin,
+                volume,
+                attenuation,
+                occlusion_lpf,
+                profile,
+            } => {
+                self.play_looping_with_profile(
+                    clip,
+                    actor_slot,
+                    channel,
+                    origin,
+                    volume,
+                    attenuation,
+                    occlusion_lpf,
+                    profile,
+                );
+            }
             RealtimeAudioCommand::StopLooping {
                 actor_slot,
                 channel,
@@ -1098,13 +1306,18 @@ impl RealtimeAudioMixer {
         if dist < 1.0 {
             return (base_gain, base_gain, 0, 0, 1.0);
         }
-        let dist_gain = if voice.attenuation > 0.0 {
-            let max_dist = 1000.0 / voice.attenuation;
-            (1.0 - dist / max_dist).clamp(0.0, 1.0)
+        let profile = voice.profile;
+        if voice.attenuation <= 0.0 {
+            // `ATTN_NONE` (0.0): audible at full unattenuated mono regardless of distance.
+            return (base_gain, base_gain, 0, 0, 1.0);
+        }
+        let eff_dist = (dist - profile.full_volume_dist).max(0.0);
+        let mult = if (voice.attenuation - 3.0).abs() < 1e-3 {
+            voice.attenuation * profile.static_dist_mult
         } else {
-            // `ATTN_NONE` (0.0): audible at full volume regardless of distance.
-            1.0
+            voice.attenuation * profile.dist_mult
         };
+        let dist_gain = (1.0 - eff_dist * mult).clamp(0.0, 1.0);
         if dist_gain <= 0.0001 {
             return (0.0, 0.0, 0, 0, 1.0);
         }
@@ -1122,8 +1335,8 @@ impl RealtimeAudioMixer {
         let gain = base_gain * dist_gain;
         let pan = right.clamp(-1.0, 1.0);
         if !hrtf_enabled {
-            let gl = gain * (1.0 - pan).clamp(0.0, 1.0);
-            let gr = gain * (1.0 + pan).clamp(0.0, 1.0);
+            let gl = gain * ((1.0 - pan) * profile.stereo_pan_scale).clamp(0.0, 1.0);
+            let gr = gain * ((1.0 + pan) * profile.stereo_pan_scale).clamp(0.0, 1.0);
             return (gl, gr, 0, 0, 1.0);
         }
 
@@ -1180,6 +1393,8 @@ impl RealtimeAudioMixer {
             let voice = &mut self.voices[i];
             let total = voice.clip.frame_count();
             let total_f = total as f32;
+            let loop_start = voice.clip.loop_start.filter(|&ls| ls < total).unwrap_or(0);
+            let loop_len = (total - loop_start) as f32;
             let ch = usize::from(voice.clip.channels);
             let samples = &voice.clip.samples;
             let preserve_stereo = ch == 2 && voice.origin.is_none() && delay_l == 0 && delay_r == 0;
@@ -1189,7 +1404,7 @@ impl RealtimeAudioMixer {
                 if voice.pos_frames >= total_f {
                     if voice.looping {
                         while voice.pos_frames >= total_f {
-                            voice.pos_frames -= total_f;
+                            voice.pos_frames -= loop_len;
                         }
                     } else {
                         finished = true;
@@ -1220,7 +1435,7 @@ impl RealtimeAudioMixer {
                 let next_idx = if idx + 1 < total {
                     idx + 1
                 } else if voice.looping {
-                    0
+                    loop_start
                 } else {
                     idx
                 };
@@ -1295,6 +1510,8 @@ impl RealtimeAudioMixer {
                 continue;
             }
             let total_f = total as f32;
+            let loop_start = clip.loop_start.filter(|&ls| ls < total).unwrap_or(0);
+            let loop_len = (total - loop_start) as f32;
             let ch = usize::from(clip.channels);
             let samples = &clip.samples;
 
@@ -1313,11 +1530,11 @@ impl RealtimeAudioMixer {
 
                 if ch_amb.pos_frames >= total_f {
                     while ch_amb.pos_frames >= total_f {
-                        ch_amb.pos_frames -= total_f;
+                        ch_amb.pos_frames -= loop_len;
                     }
                 }
                 let idx = (ch_amb.pos_frames as usize).min(total - 1);
-                let next_idx = if idx + 1 < total { idx + 1 } else { 0 };
+                let next_idx = if idx + 1 < total { idx + 1 } else { loop_start };
                 let frac = (ch_amb.pos_frames - (idx as f32)).clamp(0.0, 1.0);
                 let gain = ch_amb.current_level * master_volume;
                 if ch == 1 {
@@ -1915,5 +2132,141 @@ mod tests {
             tail_energy > 0,
             "stone hall reverb must produce audible tail"
         );
+    }
+
+    #[test]
+    fn simultaneous_q1_q2_q3_spatial_profiles_match_qsrc_curves() {
+        let mut mixer = RealtimeAudioMixer::new(48000);
+        mixer.set_master_volume(1.0);
+        mixer.set_spatial_mode(false, false);
+
+        // Constant DC clip of +1.0 for exact amplitude assertions.
+        let dc = SharedPcmClip::from_arc_f32(Arc::from(vec![1.0f32; 256]), 48000, 1);
+
+        // 1) At distance 1100u straight ahead (+X):
+        //    - Q1 (max 1000u): silent (0.0)
+        //    - Q3 (80 + 1/0.0008 = 1330u): audible (~(1 - 1020*0.0008)*0.5 = 0.092)
+        //    - Q2 (80 + 1/0.0005 = 2080u): louder (~(1 - 1020*0.0005)*0.5 = 0.245)
+        let ahead_1100 = Some(Vec3 {
+            x: 1100.0,
+            y: 0.0,
+            z: 0.0,
+        });
+        let measure = |profile: SpatialVoiceProfile,
+                       origin: Option<Vec3>,
+                       attn: f32|
+         -> (f32, f32) {
+            let mut m = RealtimeAudioMixer::new(48000);
+            m.set_master_volume(1.0);
+            m.set_spatial_mode(false, false);
+            m.play_voice_with_profile(dc.clone(), None, 0, origin, 1.0, attn, 0.0, false, profile);
+            let mut buf = vec![0.0f32; 16];
+            m.mix_f32_stereo(8, &mut buf);
+            (buf[0], buf[1])
+        };
+
+        let (q1_l, _) = measure(SpatialVoiceProfile::q1(), ahead_1100, 1.0);
+        let (q2_l, _) = measure(SpatialVoiceProfile::q2(), ahead_1100, 1.0);
+        let (q3_l, _) = measure(SpatialVoiceProfile::q3(), ahead_1100, 1.0);
+        assert!(q1_l.abs() < 1e-4, "Q1 must be silent at 1100u, got {q1_l}");
+        assert!(
+            (q3_l - 0.092).abs() < 0.01,
+            "Q3 at 1100u ahead should be ~0.092, got {q3_l}"
+        );
+        assert!(
+            (q2_l - 0.245).abs() < 0.01,
+            "Q2 at 1100u ahead should be ~0.245, got {q2_l}"
+        );
+
+        // 2) Q2 ATTN_STATIC (3.0) uses 0.001 multiplier (clips at 80 + 333.3 = 413.3u).
+        let (q2_static_near, _) = measure(
+            SpatialVoiceProfile::q2(),
+            Some(Vec3 {
+                x: 200.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            3.0,
+        );
+        let (q2_static_far, _) = measure(
+            SpatialVoiceProfile::q2(),
+            Some(Vec3 {
+                x: 450.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            3.0,
+        );
+        assert!(q2_static_near > 0.25);
+        assert!(q2_static_far.abs() < 1e-4);
+
+        // 3) All 3 profiles mix simultaneously in one mixer buffer without session lock.
+        mixer.apply_command(RealtimeAudioCommand::PlayProfiledVoice {
+            clip: dc.clone(),
+            actor_slot: Some(1),
+            channel: 1,
+            origin: ahead_1100,
+            volume: 1.0,
+            attenuation: 1.0,
+            occlusion_lpf: 0.0,
+            looping: false,
+            profile: SpatialVoiceProfile::q1(),
+        });
+        mixer.apply_command(RealtimeAudioCommand::PlayProfiledVoice {
+            clip: dc.clone(),
+            actor_slot: Some(2),
+            channel: 1,
+            origin: ahead_1100,
+            volume: 1.0,
+            attenuation: 1.0,
+            occlusion_lpf: 0.0,
+            looping: false,
+            profile: SpatialVoiceProfile::q2(),
+        });
+        mixer.apply_command(RealtimeAudioCommand::PlayProfiledVoice {
+            clip: dc,
+            actor_slot: Some(3),
+            channel: 1,
+            origin: ahead_1100,
+            volume: 1.0,
+            attenuation: 1.0,
+            occlusion_lpf: 0.0,
+            looping: false,
+            profile: SpatialVoiceProfile::q3(),
+        });
+        let mut mixed = vec![0.0f32; 16];
+        mixer.mix_f32_stereo(8, &mut mixed);
+        assert!(
+            (mixed[0] - (q2_l + q3_l)).abs() < 0.01,
+            "simultaneous mix should equal Q1(0)+Q2+Q3, got {}",
+            mixed[0]
+        );
+    }
+
+    #[test]
+    fn loop_start_wraps_to_cue_offset_instead_of_zero() {
+        let mut raw = vec![0.25f32; 16];
+        raw.extend(vec![0.75f32; 16]);
+        let clip = SharedPcmClip::from_arc_f32(Arc::from(raw), 48000, 1).with_loop_start(Some(16));
+        assert_eq!(clip.loop_start, Some(16));
+
+        let mut mixer = RealtimeAudioMixer::new(48000);
+        mixer.set_master_volume(1.0);
+        mixer.set_spatial_mode(false, false);
+        mixer.play_voice(clip, None, 0, None, 1.0, 0.0, 0.0, true);
+
+        let mut out = vec![0.0f32; 64 * 2];
+        mixer.mix_f32_stereo(64, &mut out);
+        // First 16 frames play intro (0.25).
+        assert!((out[0] - 0.25).abs() < 1e-4);
+        assert!((out[15 * 2] - 0.25).abs() < 1e-4);
+        // After frame 16, including after wrapping past frame 32, samples stay in loop body (0.75).
+        for f in 16..64 {
+            assert!(
+                (out[f * 2] - 0.75).abs() < 1e-4,
+                "frame {f} should be in loop body 0.75, got {}",
+                out[f * 2]
+            );
+        }
     }
 }

@@ -134,6 +134,7 @@ pub fn stage_fragment_shader() -> String {
             "    color = u_shade_scale > 0.0 ? modelShadow(texel) : texel * vertexColor;",
             "    color.rgb += texel.rgb * dynamicLights();",
             "  }",
+            "  else if (u_lighting_mode == 6) color = clamp(vec4(texel.rgb * vertexColor.rgb * u_shade_scale, texel.a * vertexColor.a), 0.0, 1.0);",
             "  if (secondaryMode != 0) {",
             "    vec4 second = texture2D(secondaryTexture, coordinates1);",
             "    if (secondaryMode == 1) color *= second;",
@@ -287,6 +288,7 @@ pub fn stage_uniforms(
     };
     let lighting_mode = match lighting {
         BatchLighting::Vertex => 0,
+        BatchLighting::VertexOverbright { .. } => 6,
         BatchLighting::Q2ModelShadow { .. } => 3,
         BatchLighting::Q2World { pass, .. } => match pass {
             Q2WorldPass::Lightmap => 1,
@@ -296,7 +298,7 @@ pub fn stage_uniforms(
         },
     };
     let light_count = match lighting {
-        BatchLighting::Vertex => 0,
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => 0,
         BatchLighting::Q2World { lights, .. } => lights.len(),
         BatchLighting::Q2ModelShadow { lights, .. } => lights.len(),
     };
@@ -335,9 +337,13 @@ pub fn stage_uniforms(
     let has_atlas = match lighting {
         BatchLighting::Q2World { atlas, .. } => atlas.is_some(),
         BatchLighting::Q2ModelShadow { .. } => true,
-        BatchLighting::Vertex => false,
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => false,
     };
     let shade_scale = match lighting {
+        BatchLighting::VertexOverbright { scale } => {
+            finite_uniforms(&[*scale])?;
+            Some(*scale)
+        }
         BatchLighting::Q2ModelShadow { shade_scale, .. } => {
             finite_uniforms(&[*shade_scale])?;
             Some(*shade_scale)
@@ -355,7 +361,7 @@ pub fn stage_uniforms(
     };
     let mut light_uniforms = Vec::new();
     match lighting {
-        BatchLighting::Vertex => {}
+        BatchLighting::Vertex | BatchLighting::VertexOverbright { .. } => {}
         BatchLighting::Q2World { lights, .. } => {
             for light in lights.clone().iter() {
                 let mut uniforms = derive_common(light, has_atlas)?;
@@ -767,6 +773,13 @@ impl StageProgram {
         self.set_integer(device, "u_lighting_mode", uniforms.lighting_mode)?;
         if matches!(lighting, BatchLighting::Vertex) {
             self.set_integer(device, "u_light_count", 0)?;
+            return Ok(());
+        }
+        if matches!(lighting, BatchLighting::VertexOverbright { .. }) {
+            self.set_integer(device, "u_light_count", 0)?;
+            if let Some(scale) = uniforms.shade_scale {
+                self.set_scalar(device, "u_shade_scale", scale as f32)?;
+            }
             return Ok(());
         }
         self.set_integer(device, "u_light_count", uniforms.light_count as i32)?;

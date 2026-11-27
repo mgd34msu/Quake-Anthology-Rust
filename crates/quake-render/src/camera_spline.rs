@@ -369,14 +369,10 @@ pub fn parse_camera(text: &str) -> Result<CameraDefinition, String> {
         }
     }
     cursor.expect("}")?;
-    if cursor.peek().is_some()
-        || camera.is_none()
-        || seconds <= 0.0
-        || time < 0.0
-        || [value, start, end]
-            .iter()
-            .any(|fov| *fov <= 0.0 || *fov >= 180.0)
-    {
+    let invalid_fov = value <= 0.0
+        || value >= 180.0
+        || (time > 0.0 && (start <= 0.0 || start >= 180.0 || end <= 0.0 || end >= 180.0));
+    if cursor.peek().is_some() || camera.is_none() || seconds <= 0.0 || time < 0.0 || invalid_fov {
         return Err("Invalid camera definition".to_string());
     }
     for event in &events {

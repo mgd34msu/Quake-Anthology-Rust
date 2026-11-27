@@ -24,6 +24,7 @@ pub mod cinematic_material;
 pub mod entities;
 pub mod gif;
 pub mod indexed;
+pub mod iqm;
 pub mod jpeg;
 pub mod jpeg_encoder;
 pub mod md2;

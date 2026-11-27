@@ -2105,3 +2105,693 @@ fn q3_flares_and_zero_alloc_gl_buffer_scratch() {
         );
     }
 }
+
+#[test]
+fn camera_spline_relaxes_fov_bounds_when_fov_time_is_zero() {
+    // Q3 `splines.h:707`: startFOV/endFOV may be 0 when fov time == 0.
+    let valid_text = r#"camera {
+        time 5
+        fov { fov 90 startfov 0 endfov 0 time 0 }
+        camera_fixed { pos ( 0 0 0 ) }
+    }"#;
+    let parsed = quake_render::camera_spline::parse_camera(valid_text)
+        .expect("fov_time == 0 must allow start/end FOV == 0");
+    assert_eq!(parsed.fov_value, 90.0);
+    assert_eq!(parsed.fov_time, 0.0);
+
+    // When fov_time > 0, invalid start/end FOV must still be rejected.
+    let invalid_text = r#"camera {
+        time 5
+        fov { fov 90 startfov 0 endfov 120 time 2 }
+        camera_fixed { pos ( 0 0 0 ) }
+    }"#;
+    assert!(
+        quake_render::camera_spline::parse_camera(invalid_text).is_err(),
+        "fov_time > 0 must validate startFOV/endFOV in (0, 180)"
+    );
+}
+
+#[test]
+fn surf_underwater_warps_vertices_and_disables_backface_cull() {
+    use quake_contracts::math::{Axis, Plane, Vec3};
+    use quake_render::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use quake_render::materials::legacy::{create_q1_material, LegacyMaterial, SurfaceLighting};
+    use quake_render::scene_world::{
+        warp_underwater_point, WorldScene, WorldSurface, WorldViewInput,
+    };
+    use quake_render::submissions::{
+        BatchTexturing, CullMode, RenderOperation, RendererImage, SceneOperation,
+    };
+    use quake_render::view::{perspective_projection, ClipKind, SceneCamera};
+    use quake_render::vmath::{Vec2f64, Vec3f64, Vec4f64};
+
+    let p0 = Vec3f64 {
+        x: 100.0,
+        y: 20.0,
+        z: 30.0,
+    };
+    let warped = warp_underwater_point(p0, 1.25);
+    assert!((warped.x - p0.x).abs() > 0.1 || (warped.y - p0.y).abs() > 0.1);
+    assert_eq!(warped.z, p0.z);
+
+    let white = Vec4f64 {
+        x: 255.0,
+        y: 255.0,
+        z: 255.0,
+        w: 255.0,
+    };
+    let n = Vec3f64 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    let geom = MaterialGeometry {
+        vertices: vec![
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 64.0,
+                    y: -32.0,
+                    z: 16.0,
+                },
+                normal: n,
+                tex_coord: Vec2f64::default(),
+                lightmap_coord: Vec2f64::default(),
+                color: white,
+            },
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 64.0,
+                    y: 32.0,
+                    z: 16.0,
+                },
+                normal: n,
+                tex_coord: Vec2f64::default(),
+                lightmap_coord: Vec2f64::default(),
+                color: white,
+            },
+            MaterialVertex {
+                position: Vec3f64 {
+                    x: 96.0,
+                    y: 0.0,
+                    z: 16.0,
+                },
+                normal: n,
+                tex_coord: Vec2f64::default(),
+                lightmap_coord: Vec2f64::default(),
+                color: white,
+            },
+        ],
+        indices: vec![0, 1, 2],
+    };
+    let mat = LegacyMaterial::Q1(create_q1_material(
+        "metal1",
+        RendererImage { ordinal: 1 },
+        SurfaceLighting::Unlit,
+        None,
+        Vec::new(),
+        Vec::new(),
+    ));
+    let surface = WorldSurface::legacy(
+        0,
+        "metal1",
+        Some(Plane {
+            normal: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            distance: 16.0,
+        }),
+        geom,
+        mat,
+        None,
+        None,
+    )
+    .with_underwater(true);
+
+    let world = WorldScene::new(vec![surface.clone()]);
+    // Camera is BELOW plane (z = 0 < 16), so backface plane-culling would discard if not underwater.
+    let mut input = WorldViewInput::new(
+        SceneCamera {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            axis: Axis {
+                forward: Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                left: Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                up: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
+            },
+            projection: perspective_projection(90.0, 90.0, 4096.0, Some(4.0)).expect("projection"),
+            clip: ClipKind::None,
+        },
+        vec![0],
+    );
+    input.time = 1.5;
+    let ops = world
+        .surface_operations(&surface, &input, None, None, 0, None)
+        .expect("underwater surface ops");
+    let mut found = false;
+    for op in ops {
+        if let SceneOperation::Group(group) = op {
+            for rop in group.operations {
+                if let RenderOperation::Draw { batches } = rop {
+                    for batch in batches {
+                        assert_eq!(batch.state.cull, CullMode::None);
+                        if let BatchTexturing::Single { vertices } = batch.texturing {
+                            assert_eq!(vertices.len(), 3);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        found,
+        "underwater surface must emit double-sided warped draw batch"
+    );
+}
+
+#[test]
+fn cpu_lighting_vertex_overbright_applies_post_texture_scale() {
+    use quake_contracts::math::{Vec3, Vec4};
+    use quake_render::cpu_lighting::{shade_q2_fragment, CpuLighting};
+    use quake_render::submissions::BatchLighting;
+    use quake_render::triangle_kernel::Sample;
+
+    let lighting = CpuLighting {
+        parameters: BatchLighting::VertexOverbright { scale: 2.0 },
+        depth: None,
+    };
+    let out = shade_q2_fragment(
+        &lighting,
+        Vec3::default(),
+        Vec3::default(),
+        Vec4 {
+            x: 0.6,
+            y: 0.4,
+            z: 0.2,
+            w: 1.0,
+        },
+        &Sample {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 1.0,
+        },
+    )
+    .expect("overbright shade");
+    assert!((out.r - 0.6).abs() < 1e-6);
+    assert!((out.g - 0.4).abs() < 1e-6);
+    assert!((out.b - 0.2).abs() < 1e-6);
+}
+
+#[test]
+fn mixed_era_models_prepare_simultaneously_with_doubleeyes_iqm_and_borrowed_md5() {
+    use quake_contracts::math::{Axis, Vec3, Vec4};
+    use quake_formats::iqm::{DecodedIqmModel, IqmJoint, IqmJointPose, IqmMesh};
+    use quake_formats::md5::{
+        Md5Joint, Md5Mesh, Md5Vertex, Md5Weight, ModelWeights, SkeletonJointPose,
+    };
+    use quake_formats::mdl::{
+        ModelVertex, Q1AliasFrame, Q1AliasFrameSet, Q1AliasModel, Q1TexCoord, Q1Triangle,
+    };
+    use quake_formats::q12_common::{BoundsF64, PackedAliasVertex, SyncType, TimedFrames};
+    use quake_formats::q3_model_text::ModelVector;
+    use quake_formats::quaternion::{Vec3f64 as FmtVec3, Vec4f64 as FmtVec4};
+    use quake_render::models_pose::EntityFlags;
+    use quake_render::models_prepare::{
+        prepare_scene_entity, DecodedModel, EntityPose, Md5DecodedBorrowed, Md5SkinSelection,
+        ModelPreparationContext, SceneEntity,
+    };
+    use quake_render::transform::ModelTransform;
+
+    let identity_axis = Axis {
+        forward: Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        left: Vec3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        },
+        up: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+    };
+    let identity_transform = ModelTransform {
+        origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        axis: identity_axis,
+        scale: Vec3 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        },
+    };
+    let packed_zero = PackedAliasVertex {
+        position: [0, 0, 0],
+        normal_index: 0,
+    };
+    let up = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+
+    // 1. Q1 `progs/eyes.mdl` with GLQuake `doubleeyes` (`z - 30.0`, `2.0x` scale).
+    let mdl = Q1AliasModel {
+        skin_width: 2,
+        skin_height: 2,
+        scale: Vec3 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        },
+        scale_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        bounding_radius: 16.0,
+        eye_position: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        sync: SyncType::Synchronized,
+        flags: 0,
+        size: 1.0,
+        bounds: BoundsF64 {
+            min: FmtVec3 {
+                x: -10.0,
+                y: -10.0,
+                z: -10.0,
+            },
+            max: FmtVec3 {
+                x: 10.0,
+                y: 10.0,
+                z: 10.0,
+            },
+        },
+        skins: vec![TimedFrames::Single {
+            frame: vec![1, 2, 3, 4],
+        }],
+        texture_coordinates: vec![
+            Q1TexCoord {
+                on_seam: false,
+                s: 0,
+                t: 0,
+            },
+            Q1TexCoord {
+                on_seam: false,
+                s: 1,
+                t: 0,
+            },
+            Q1TexCoord {
+                on_seam: false,
+                s: 0,
+                t: 1,
+            },
+        ],
+        triangles: vec![Q1Triangle {
+            front: true,
+            vertices: [0, 1, 2],
+        }],
+        frames: vec![Q1AliasFrameSet::Single {
+            frame: Q1AliasFrame {
+                name: "idle".to_string(),
+                bounds: BoundsF64 {
+                    min: FmtVec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    max: FmtVec3 {
+                        x: 10.0,
+                        y: 10.0,
+                        z: 10.0,
+                    },
+                },
+                origin: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                vertices: vec![
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        normal: up,
+                    },
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 10.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        normal: up,
+                    },
+                    ModelVertex {
+                        position: Vec3 {
+                            x: 0.0,
+                            y: 10.0,
+                            z: 5.0,
+                        },
+                        normal: up,
+                    },
+                ],
+                compressed_bounds: [packed_zero, packed_zero],
+                compressed_vertices: vec![packed_zero; 3],
+            },
+        }],
+    };
+    let eyes_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "progs/eyes.mdl".to_string(),
+        model: DecodedModel::Q1Mdl {
+            model: &mdl,
+            replacement: None,
+        },
+        transform: identity_transform.clone(),
+        previous_origin: identity_transform.origin,
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q1 { bits: 0 },
+        lighting_origin: identity_transform.origin,
+        attachments: Vec::new(),
+    };
+    let ctx = ModelPreparationContext {
+        no_cull: true,
+        ..ModelPreparationContext::default()
+    };
+    let eyes_doubled = prepare_scene_entity(&eyes_entity, &ctx).expect("eyes doubled");
+    assert_eq!(eyes_doubled.surfaces.len(), 1);
+    assert!((eyes_doubled.surfaces[0].geometry.vertices[0].position.z - 70.0).abs() < 1e-4);
+    assert!((eyes_doubled.surfaces[0].geometry.vertices[1].position.x - 20.0).abs() < 1e-4);
+    assert!((eyes_doubled.surfaces[0].geometry.vertices[2].position.z - 80.0).abs() < 1e-4);
+
+    let mut ctx_no_double = ctx.clone();
+    ctx_no_double.options.double_eyes = Some(false);
+    let eyes_normal = prepare_scene_entity(&eyes_entity, &ctx_no_double).expect("eyes normal");
+    assert!((eyes_normal.surfaces[0].geometry.vertices[0].position.z - 100.0).abs() < 1e-4);
+    assert!((eyes_normal.surfaces[0].geometry.vertices[1].position.x - 10.0).abs() < 1e-4);
+    assert!((eyes_normal.surfaces[0].geometry.vertices[2].position.z - 105.0).abs() < 1e-4);
+
+    // 2. Borrowed MD5 (`Md5DecodedBorrowed`) zero-clone slice in the same frame.
+    let md5_joints = vec![Md5Joint {
+        name: "root".to_string(),
+        parent: -1,
+        scale_positions: false,
+    }];
+    let md5_frames = vec![vec![SkeletonJointPose {
+        position: FmtVec3 {
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        orientation: FmtVec4 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        scale: 1.0,
+    }]];
+    let md5_normal = FmtVec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    let md5_meshes = vec![Md5Mesh {
+        shader: "models/test/skin".to_string(),
+        vertices: vec![
+            Md5Vertex {
+                tex_coord: ModelVector {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                weights: ModelWeights { first: 0, count: 1 },
+                normal: md5_normal,
+            },
+            Md5Vertex {
+                tex_coord: ModelVector {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                weights: ModelWeights { first: 1, count: 1 },
+                normal: md5_normal,
+            },
+            Md5Vertex {
+                tex_coord: ModelVector {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                weights: ModelWeights { first: 2, count: 1 },
+                normal: md5_normal,
+            },
+        ],
+        indices: vec![0, 1, 2],
+        weights: vec![
+            Md5Weight {
+                joint: 0,
+                bias: 1.0,
+                position: FmtVec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            },
+            Md5Weight {
+                joint: 0,
+                bias: 1.0,
+                position: FmtVec3 {
+                    x: 4.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            },
+            Md5Weight {
+                joint: 0,
+                bias: 1.0,
+                position: FmtVec3 {
+                    x: 0.0,
+                    y: 4.0,
+                    z: 0.0,
+                },
+            },
+        ],
+    }];
+    let md5_borrowed = Md5DecodedBorrowed::borrowed(
+        &md5_joints,
+        24,
+        &md5_frames,
+        &md5_meshes,
+        Md5SkinSelection::MeshShaders,
+    );
+    let md5_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "models/test/actor.md5mesh".to_string(),
+        model: DecodedModel::Md5Borrowed(&md5_borrowed),
+        transform: identity_transform.clone(),
+        previous_origin: identity_transform.origin,
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q2 { bits: 0 },
+        lighting_origin: identity_transform.origin,
+        attachments: Vec::new(),
+    };
+    let prepared_md5 = prepare_scene_entity(&md5_entity, &ctx).expect("borrowed md5");
+    assert_eq!(prepared_md5.surfaces.len(), 1);
+    assert!(
+        (prepared_md5.surfaces[0].local_geometry.vertices[0]
+            .position
+            .x
+            - 5.0)
+            .abs()
+            < 1e-4
+    );
+
+    // 3. IQM skeletal model in the same frame.
+    let ident_m34 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let iqm = DecodedIqmModel {
+        source: "models/player/hero.iqm".to_string(),
+        version: 2,
+        flags: 0,
+        meshes: vec![IqmMesh {
+            name: "body".to_string(),
+            material: "models/player/hero_skin".to_string(),
+            first_vertex: 0,
+            num_vertexes: 3,
+            first_triangle: 0,
+            num_triangles: 1,
+        }],
+        positions: vec![
+            FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            FmtVec3 {
+                x: 8.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            FmtVec3 {
+                x: 0.0,
+                y: 8.0,
+                z: 0.0,
+            },
+        ],
+        tex_coords: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        normals: vec![
+            FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0
+            };
+            3
+        ],
+        tangents: Vec::new(),
+        blend_indexes: vec![[0, 0, 0, 0]; 3],
+        blend_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+        colors: Vec::new(),
+        triangles: vec![[0, 1, 2]],
+        joints: vec![IqmJoint {
+            name: "root".to_string(),
+            parent: -1,
+            translate: FmtVec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            rotate: FmtVec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            scale: FmtVec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+            bind_matrix: ident_m34,
+            inverse_bind_matrix: ident_m34,
+        }],
+        frame_poses: vec![vec![IqmJointPose {
+            translate: FmtVec3 {
+                x: 0.0,
+                y: 12.0,
+                z: 0.0,
+            },
+            rotate: FmtVec4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            scale: FmtVec3 {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+        }]],
+        animations: Vec::new(),
+        bounds: Vec::new(),
+        comment: String::new(),
+    };
+    let iqm_entity = SceneEntity {
+        opacity: 1.0,
+        actor_slot: None,
+        resource_id: "models/player/hero.iqm".to_string(),
+        model: DecodedModel::Iqm(&iqm),
+        transform: identity_transform,
+        previous_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        pose: EntityPose::Frame {
+            frame: 0,
+            previous_frame: 0,
+            back_lerp: 0.0,
+        },
+        skin: 0,
+        color: Vec4 {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            w: 1.0,
+        },
+        shader_time: 0.0,
+        flags: EntityFlags::Q3 { bits: 0 },
+        lighting_origin: Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 100.0,
+        },
+        attachments: Vec::new(),
+    };
+    let prepared_iqm = prepare_scene_entity(&iqm_entity, &ctx).expect("iqm");
+    assert_eq!(prepared_iqm.surfaces.len(), 1);
+    assert!(
+        (prepared_iqm.surfaces[0].local_geometry.vertices[0]
+            .position
+            .y
+            - 12.0)
+            .abs()
+            < 1e-4
+    );
+}
