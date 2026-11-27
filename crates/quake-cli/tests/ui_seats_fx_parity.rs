@@ -82,6 +82,56 @@ fn canonical_expansion_supply_and_console_catalog_parity() {
         normalize_canonical_supply_id("q3:ammo/belt"),
         "q3:ammo/chaingun"
     );
+    // Exact canonical IDs from `quake-anthology-ts` `expansion-supply.ts` / `expansion-source-supply.ts`:
+    let mg3 = expansion_supply_for("q1-mg3").expect("q1-mg3 supply");
+    assert_eq!(
+        mg3.weapons,
+        &["q1:weapon/mg3:laser", "q1:weapon/mg3:mjolnir"]
+    );
+    let xatrix = expansion_supply_for("q2-xatrix").expect("q2-xatrix supply");
+    assert_eq!(xatrix.weapons, &["q2:weapon_boomer", "q2:weapon_phalanx"]);
+    assert_eq!(xatrix.ammo, &["q2:ammo_magslug", "q2:ammo_trap"]);
+    let q2_rogue = expansion_supply_for("q2-rogue").expect("q2-rogue supply");
+    assert_eq!(
+        q2_rogue.weapons,
+        &[
+            "q2:weapon_chainfist",
+            "q2:weapon_etf_rifle",
+            "q2:weapon_proxlauncher",
+            "q2:weapon_plasmabeam",
+            "q2:weapon_disintegrator",
+        ]
+    );
+    assert_eq!(
+        q2_rogue.ammo,
+        &[
+            "q2:ammo_flechettes",
+            "q2:ammo_prox",
+            "q2:ammo_tesla",
+            "q2:ammo_disruptor",
+        ]
+    );
+    let ta = expansion_supply_for("q3-missionpack").expect("q3-missionpack supply");
+    assert_eq!(
+        ta.weapons,
+        &[
+            "q3:weapon/nailgun",
+            "q3:weapon/proxlauncher",
+            "q3:weapon/chaingun"
+        ]
+    );
+    assert_eq!(
+        normalize_canonical_supply_id("weapon_boomer"),
+        "q2:weapon_boomer"
+    );
+    assert_eq!(
+        normalize_canonical_supply_id("weapon_etf_rifle"),
+        "q2:weapon_etf_rifle"
+    );
+    assert_eq!(
+        normalize_canonical_supply_id("weapon_nailgun"),
+        "q3:weapon/nailgun"
+    );
 
     // All 24 CONSOLE_CATALOG entries exist and all cvars register cleanly.
     assert_eq!(CONSOLE_CATALOG.len(), 24);
@@ -319,7 +369,7 @@ fn q1_hipnotic_rogue_sbar_finale_intermission_and_centerprint() {
     assert!(rog.iter().any(|i| i.pic_name == "r_shield1" && i.x == 288));
     assert!(rog.iter().any(|i| i.pic_name == "r_agrav1" && i.x == 304));
 
-    // Exact episode finale texts & 10 chars/sec SCR_DrawFinale progression
+    // Exact verbatim episode finale texts from `../qsrc` & 10 chars/sec SCR_DrawFinale progression
     for stem in [
         "e1m7", "e2m6", "e3m6", "e4m7", "end", "hip1m4", "hip2m5", "hipend", "r1m7", "r2m8",
     ] {
@@ -329,7 +379,22 @@ fn q1_hipnotic_rogue_sbar_finale_intermission_and_centerprint() {
     }
     assert!(q1_finale_text("e4m7", 0x0F)
         .unwrap()
-        .contains("all four Runes"));
+        .starts_with("Now, you have all four Runes."));
+    assert!(q1_finale_text("hip1m4", 0)
+        .unwrap()
+        .contains("gigantic teleporter to overload"));
+    assert!(q1_finale_text("hip2m5", 0)
+        .unwrap()
+        .contains("Mortum's\nKeep."));
+    assert!(q1_finale_text("hipend", 0)
+        .unwrap()
+        .starts_with("After the last echoes of Armagon's"));
+    assert!(q1_finale_text("r1m7", 0)
+        .unwrap()
+        .starts_with("Victory! The Overlord's mangled"));
+    assert!(q1_finale_text("r2m8", 0)
+        .unwrap()
+        .contains("The Dissolution of Eternity."));
 
     // 2.0s intermission lockout
     assert!((Q1_INTERMISSION_LOCKOUT_SECS - 2.0).abs() < 1e-6);
@@ -508,7 +573,7 @@ fn death_cameras_viewmodels_pickups_dlights_explosions_and_audio() {
     let qwd = death_camera_spec(GameEditionFamily::Q1, true);
     assert_eq!(
         (qwd.view_height, qwd.roll_deg, qwd.pitch_deg),
-        (-16.0, 80.0, 0.0)
+        (-8.0, 80.0, 0.0)
     );
 
     let q2d = death_camera_spec(GameEditionFamily::Q2, false);
@@ -595,11 +660,15 @@ fn death_cameras_viewmodels_pickups_dlights_explosions_and_audio() {
     assert!(underwater_muffle_active(0, true));
     assert_eq!(
         underwater_loop_sound(GameEditionFamily::Q1),
-        "misc/watr_un.wav"
+        "ambience/water1.wav"
     );
     assert_eq!(
         underwater_loop_sound(GameEditionFamily::Q2),
-        "world/underwater.wav"
+        "player/watr_un.wav"
+    );
+    assert_eq!(
+        underwater_loop_sound(GameEditionFamily::Q3),
+        "sound/player/underwater.wav"
     );
 
     let mut amb = [0.0f32; 4];

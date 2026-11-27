@@ -77,7 +77,7 @@ pub const EXPANSION_SUPPLY: &[ExpansionSupplyEntry] = &[
     ExpansionSupplyEntry {
         product_id: "q1-mg3",
         family: "q1",
-        weapons: &[],
+        weapons: &["q1:weapon/mg3:laser", "q1:weapon/mg3:mjolnir"],
         ammo: &[],
         powerups: &[],
         items: &["q1:item/mg3:horde-coin"],
@@ -85,26 +85,26 @@ pub const EXPANSION_SUPPLY: &[ExpansionSupplyEntry] = &[
     ExpansionSupplyEntry {
         product_id: "q2-xatrix",
         family: "q2",
-        weapons: &["q2:weapon/xatrix:ionripper", "q2:weapon/xatrix:phalanx"],
-        ammo: &["q2:ammo/xatrix:magslug", "q2:ammo/xatrix:trap"],
+        weapons: &["q2:weapon_boomer", "q2:weapon_phalanx"],
+        ammo: &["q2:ammo_magslug", "q2:ammo_trap"],
         powerups: &["q2:powerup/xatrix:quadfire"],
-        items: &["q2:item/xatrix:trap"],
+        items: &["q2:ammo_trap"],
     },
     ExpansionSupplyEntry {
         product_id: "q2-rogue",
         family: "q2",
         weapons: &[
-            "q2:weapon/rogue:etf-rifle",
-            "q2:weapon/rogue:prox-launcher",
-            "q2:weapon/rogue:plasma-beam",
-            "q2:weapon/rogue:chainfist",
-            "q2:weapon/rogue:disruptor",
+            "q2:weapon_chainfist",
+            "q2:weapon_etf_rifle",
+            "q2:weapon_proxlauncher",
+            "q2:weapon_plasmabeam",
+            "q2:weapon_disintegrator",
         ],
         ammo: &[
-            "q2:ammo/rogue:flechettes",
-            "q2:ammo/rogue:prox",
-            "q2:ammo/rogue:rounds",
-            "q2:ammo/rogue:tesla",
+            "q2:ammo_flechettes",
+            "q2:ammo_prox",
+            "q2:ammo_tesla",
+            "q2:ammo_disruptor",
         ],
         powerups: &[
             "q2:powerup/rogue:double",
@@ -114,7 +114,7 @@ pub const EXPANSION_SUPPLY: &[ExpansionSupplyEntry] = &[
             "q2:powerup/rogue:defender-sphere",
         ],
         items: &[
-            "q2:item/rogue:tesla",
+            "q2:ammo_tesla",
             "q2:item/rogue:doppleganger",
             "q2:item/rogue:compass",
         ],
@@ -139,9 +139,9 @@ pub const EXPANSION_SUPPLY: &[ExpansionSupplyEntry] = &[
         product_id: "q3-missionpack",
         family: "q3",
         weapons: &[
-            "q3:weapon/missionpack:nailgun",
-            "q3:weapon/missionpack:proxlauncher",
-            "q3:weapon/missionpack:chaingun",
+            "q3:weapon/nailgun",
+            "q3:weapon/proxlauncher",
+            "q3:weapon/chaingun",
         ],
         ammo: &[
             "q3:ammo/nailgun",
@@ -201,39 +201,41 @@ pub const EXPANSION_SOURCE_SUPPLY: &[ExpansionSourceSupplyEntry] = &[
     ExpansionSourceSupplyEntry {
         source_id: "mg3",
         product_id: "q1-mg3",
-        canonical_ids: &["q1:item/mg3:horde-coin"],
+        canonical_ids: &[
+            "q1:weapon/mg3:laser",
+            "q1:weapon/mg3:mjolnir",
+            "q1:item/mg3:horde-coin",
+        ],
     },
     ExpansionSourceSupplyEntry {
         source_id: "xatrix",
         product_id: "q2-xatrix",
         canonical_ids: &[
-            "q2:weapon/xatrix:ionripper",
-            "q2:weapon/xatrix:phalanx",
-            "q2:ammo/xatrix:magslug",
-            "q2:ammo/xatrix:trap",
+            "q2:weapon_boomer",
+            "q2:weapon_phalanx",
+            "q2:ammo_magslug",
+            "q2:ammo_trap",
             "q2:powerup/xatrix:quadfire",
-            "q2:item/xatrix:trap",
         ],
     },
     ExpansionSourceSupplyEntry {
         source_id: "q2-rogue",
         product_id: "q2-rogue",
         canonical_ids: &[
-            "q2:weapon/rogue:etf-rifle",
-            "q2:weapon/rogue:prox-launcher",
-            "q2:weapon/rogue:plasma-beam",
-            "q2:weapon/rogue:chainfist",
-            "q2:weapon/rogue:disruptor",
-            "q2:ammo/rogue:flechettes",
-            "q2:ammo/rogue:prox",
-            "q2:ammo/rogue:rounds",
-            "q2:ammo/rogue:tesla",
+            "q2:weapon_chainfist",
+            "q2:weapon_etf_rifle",
+            "q2:weapon_proxlauncher",
+            "q2:weapon_plasmabeam",
+            "q2:weapon_disintegrator",
+            "q2:ammo_flechettes",
+            "q2:ammo_prox",
+            "q2:ammo_tesla",
+            "q2:ammo_disruptor",
             "q2:powerup/rogue:double",
             "q2:powerup/rogue:ir-goggles",
             "q2:powerup/rogue:vengeance-sphere",
             "q2:powerup/rogue:hunter-sphere",
             "q2:powerup/rogue:defender-sphere",
-            "q2:item/rogue:tesla",
             "q2:item/rogue:doppleganger",
             "q2:item/rogue:compass",
         ],
@@ -252,9 +254,9 @@ pub const EXPANSION_SOURCE_SUPPLY: &[ExpansionSourceSupplyEntry] = &[
         source_id: "missionpack",
         product_id: "q3-missionpack",
         canonical_ids: &[
-            "q3:weapon/missionpack:nailgun",
-            "q3:weapon/missionpack:proxlauncher",
-            "q3:weapon/missionpack:chaingun",
+            "q3:weapon/nailgun",
+            "q3:weapon/proxlauncher",
+            "q3:weapon/chaingun",
             "q3:ammo/nailgun",
             "q3:ammo/proxlauncher",
             "q3:ammo/chaingun",
@@ -317,33 +319,47 @@ pub fn normalize_canonical_supply_id(raw: &str) -> String {
             "q1:powerup/rogue:power-shield".to_string()
         }
         "q1:powerup/rogue:belt" | "item_power_belt" => "q1:powerup/rogue:anti-grav".to_string(),
-        // Q2 Xatrix aliases
-        "weapon_boomer" | "xatrix:weapon/ionripper" => "q2:weapon/xatrix:ionripper".to_string(),
-        "weapon_phalanx" | "xatrix:weapon/phalanx" => "q2:weapon/xatrix:phalanx".to_string(),
-        "ammo_magslug" | "xatrix:ammo/magslug" => "q2:ammo/xatrix:magslug".to_string(),
-        "ammo_trap" | "xatrix:ammo/trap" => "q2:ammo/xatrix:trap".to_string(),
+        // Q2 Xatrix aliases -> canonical `quake-anthology-ts` `q2:*` IDs
+        "weapon_boomer" | "xatrix:weapon/ionripper" | "q2:weapon/xatrix:ionripper" => {
+            "q2:weapon_boomer".to_string()
+        }
+        "weapon_phalanx" | "xatrix:weapon/phalanx" | "q2:weapon/xatrix:phalanx" => {
+            "q2:weapon_phalanx".to_string()
+        }
+        "ammo_magslug" | "xatrix:ammo/magslug" | "q2:ammo/xatrix:magslug" => {
+            "q2:ammo_magslug".to_string()
+        }
+        "ammo_trap" | "xatrix:ammo/trap" | "q2:ammo/xatrix:trap" | "q2:item/xatrix:trap" => {
+            "q2:ammo_trap".to_string()
+        }
         "item_quadfire" | "xatrix:powerup/quadfire" => "q2:powerup/xatrix:quadfire".to_string(),
-        // Q2 Rogue aliases
-        "weapon_etf_rifle" | "q2:weapon/rogue:etf_rifle" => "q2:weapon/rogue:etf-rifle".to_string(),
-        "weapon_proxlauncher" | "q2:weapon/rogue:prox_launcher" => {
-            "q2:weapon/rogue:prox-launcher".to_string()
+        // Q2 Rogue aliases -> canonical `quake-anthology-ts` `q2:*` IDs
+        "weapon_etf_rifle" | "q2:weapon/rogue:etf_rifle" | "q2:weapon/rogue:etf-rifle" => {
+            "q2:weapon_etf_rifle".to_string()
         }
-        "weapon_plasmabeam" | "q2:weapon/rogue:plasma_beam" => {
-            "q2:weapon/rogue:plasma-beam".to_string()
+        "weapon_proxlauncher"
+        | "q2:weapon/rogue:prox_launcher"
+        | "q2:weapon/rogue:prox-launcher" => "q2:weapon_proxlauncher".to_string(),
+        "weapon_plasmabeam" | "q2:weapon/rogue:plasma_beam" | "q2:weapon/rogue:plasma-beam" => {
+            "q2:weapon_plasmabeam".to_string()
         }
-        "weapon_chainfist" => "q2:weapon/rogue:chainfist".to_string(),
-        "weapon_disintegrator" => "q2:weapon/rogue:disruptor".to_string(),
-        "ammo_flechettes" => "q2:ammo/rogue:flechettes".to_string(),
-        "ammo_prox" => "q2:ammo/rogue:prox".to_string(),
-        "ammo_nuke" | "ammo_disruptor" => "q2:ammo/rogue:rounds".to_string(),
-        "ammo_tesla" => "q2:ammo/rogue:tesla".to_string(),
+        "weapon_chainfist" | "q2:weapon/rogue:chainfist" => "q2:weapon_chainfist".to_string(),
+        "weapon_disintegrator" | "q2:weapon/rogue:disruptor" => {
+            "q2:weapon_disintegrator".to_string()
+        }
+        "ammo_flechettes" | "q2:ammo/rogue:flechettes" => "q2:ammo_flechettes".to_string(),
+        "ammo_prox" | "q2:ammo/rogue:prox" => "q2:ammo_prox".to_string(),
+        "ammo_nuke" | "ammo_disruptor" | "q2:ammo/rogue:rounds" | "q2:ammo/rogue:disruptor" => {
+            "q2:ammo_disruptor".to_string()
+        }
+        "ammo_tesla" | "q2:ammo/rogue:tesla" | "q2:item/rogue:tesla" => "q2:ammo_tesla".to_string(),
         "item_double" => "q2:powerup/rogue:double".to_string(),
         "item_ir_goggles" => "q2:powerup/rogue:ir-goggles".to_string(),
         "item_sphere_vengeance" => "q2:powerup/rogue:vengeance-sphere".to_string(),
         "item_sphere_hunter" => "q2:powerup/rogue:hunter-sphere".to_string(),
         "item_sphere_defender" => "q2:powerup/rogue:defender-sphere".to_string(),
         "item_doppleganger" => "q2:item/rogue:doppleganger".to_string(),
-        // Q3 Team Arena aliases
+        // Q3 Team Arena aliases -> canonical `quake-anthology-ts` `q3:weapon/*` & `q3:ammo/*` IDs
         "q3:ammo/nails" | "ammo_nails" | "q3:ammo/missionpack:nailgun" => {
             "q3:ammo/nailgun".to_string()
         }
@@ -353,11 +369,15 @@ pub fn normalize_canonical_supply_id(raw: &str) -> String {
         "q3:ammo/belt" | "ammo_belt" | "q3:ammo/missionpack:chaingun" => {
             "q3:ammo/chaingun".to_string()
         }
-        "weapon_nailgun" | "q3:weapon/ta:nailgun" => "q3:weapon/missionpack:nailgun".to_string(),
-        "weapon_prox_launcher" | "q3:weapon/ta:proxlauncher" => {
-            "q3:weapon/missionpack:proxlauncher".to_string()
+        "weapon_nailgun" | "q3:weapon/ta:nailgun" | "q3:weapon/missionpack:nailgun" => {
+            "q3:weapon/nailgun".to_string()
         }
-        "weapon_chaingun" | "q3:weapon/ta:chaingun" => "q3:weapon/missionpack:chaingun".to_string(),
+        "weapon_prox_launcher"
+        | "q3:weapon/ta:proxlauncher"
+        | "q3:weapon/missionpack:proxlauncher" => "q3:weapon/proxlauncher".to_string(),
+        "weapon_chaingun" | "q3:weapon/ta:chaingun" | "q3:weapon/missionpack:chaingun" => {
+            "q3:weapon/chaingun".to_string()
+        }
         "item_scout" | "q3:powerup/ta:scout" => "q3:powerup/missionpack:scout".to_string(),
         "item_guard" | "q3:powerup/ta:guard" => "q3:powerup/missionpack:guard".to_string(),
         "item_doubler" | "q3:powerup/ta:doubler" => "q3:powerup/missionpack:doubler".to_string(),

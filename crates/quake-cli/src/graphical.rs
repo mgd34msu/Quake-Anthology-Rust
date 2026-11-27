@@ -7232,7 +7232,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         );
                         audio.set_leaf_ambient_levels(lvl.q1_leaf_ambient_current);
                     }
-                    // Continuous underwater loop while eye is submerged (`misc/watr_un.wav` / `world/underwater.wav`)
+                    // Continuous underwater loop while eye is submerged (`ambience/water1.wav` / `player/watr_un.wav` / `sound/player/underwater.wav`)
                     if eye_submerged {
                         lvl.underwater_loop_timer -= frame_dt;
                         if lvl.underwater_loop_timer <= 0.0 {

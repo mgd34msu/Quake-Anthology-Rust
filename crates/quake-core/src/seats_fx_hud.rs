@@ -433,22 +433,23 @@ pub fn centerprint_is_instant(is_rerelease: bool) -> bool {
     !is_rerelease
 }
 
-/// Authentic `SCR_DrawFinale` episode finale texts from `progs106/client.qc`, `oldone.qc`,
-/// `quakec_hipnotic/client.qc`, and `quakec_rogue/client.qc`.
+/// Authentic verbatim `SCR_DrawFinale` episode finale texts from `quake/progs106/client.qc`,
+/// `quake/progs106/oldone.qc`, `quake/Mission Packs/quake-mp1/CLIENT.QC`,
+/// `quake/Mission Packs/quake-mp2/CLIENT.QC`, and `quake/Mission Packs/quake-mp2/ENDING.QC`.
 pub fn q1_finale_text(map_stem: &str, sigils: u32) -> Option<&'static str> {
     let lower = map_stem.to_ascii_lowercase();
     match lower.as_str() {
         "e1m7" => Some(
             "As the corpse of the monstrous entity\n\
              Chthon sinks back into the lava whence\n\
-             it came, you grip the Rune of Earth\n\
+             it rose, you grip the Rune of Earth\n\
              Magic tightly. Now that you have\n\
              conquered the Dimension of the Doomed,\n\
              realm of Earth Magic, you are ready to\n\
-             complete your task in the other three\n\
-             haunted lands of Quake. Or are you? If\n\
-             you don't register your copy of Quake,\n\
-             you'll never know what awaits you!",
+             complete your task. A Rune of magic\n\
+             power lies at the end of each haunted\n\
+             land of Quake. Go forth, seek the\n\
+             totality of the four Runes!",
         ),
         "e2m6" => Some(
             "The Rune of Black Magic throbs evilly in\n\
@@ -481,11 +482,17 @@ pub fn q1_finale_text(map_stem: &str, sigils: u32) -> Option<&'static str> {
         "e4m7" => {
             if (sigils & 0x0F) == 0x0F {
                 Some(
-                    "Suddenly, all four Runes rage into life\n\
-                     in a blinding flash of light! You feel\n\
-                     the dark barrier around the central\n\
-                     cathedral shatter. The way to\n\
-                     Shub-Niggurath's Pit is now open!",
+                    "Now, you have all four Runes. You sense\n\
+                     tremendous invisible forces moving to\n\
+                     unseal ancient barriers. Shub-Niggurath\n\
+                     had hoped to use the Runes Herself to\n\
+                     clear off the Earth, but now instead,\n\
+                     you will use them to enter her home and\n\
+                     confront her as an avatar of avenging\n\
+                     Earth-life. If you defeat her, you will\n\
+                     be remembered forever as the savior of\n\
+                     the planet. If she conquers, it will be\n\
+                     as if you had never been born.",
                 )
             } else {
                 Some(
@@ -497,8 +504,8 @@ pub fn q1_finale_text(map_stem: &str, sigils: u32) -> Option<&'static str> {
                      pulsates, heavy with import. Patient and\n\
                      potent, the Elder Being Shub-Niggurath\n\
                      weaves her dire plans to clear off all\n\
-                     life from the Earth, bring her own foul\n\
-                     offspring to our world! For all the\n\
+                     life from the Earth, and bring her own\n\
+                     foul offspring to our world! For all the\n\
                      dwellers in these nightmare dimensions\n\
                      are her descendants! Once all Runes of\n\
                      magic power are united, the energy\n\
@@ -518,44 +525,76 @@ pub fn q1_finale_text(map_stem: &str, sigils: u32) -> Option<&'static str> {
              all the powers of Quake. You are the\n\
              master now. Id Software salutes you.",
         ),
-        // Hipnotic (Scourge of Armagon)
+        // Hipnotic (Scourge of Armagon) — `quake/Mission Packs/quake-mp1/CLIENT.QC:250,285,322`
         "hip1m4" => Some(
             "Deep within the bowels of the\n\
              Research Facility, you discover the\n\
-             passage that the enemy used to pour\n\
-             their forces into our world. Taking a\n\
-             deep breath, you step into the portal\n\
-             leading to the Fortress of the Dead.",
+             passage that the followers of Quake\n\
+             have used to enter our world.\n\
+             The bastards used some type of\n\
+             gigantic teleporter to overload\n\
+             one of our own slipgates!  As long as\n\
+             this portal exists, Earth will never\n\
+             be safe from Quake's cruel minions.",
         ),
         "hip2m5" => Some(
-            "After destroying the keeper of the\n\
-             usurped fortress, you find the portal\n\
-             leading directly into Armagon's own\n\
-             domain. Grabbing your gear, you leap\n\
-             through to end the scourge once and for\n\
-             all.",
+            "After destroying the power generator,\n\
+             you pass beyond the gate of Mortum's\n\
+             Keep.  A wave of nausea suddenly flows\n\
+             over you and you find yourself cast\n\
+             out into a liquid void.  You float\n\
+             lifelessly, yet aware, in a lavender\n\
+             sea of energy.",
         ),
         "hipend" | "hip3m4" => Some(
-            "The mighty Armagon lies shattered at\n\
-             your feet. His grotesque machinery\n\
-             grinds to a halt as the dimensional\n\
-             rift collapses behind you. Earth is\n\
-             safe from the Scourge of Armagon!",
+            "After the last echoes of Armagon's\n\
+             death yell fade away, you breathe a\n\
+             heavy sigh of relief.  With the loss\n\
+             of his magic, Armagon's fortress\n\
+             begins to collapse.  The rift he\n\
+             created to send his grisly troops\n\
+             through time slowly closes and seals\n\
+             itself forever.  In the chaos that\n\
+             ensues, a wall collapses, revealing\n\
+             one remaining time portal.  With your\n\
+             chances to escape rapidly growing\n\
+             slim, you race for the portal,\n\
+             mindless of your destination.  In a\n\
+             flash of light, you find yourself\n\
+             back at Command HQ, safe and sound.",
         ),
-        // Rogue (Dissolution of Eternity)
+        // Rogue (Dissolution of Eternity) — `quake-mp2/CLIENT.QC:270` & `ENDING.QC:230`
         "r1m7" => Some(
-            "You have escaped the clutches of the\n\
-             Overlord and shattered the temporal\n\
-             anchors binding the ancient citadels.\n\
-             Ahead lies the final realm where the\n\
-             Dragon awaits.",
+            "Victory! The Overlord's mangled\n\
+             remains are the evidence.  His evil\n\
+             Wrath army?  Cast out to wander\n\
+             aimlessly throughout time.\n\n\
+             As the Slipgate fog surrounds you,\n\
+             thoughts rage into your consciousness:\n\
+             Has Quake's oppressive reign ended?\n\
+             Is it Salvation, or Damnation, which\n\
+             waits beyond the Vortex?\n\n\
+             Another thought, not quite your own,\n\
+             razors through the haze.  \"Forgiveness\n\
+             can yet be granted; Our Master remains\n\
+             to absolve your sins against his Chosen.\n\
+             Fall down upon your knees-pray for\n\
+             Quake's mercy.\"",
         ),
         "r2m8" => Some(
-            "The ancient Dragon crashes down in a\n\
-             tempest of lightning and flame. Time\n\
-             itself snaps back into alignment as the\n\
-             Dissolution of Eternity is undone.\n\
-             Victory is yours!",
+            "\nFinally, Quake's Temporal Teleporter\n\
+             yields to your assault. A high\n\
+             pitched scream emits from the\n\
+             devastated device as stressed steel\n\
+             blasts outward to rock the cavern.\n\
+             The machine is devoured by molten lava.\n\n\
+             The ground shudders as reality shifts\n\
+             back to its predestined path.\n\n\
+             You run to enter the charged time pod,\n\
+             scrambling in as the chamber closes.\n\
+             Your consciousness fades as you realize\n\
+             you have halted Quake's plans for...\n\n\
+             The Dissolution of Eternity.",
         ),
         _ => None,
     }
@@ -1099,16 +1138,10 @@ pub struct DeathCameraSpec {
     pub respawn_delay_secs: f32,
 }
 
-pub fn death_camera_spec(family: GameEditionFamily, is_qw: bool) -> DeathCameraSpec {
+pub fn death_camera_spec(family: GameEditionFamily, _is_qw: bool) -> DeathCameraSpec {
     match family {
-        GameEditionFamily::Q1 if is_qw => DeathCameraSpec {
-            view_height: -16.0,
-            roll_deg: 80.0,
-            pitch_deg: 0.0,
-            hide_viewmodel: true,
-            wait_for_button: true,
-            respawn_delay_secs: 1.0,
-        },
+        // Both NetQuake (`progs106/player.qc:539`) and QuakeWorld (`QW/progs/player.qc:590`)
+        // set `self.view_ofs = '0 0 -8'` with `80 deg` roll (`view.c`).
         GameEditionFamily::Q1 => DeathCameraSpec {
             view_height: -8.0,
             roll_deg: 80.0,
@@ -1346,12 +1379,15 @@ pub fn underwater_muffle_active(waterlevel: u8, eye_in_liquid: bool) -> bool {
     eye_in_liquid || waterlevel >= 3
 }
 
-/// Authentic continuous underwater loop sound path per edition.
+/// Authentic continuous underwater loop sound path per edition:
+/// - Q1: `"ambience/water1.wav"` (`quake/WinQuake/snd_dma.c:237`)
+/// - Q2: `"player/watr_un.wav"` (`quake-2/game/p_view.c:631`, `g_spawn.c:915`)
+/// - Q3: `"sound/player/underwater.wav"` (`quake-iii-arena/code/cgame/cg_view.c:825`)
 pub fn underwater_loop_sound(family: GameEditionFamily) -> &'static str {
     match family {
-        GameEditionFamily::Q1 => "misc/watr_un.wav",
-        GameEditionFamily::Q2 => "world/underwater.wav",
-        GameEditionFamily::Q3 => "world/underwater.wav",
+        GameEditionFamily::Q1 => "ambience/water1.wav",
+        GameEditionFamily::Q2 => "player/watr_un.wav",
+        GameEditionFamily::Q3 => "sound/player/underwater.wav",
     }
 }
 
