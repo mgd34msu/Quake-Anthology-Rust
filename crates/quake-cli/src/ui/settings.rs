@@ -189,7 +189,7 @@ impl Default for AllSettings {
             audio_sample_bits: 16,
             audio_channels: 2,
             effects_volume: 0.7,
-            music_volume: 1.0,
+            music_volume: 0.25,
             geometry_acoustics: false,
             music_shuffle: false,
             menu_music_track: "auto".to_string(),

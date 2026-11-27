@@ -911,6 +911,10 @@ impl AnthologyMenus {
         self.controller.open_menu(MENU_DEATH);
     }
 
+    pub fn take_pending_sounds(&mut self) -> Vec<&'static str> {
+        self.controller.take_pending_sounds()
+    }
+
     /// Programmatically open any menu (and optional Custom Game dropdown field) for screenshot verification.
     pub fn open_for_capture(
         &mut self,
@@ -1488,6 +1492,7 @@ impl AnthologyMenus {
                     self.dropdown = None;
                     self.builder_preview_focus_armed = false;
                 }
+                self.controller.queue_sound("close");
                 return Vec::new();
             }
         }
@@ -1577,6 +1582,7 @@ impl AnthologyMenus {
                     self.dropdown = None;
                     self.builder_preview_focus_armed = false;
                 }
+                self.controller.queue_sound("close");
                 return Vec::new();
             }
         }

@@ -2467,6 +2467,10 @@ struct LoadedLevel {
     q1_bsp_nodes: Vec<(usize, [i32; 2])>,
     q1_leaf_ambient_current: [f32; 4],
     underwater_loop_timer: f32,
+    active_speaker_mask: Vec<bool>,
+    active_underwater_loop: bool,
+    active_weapon_hum: Option<&'static str>,
+    last_dsp_mode: (bool, bool),
     /// Latched melee vs ranged attack flag per enemy slot so airborne leaps never snap mid-flight.
     enemy_attack_melee_latch: HashMap<usize, bool>,
     /// Per-seat runtime state (`1..4` split-screen seats + death camera / respawn button wait).
@@ -4656,6 +4660,10 @@ fn load_level_with_catalog_full(
         q1_bsp_nodes,
         q1_leaf_ambient_current: [0.0; 4],
         underwater_loop_timer: 0.0,
+        active_speaker_mask: Vec::new(),
+        active_underwater_loop: false,
+        active_weapon_hum: None,
+        last_dsp_mode: (false, false),
         enemy_attack_melee_latch: HashMap::new(),
         seat_states,
         player,
@@ -6710,6 +6718,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
     let mut last_tick = Instant::now();
     let mut fps_smooth = 60.0f32;
     let mut screenshot_counter = 0u32;
+    let mut was_sim_paused = false;
 
     const SIM_DT: f32 = 1.0 / 60.0;
 
@@ -6744,6 +6753,17 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             fps_smooth = fps_smooth * 0.92 + (1.0 / raw_dt.max(0.0005)) * 0.08;
         }
         let sim_paused = !ui.is_gameplay() && network.is_none() && !fixed_step;
+        if sim_paused && !was_sim_paused {
+            // Silence active world emitters/loops immediately when pausing into Esc menu or console
+            // so world ambients/machinery never drone over the menu!
+            audio.stop_world_sounds();
+            if let Some(lvl) = level.as_mut() {
+                lvl.active_speaker_mask.clear();
+                lvl.active_underwater_loop = false;
+                lvl.active_weapon_hum = None;
+            }
+        }
+        was_sim_paused = sim_paused;
         if !sim_paused {
             sim_time += f64::from(frame_dt);
         }
@@ -6761,14 +6781,14 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             let gp = pad.poll(0.14, 1.85);
             if gp.connected {
                 if gp.menu_pressed {
-                    ui.set_mode(
-                        if ui.is_menu() && level.is_some() {
-                            UiMode::Gameplay
-                        } else {
-                            UiMode::Menu
-                        },
-                        level.is_some(),
-                    );
+                    let next_mode = if ui.is_menu() && level.is_some() {
+                        ui.menus.controller.queue_sound("close");
+                        UiMode::Gameplay
+                    } else {
+                        ui.menus.controller.queue_sound("open");
+                        UiMode::Menu
+                    };
+                    ui.set_mode(next_mode, level.is_some());
                 }
                 if ui.is_gameplay() {
                     input_state.forward = input_state.forward || gp.move_y < -0.2;
@@ -7196,6 +7216,20 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         ax,
                         eye_submerged,
                     );
+                    let cur_dsp_mode = (audio.hrtf_enabled, audio.reverb_enabled);
+                    if cur_dsp_mode != lvl.last_dsp_mode {
+                        audio.stop_world_sounds();
+                        lvl.active_speaker_mask.clear();
+                        lvl.active_underwater_loop = false;
+                        lvl.active_weapon_hum = None;
+                        lvl.last_dsp_mode = cur_dsp_mode;
+                    }
+                    audio.sync_looped_speakers(
+                        &lvl.map_reader,
+                        lvl.map_family,
+                        lvl.gameplay.speakers(),
+                        &mut lvl.active_speaker_mask,
+                    );
                     // Feed Q1 BSP leaf ambient sound levels (`NUM_AMBIENTS = 4`: water, sky, slime, lava)
                     if lvl.map_family == GameFamily::Q1
                         && !lvl.q1_leaf_ambients.is_empty()
@@ -7231,29 +7265,35 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             leaf_levels,
                             frame_dt,
                         );
-                        audio.set_leaf_ambient_levels(lvl.q1_leaf_ambient_current);
+                        audio.update_q1_leaf_ambient(
+                            &lvl.map_reader,
+                            leaf_levels,
+                            lvl.q1_leaf_ambient_current,
+                            f64::from(frame_dt),
+                        );
                     }
-                    // Continuous underwater loop while eye is submerged (`ambience/water1.wav` / `player/watr_un.wav` / `sound/player/underwater.wav`)
+                    // Seamless underwater loop while eye is submerged (`ambience/water1.wav` / `player/watr_un.wav` / `sound/player/underwater.wav`)
                     if eye_submerged {
-                        lvl.underwater_loop_timer -= frame_dt;
-                        if lvl.underwater_loop_timer <= 0.0 {
-                            lvl.underwater_loop_timer = 1.8;
+                        if !lvl.active_underwater_loop {
+                            lvl.active_underwater_loop = true;
+                            lvl.underwater_loop_timer = 0.0;
                             let fam = match lvl.map_family {
                                 GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
                                 GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
                                 GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
                             };
-                            audio.play_local_channel(
+                            audio.start_local_loop(
                                 &lvl.map_reader,
                                 lvl.map_family,
                                 quake_core::seats_fx_hud::underwater_loop_sound(fam),
                                 6,
                                 0.35,
-                                None,
                             );
                         }
-                    } else {
+                    } else if lvl.active_underwater_loop {
+                        lvl.active_underwater_loop = false;
                         lvl.underwater_loop_timer = 0.0;
+                        audio.stop_local_channel(lvl.map_family, 6);
                     }
                 }
                 let is_hipnotic_product =
@@ -7667,21 +7707,20 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             }
                             _ => None,
                         };
-                        if let Some(hum) = hum_snd {
-                            lvl.weapon_hum_timer -= sub_dt;
-                            if lvl.weapon_hum_timer <= 0.0 {
-                                lvl.weapon_hum_timer = 1.6;
-                                audio.play_local_channel(
+                        if hum_snd != lvl.active_weapon_hum {
+                            lvl.active_weapon_hum = hum_snd;
+                            lvl.weapon_hum_timer = 0.0;
+                            if let Some(hum) = hum_snd {
+                                audio.start_local_loop(
                                     &lvl.weapon_reader,
                                     lvl.weapon_family,
                                     hum,
-                                    6,
+                                    7,
                                     0.22,
-                                    None,
                                 );
+                            } else {
+                                audio.stop_local_channel(lvl.weapon_family, 7);
                             }
-                        } else {
-                            lvl.weapon_hum_timer = 0.0;
                         }
                     }
 
@@ -11824,11 +11863,26 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         // Start or maintain background music for menu or active level, then pump audio output.
         // Strictly eye-only (`waterlevel == 3` / eye point in liquid) underwater muffle!
         let cat_ref = preloaded_catalog.or(owned_catalog.as_ref());
+        let active_ui_product: String =
+            level
+                .as_ref()
+                .map(|l| l.product.clone())
+                .unwrap_or_else(|| {
+                    if !ui.menus.custom.product.is_empty() {
+                        ui.menus.custom.product.clone()
+                    } else {
+                        product.clone()
+                    }
+                });
+        for ui_snd in ui.menus.take_pending_sounds() {
+            audio.play_ui_sound(cat_ref, &active_ui_product, ui_snd);
+        }
         let underwater = level.as_ref().is_some_and(|lvl| {
-            quake_core::seats_fx_hud::underwater_muffle_active(
-                lvl.player.waterlevel,
-                lvl.player.eye_liquid.is_liquid(),
-            )
+            !sim_paused
+                && quake_core::seats_fx_hud::underwater_muffle_active(
+                    lvl.player.waterlevel,
+                    lvl.player.eye_liquid.is_liquid(),
+                )
         });
         if let Some(lvl) = &level {
             audio.start_level_music(
@@ -11839,7 +11893,11 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 lvl.gameplay.worldspawn_music.as_deref(),
             );
         } else {
-            audio.start_menu_music(cat_ref, &product, &ui.menus.settings.menu_music_track);
+            audio.start_menu_music(
+                cat_ref,
+                &active_ui_product,
+                &ui.menus.settings.menu_music_track,
+            );
         }
         let frame_work_ms = (now.elapsed().as_secs_f64() * 1000.0).clamp(0.0, 100.0);
         audio.pump(listener_origin, listener_axis, underwater, frame_work_ms);
@@ -11997,6 +12055,8 @@ fn apply_menu_effects(
                     }
                 }
                 *network = None;
+                audio.stop_world_sounds();
+                audio.stop_music();
                 audio.clear_cache();
                 input.clear_held();
                 ui.set_mode(UiMode::Menu, false);
@@ -12614,6 +12674,7 @@ fn handle_sdl_event(
 
             // In-game controls (respects custom keybindings from `AllSettings::bindings`!).
             if down && !repeat && scancode == SCANCODE_ESCAPE {
+                ui.menus.controller.queue_sound("open");
                 ui.set_mode(UiMode::Menu, level.is_some());
                 input.clear_held();
                 return Ok(());

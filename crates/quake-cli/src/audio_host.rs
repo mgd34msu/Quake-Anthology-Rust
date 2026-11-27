@@ -314,6 +314,9 @@ pub struct LiveAudioHost {
     seat: SeatId,
     /// Pre-converted cache storing both classic `PcmSound` and zero-alloc `Arc<[f32]>` [`SharedPcmClip`].
     wav_cache: HashMap<SoundCacheKey, Option<(PcmSound, SharedPcmClip)>>,
+    /// Cached UI menu sound asset reader `(product_id, reader, family)` so startup & pause menu
+    /// sounds play with zero per-event PAK reopen overhead even when `level == None`.
+    ui_reader_cache: Option<(String, CatalogSceneAssetReader, GameFamily)>,
     /// Lock-free SPSC channel feeding the unified `RealtimeDspStream` attached to `self.engine`.
     realtime_tx: SpscProducer<RealtimeAudioCommand>,
     dsp_active: Arc<AtomicBool>,
@@ -467,7 +470,7 @@ impl LiveAudioHost {
                 rng_state.store(next, Ordering::Relaxed);
                 ((next >> 33) & 0x7fff_ffff) as i64
             }),
-            max_actors: Some(1024),
+            max_actors: Some(2048),
             on_sound: None,
         };
         let mut engine = UnifiedAudio::new(options).expect("default audio options valid");
@@ -521,6 +524,7 @@ impl LiveAudioHost {
             identity,
             seat,
             wav_cache: HashMap::new(),
+            ui_reader_cache: None,
             realtime_tx,
             dsp_active,
             hrtf_enabled: false,
@@ -541,7 +545,7 @@ impl LiveAudioHost {
             allow_hardware: interactive,
             hardware_active: factory.opened_hardware,
             active_music_track: None,
-            allow_rerelease_music_fallback: false,
+            allow_rerelease_music_fallback: true,
             last_music_key: None,
         };
         host.sync_realtime_dsp_state();
@@ -615,9 +619,9 @@ impl LiveAudioHost {
         }
     }
 
-    /// Stable [`ActorId`] for an entity slot (1..=1000) so enemy sounds track and replace cleanly.
+    /// Stable [`ActorId`] for an entity slot (1..=2000) so enemy and mover sounds track and replace cleanly.
     pub fn actor_id(&self, slot: usize) -> ActorId {
-        self.identity.actor(slot.clamp(1, 1000) as u32, 1)
+        self.identity.actor(slot.clamp(1, 2000) as u32, 1)
     }
 
     /// Update a moving entity's 3D audio position in BOTH classic and real-time HRTF/EFX mixers!
@@ -634,12 +638,119 @@ impl LiveAudioHost {
         }
     }
 
-    /// Update Q1 BSP leaf ambient levels (`[water, sky, slime, lava]` `0.0..=1.0`).
-    pub fn set_leaf_ambient_levels(&mut self, levels: [f32; 4]) {
+    /// Update Q1 BSP leaf ambient sounds (`ambience/water1.wav`, `ambience/wind2.wav`) in BOTH
+    /// Classic (`UnifiedAudio::update_ambient`, `WinQuake/snd_dma.c`) and HRTF/EFX DSP modes.
+    pub fn update_q1_leaf_ambient(
+        &mut self,
+        reader: &CatalogSceneAssetReader,
+        leaf_levels_u8: [u8; 4],
+        faded_levels: [f32; 4],
+        dt: f64,
+    ) {
         if self.hrtf_enabled || self.reverb_enabled {
             let _ = self
                 .realtime_tx
-                .try_push(RealtimeAudioCommand::SetLeafAmbientLevels(levels));
+                .try_push(RealtimeAudioCommand::SetLeafAmbientLevels(faded_levels));
+            return;
+        }
+        let water = self
+            .resolve_cached_sound(reader, GameFamily::Q1, "ambience/water1.wav", None)
+            .map(|(pcm, _)| SoundAsset {
+                name: "ambience/water1.wav".to_string(),
+                pcm,
+            });
+        let wind = self
+            .resolve_cached_sound(reader, GameFamily::Q1, "ambience/wind2.wav", None)
+            .map(|(pcm, _)| SoundAsset {
+                name: "ambience/wind2.wav".to_string(),
+                pcm,
+            });
+        if let (Some(w0), Some(w1)) = (water, wind) {
+            let _ = self.engine.update_ambient(
+                &self.seat,
+                &[w0, w1],
+                &[f64::from(leaf_levels_u8[0]), f64::from(leaf_levels_u8[1])],
+                dt.max(0.0),
+                0.3,
+                100.0,
+            );
+        }
+    }
+
+    /// Synchronize persistent looped map emitters (`ambient_*`, torches, looped `target_speaker`s)
+    /// as true spatialized `ATTN_STATIC` static/looping voices — never re-triggered on a timer!
+    pub fn sync_looped_speakers(
+        &mut self,
+        reader: &CatalogSceneAssetReader,
+        family: GameFamily,
+        speakers: &[crate::gameplay::TargetSpeaker],
+        active_mask: &mut Vec<bool>,
+    ) {
+        if active_mask.len() != speakers.len() {
+            active_mask.resize(speakers.len(), false);
+        }
+        for (idx, sp) in speakers.iter().enumerate() {
+            if !sp.looped {
+                continue;
+            }
+            if sp.active && !active_mask[idx] {
+                if let Some((mut pcm, mut clip)) =
+                    self.resolve_cached_sound(reader, family, &sp.noise, None)
+                {
+                    if pcm.loop_start.is_none() {
+                        pcm.loop_start = Some(0);
+                    }
+                    if clip.loop_start.is_none() {
+                        clip.loop_start = Some(0);
+                    }
+                    let pos = Vec3 {
+                        x: sp.origin[0],
+                        y: sp.origin[1],
+                        z: sp.origin[2],
+                    };
+                    if self.hrtf_enabled || self.reverb_enabled {
+                        let profile =
+                            SpatialVoiceProfile::for_family(family_to_sound_family(family));
+                        let _ =
+                            self.realtime_tx
+                                .try_push(RealtimeAudioCommand::PlayProfiledVoice {
+                                    clip,
+                                    actor_slot: Some(1200 + (idx % 700)),
+                                    channel: 7,
+                                    origin: Some(pos),
+                                    volume: sp.volume.clamp(0.0, 1.0),
+                                    attenuation: sp.attenuation.max(0.0),
+                                    occlusion_lpf: 0.0,
+                                    looping: true,
+                                    profile,
+                                });
+                    } else {
+                        let _ = self.engine.add_static_sound(
+                            &self.seat,
+                            &SoundAsset {
+                                name: sp.noise.clone(),
+                                pcm,
+                            },
+                            pos,
+                            f64::from(sp.volume.clamp(0.0, 1.0)) * 255.0,
+                            f64::from(sp.attenuation.max(0.0)) * 64.0,
+                            (idx as i64) + 1,
+                        );
+                    }
+                }
+                active_mask[idx] = true;
+            } else if !sp.active && active_mask[idx] {
+                let _ = self
+                    .engine
+                    .remove_static_sound(&self.seat, (idx as i64) + 1);
+                let _ = self
+                    .realtime_tx
+                    .try_push(RealtimeAudioCommand::StopActorChannel {
+                        actor_slot: 1200 + (idx % 700),
+                        channel: 7,
+                    });
+                active_mask[idx] = false;
+            }
         }
     }
 
@@ -675,10 +786,31 @@ impl LiveAudioHost {
         Ok(())
     }
 
-    /// Clear cached decoded WAV assets and active realtime DSP voices (e.g., after switching products).
-    pub fn clear_cache(&mut self) {
-        self.wav_cache.clear();
+    /// Stop all active world SFX, static emitters, leaf ambients, and entity loops immediately
+    /// (e.g. when pausing into the Esc menu, ending a game, or transitioning levels) while keeping
+    /// the output device and music/UI lanes open.
+    pub fn stop_world_sounds(&mut self) {
+        self.engine.stop_all_effects();
         let _ = self.realtime_tx.try_push(RealtimeAudioCommand::ClearVoices);
+    }
+
+    /// Stop a local (listener-owned) sound channel immediately across both Classic and DSP mixers.
+    pub fn stop_local_channel(&mut self, family: GameFamily, channel: i64) {
+        self.engine
+            .stop_local_channel(&self.seat, family_to_sound_family(family), channel);
+        let _ = self
+            .realtime_tx
+            .try_push(RealtimeAudioCommand::StopActorChannel {
+                actor_slot: 0,
+                channel: channel as i32,
+            });
+    }
+
+    /// Clear cached decoded WAV assets and active world voices (e.g., after switching products/levels).
+    pub fn clear_cache(&mut self) {
+        self.stop_world_sounds();
+        self.wav_cache.clear();
+        self.ui_reader_cache = None;
     }
 
     /// Set master effects volume (`0.0..=1.0`) across both Classic and realtime DSP mixers.
@@ -741,12 +873,11 @@ impl LiveAudioHost {
         }
     }
 
-    /// Start startup/menu music strictly respecting Classic vs Rerelease edition isolation:
-    /// - Classic Q1 (`q1-classic-*`), QuakeWorld (`qw`), and Classic Q2 (`q2-classic-*`) menus are
-    ///   silent by default (`WinQuake/menu.c`, `quake-2/client/menu.c`), never pulling Q2 Rerelease
-    ///   `track77.ogg` unless explicitly requested.
-    /// - Q3 (`q3-*`) plays `music/fla22k_02` from the active Q3 product (`q3_ui/ui_menu.c`).
-    /// - Q2 Rerelease (`q2-rerelease-*`) plays `q2-rerelease-baseq2` `music/track77`.
+    /// Start startup/menu music matching `quake-anthology-ts` (`startup.ts:530-564` & `startup-audio.ts:107-141`):
+    /// - When `allow_rerelease_music_fallback` is true (Anthology launcher default) and
+    ///   `q2-rerelease-baseq2` is installed, `music/track77` leads the auto menu candidate list.
+    /// - Otherwise falls back to the selected product's `music/track02` / `music/02` (Q1/Q2) or
+    ///   `music/fla22k_02` / `music/sonic5` (Q3), plus paired soundtrack fallback (`audio/music.ts`).
     pub fn start_menu_music(
         &mut self,
         catalog: Option<&SyncInstalledCatalog>,
@@ -767,8 +898,8 @@ impl LiveAudioHost {
             return;
         }
         let is_auto = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto");
-        // Classic Q1 / QW / Classic Q2 have silent main menus by default (no Q2 Rerelease bleed!).
         if is_auto
+            && !self.allow_rerelease_music_fallback
             && (active_product.starts_with("q1-classic")
                 || active_product.starts_with("q2-classic")
                 || active_product == "qw")
@@ -790,9 +921,8 @@ impl LiveAudioHost {
             GameFamily::Q1
         };
 
-        let allow_q2r_theme = active_product.starts_with("q2-rerelease")
-            || ((active_product.is_empty() || active_product == "anthology")
-                && self.allow_rerelease_music_fallback);
+        let allow_q2r_theme =
+            active_product.starts_with("q2-rerelease") || self.allow_rerelease_music_fallback;
         if allow_q2r_theme
             && cat.products.iter().any(|p| {
                 p.expectation_id == "q2-rerelease-baseq2"
@@ -813,7 +943,7 @@ impl LiveAudioHost {
             let fallback_names = match active_fam {
                 GameFamily::Q1 => vec!["music/track02".to_string(), "music/02".to_string()],
                 GameFamily::Q2 => vec!["music/02".to_string(), "music/track02".to_string()],
-                GameFamily::Q3 => vec!["music/fla22k_02".to_string()],
+                GameFamily::Q3 => vec!["music/fla22k_02".to_string(), "music/sonic5".to_string()],
             };
             sources.push((active_product, active_fam, fallback_names));
             if self.allow_rerelease_music_fallback {
@@ -1039,6 +1169,125 @@ impl LiveAudioHost {
         }]);
     }
 
+    /// Play a UI menu sound (`"open" | "close" | "move" | "change" | "reject"`) even when no level
+    /// is loaded (`level == None` on the Startup Menu), caching the resolved product reader.
+    pub fn play_ui_sound(
+        &mut self,
+        catalog: Option<&SyncInstalledCatalog>,
+        preferred_product: &str,
+        event: &str,
+    ) {
+        let Some(cat) = catalog else {
+            return;
+        };
+        let target_prod = if !preferred_product.is_empty()
+            && cat.products.iter().any(|p| {
+                p.expectation_id == preferred_product
+                    && matches!(
+                        p.availability,
+                        quake_content::catalog_index::SyncAvailability::Installed
+                    )
+            }) {
+            preferred_product
+        } else {
+            const FALLBACKS: &[&str] = &[
+                "q1-classic-id1",
+                "q1-rerelease-id1",
+                "q2-classic-baseq2",
+                "q2-rerelease-baseq2",
+                "q3-baseq3",
+            ];
+            FALLBACKS
+                .iter()
+                .copied()
+                .find(|&id| {
+                    cat.products.iter().any(|p| {
+                        p.expectation_id == id
+                            && matches!(
+                                p.availability,
+                                quake_content::catalog_index::SyncAvailability::Installed
+                            )
+                    })
+                })
+                .or_else(|| {
+                    cat.products
+                        .iter()
+                        .find(|p| {
+                            matches!(
+                                p.availability,
+                                quake_content::catalog_index::SyncAvailability::Installed
+                            )
+                        })
+                        .map(|p| p.expectation_id.as_str())
+                })
+                .unwrap_or("")
+        };
+        if target_prod.is_empty() {
+            return;
+        }
+        let needs_open = self
+            .ui_reader_cache
+            .as_ref()
+            .is_none_or(|(cached_id, _, _)| cached_id != target_prod);
+        if needs_open {
+            let fam = if target_prod.starts_with("q2-") {
+                GameFamily::Q2
+            } else if target_prod.starts_with("q3-") {
+                GameFamily::Q3
+            } else {
+                GameFamily::Q1
+            };
+            if let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, target_prod) {
+                self.ui_reader_cache = Some((target_prod.to_string(), reader, fam));
+            }
+        }
+        if let Some((_, reader, fam)) = self.ui_reader_cache.clone() {
+            let path = Self::ui_sound_path(fam, event);
+            self.play_ex(
+                &reader,
+                fam,
+                path,
+                SoundOrigin::Local,
+                None,
+                None,
+                0,
+                1.0,
+                0.0,
+                0.0,
+                false,
+                None,
+            );
+        }
+    }
+
+    /// Start a seamless local loop (e.g. submerged underwater ambient or idle weapon hum) on a
+    /// dedicated replaceable channel (`6` or `7`); stop via [`Self::stop_local_channel`].
+    pub fn start_local_loop(
+        &mut self,
+        reader: &CatalogSceneAssetReader,
+        family: GameFamily,
+        resource: &str,
+        channel: i64,
+        volume: f64,
+    ) {
+        self.stop_local_channel(family, channel);
+        let origin_pos = self.last_listener_origin;
+        self.play_ex(
+            reader,
+            family,
+            resource,
+            SoundOrigin::Local,
+            None,
+            Some((0, origin_pos)),
+            channel,
+            volume,
+            0.0,
+            0.0,
+            true,
+            None,
+        );
+    }
+
     /// Play a local sound on an explicit Quake channel (e.g., `CHAN_WEAPON = 1`, `CHAN_VOICE = 2`).
     /// Resources prefixed with `"ui:"` resolve through [`Self::ui_sound_path`].
     pub fn play_local_channel(
@@ -1065,6 +1314,7 @@ impl LiveAudioHost {
             volume,
             0.0,
             0.0,
+            false,
             character_model,
         );
     }
@@ -1105,6 +1355,7 @@ impl LiveAudioHost {
             volume,
             attenuation,
             0.0,
+            false,
             None,
         );
     }
@@ -1138,6 +1389,7 @@ impl LiveAudioHost {
             volume,
             attenuation,
             occlusion_lpf,
+            false,
             None,
         );
     }
@@ -1146,13 +1398,14 @@ impl LiveAudioHost {
     /// and `quake-iii-arena/code/q3_ui/ui_qmenu.c:1733-1736`.
     pub fn ui_sound_path(family: GameFamily, event: &str) -> &'static str {
         match (family, event) {
-            (GameFamily::Q1 | GameFamily::Q2, "move") => "misc/menu1.wav",
-            (GameFamily::Q1 | GameFamily::Q2, "enter" | "open" | "change" | "confirm") => {
+            (GameFamily::Q1, "move") => "misc/menu1.wav",
+            (GameFamily::Q1, "enter" | "open" | "confirm") => "misc/menu2.wav",
+            (GameFamily::Q1, "change" | "back" | "close" | "reject" | "buzz") => "misc/menu3.wav",
+            (GameFamily::Q2, "open") => "misc/menu1.wav",
+            (GameFamily::Q2, "move" | "enter" | "change" | "confirm" | "reject" | "buzz") => {
                 "misc/menu2.wav"
             }
-            (GameFamily::Q1 | GameFamily::Q2, "back" | "close" | "reject" | "buzz") => {
-                "misc/menu3.wav"
-            }
+            (GameFamily::Q2, "back" | "close") => "misc/menu3.wav",
             (GameFamily::Q3, "enter" | "open" | "change" | "confirm") => "sound/misc/menu1.wav",
             (GameFamily::Q3, "move") => "sound/misc/menu2.wav",
             (GameFamily::Q3, "back" | "close") => "sound/misc/menu3.wav",
@@ -1162,24 +1415,16 @@ impl LiveAudioHost {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn play_ex(
+    fn resolve_cached_sound(
         &mut self,
         reader: &CatalogSceneAssetReader,
         family: GameFamily,
         resource: &str,
-        origin: SoundOrigin,
-        actor: Option<ActorId>,
-        actor_slot_pos: Option<(usize, Vec3)>,
-        channel: i64,
-        volume: f64,
-        attenuation: f64,
-        occlusion_lpf: f32,
         character_model: Option<&str>,
-    ) {
+    ) -> Option<(PcmSound, SharedPcmClip)> {
         let raw = resource.trim().replace('\\', "/");
         if raw.is_empty() {
-            return;
+            return None;
         }
         // Resolve `#` root-relative paths and `*` sexed/character voice sounds (`bank.ts`).
         let mut candidates: Vec<String> = Vec::new();
@@ -1218,37 +1463,72 @@ impl LiveAudioHost {
             bank: reader.product_id().to_string(),
             path: format!("{raw}@{}", character_model.unwrap_or("")),
         };
-        let sound = if let Some(cached) = self.wav_cache.get(&cache_key) {
-            cached.clone()
-        } else {
-            let mut decoded = None;
-            for path in &candidates {
-                if let Ok(Some(asset)) = reader.read(path) {
-                    match decode_family_wav(&asset.bytes, family, path) {
-                        Ok(pcm) => {
-                            // `AudioMixer` enforces mono SFX (`S_LoadSound`); reject stereo cleanly.
-                            if pcm.channels == 1 && pcm.frame_count > 0 {
-                                // Pre-convert ONCE into zero-alloc `Arc<[f32]>` `SharedPcmClip`
-                                // preserving WAV `cue`/`smpl` `loop_start`.
-                                let clip = SharedPcmClip::from_pcm_sound(&pcm);
-                                decoded = Some((pcm, clip));
-                                break;
-                            }
+        if let Some(cached) = self.wav_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let mut decoded = None;
+        for path in &candidates {
+            if let Ok(Some(asset)) = reader.read(path) {
+                match decode_family_wav(&asset.bytes, family, path) {
+                    Ok(pcm) => {
+                        // `AudioMixer` enforces mono SFX (`S_LoadSound`); reject stereo cleanly.
+                        if pcm.channels == 1 && pcm.frame_count > 0 {
+                            let clip = SharedPcmClip::from_pcm_sound(&pcm);
+                            decoded = Some((pcm, clip));
+                            break;
                         }
-                        Err(err) => {
-                            eprintln!("Audio decode failed for {path}: {err}");
-                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Audio decode failed for {path}: {err}");
                     }
                 }
             }
-            self.wav_cache.insert(cache_key, decoded.clone());
-            decoded
-        };
-        if let Some((pcm, clip)) = sound {
+        }
+        self.wav_cache.insert(cache_key, decoded.clone());
+        decoded
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_ex(
+        &mut self,
+        reader: &CatalogSceneAssetReader,
+        family: GameFamily,
+        resource: &str,
+        origin: SoundOrigin,
+        actor: Option<ActorId>,
+        actor_slot_pos: Option<(usize, Vec3)>,
+        channel: i64,
+        volume: f64,
+        attenuation: f64,
+        occlusion_lpf: f32,
+        force_loop: bool,
+        character_model: Option<&str>,
+    ) {
+        let raw = resource.trim().replace('\\', "/");
+        if raw.is_empty() {
+            return;
+        }
+        if let Some((mut pcm, mut clip)) =
+            self.resolve_cached_sound(reader, family, &raw, character_model)
+        {
+            if force_loop {
+                if pcm.loop_start.is_none() {
+                    pcm.loop_start = Some(0);
+                }
+                if clip.loop_start.is_none() {
+                    clip.loop_start = Some(0);
+                }
+            } else if actor.is_none() || channel == 0 {
+                // Detached (`entity = -1`) or `CHAN_AUTO (0)` one-shots cannot be replaced on an
+                // entity channel, so strip embedded WAV `cue` markers to prevent orphan infinite loops!
+                pcm.loop_start = None;
+                clip.loop_start = None;
+            }
             if self.hrtf_enabled || self.reverb_enabled {
-                let (actor_slot, pos) = match (actor_slot_pos, &origin) {
-                    (Some((slot, p)), _) => (Some(slot), Some(p)),
-                    (None, SoundOrigin::Fixed { position }) => (None, Some(*position)),
+                let (actor_slot, pos) = match (&origin, actor_slot_pos) {
+                    (SoundOrigin::Local, Some((slot, _))) => (Some(slot), None),
+                    (_, Some((slot, p))) => (Some(slot), Some(p)),
+                    (SoundOrigin::Fixed { position }, None) => (None, Some(*position)),
                     _ => (None, None),
                 };
                 let profile = SpatialVoiceProfile::for_family(family_to_sound_family(family));
@@ -1262,7 +1542,7 @@ impl LiveAudioHost {
                         volume: volume.clamp(0.0, 1.0) as f32,
                         attenuation: attenuation.max(0.0) as f32,
                         occlusion_lpf: occlusion_lpf.clamp(0.0, 1.0),
-                        looping: false,
+                        looping: force_loop,
                         profile,
                     });
                 return;
@@ -1282,6 +1562,13 @@ impl LiveAudioHost {
             };
             let _ = self.engine.play(&request);
         }
+    }
+
+    /// Mix `frames` stereo frames directly without requiring a hardware audio device (for deterministic tests).
+    #[cfg(test)]
+    pub fn mix_headless_frames(&mut self, frames: i64) -> Result<Vec<i16>, String> {
+        self.engine.update_music();
+        self.engine.mix_output(frames)
     }
 
     /// Update listener pose, step music volume smoothing, and pump mixed PCM into SDL2
@@ -1332,10 +1619,14 @@ mod tests {
     }
 
     #[test]
-    fn classic_menu_music_does_not_bleed_rerelease_track77() {
+    fn menu_music_respects_anthology_default_and_strict_classic_opt_out() {
         let mut host = LiveAudioHost::open(false);
         assert!(!host.geometry_occlusion);
-        assert!(!host.allow_rerelease_music_fallback);
+        assert!(host.allow_rerelease_music_fallback);
+        host.start_menu_music(None, "q1-classic-id1", "0");
+        assert!(host.active_music_track.is_none());
+
+        host.allow_rerelease_music_fallback = false;
         host.start_menu_music(None, "q1-classic-id1", "auto");
         assert!(host.active_music_track.is_none());
         host.start_menu_music(None, "q2-classic-baseq2", "auto");
@@ -1344,5 +1635,229 @@ mod tests {
         assert!((host.volume - 0.5).abs() < 1e-6);
         host.clear_cache();
         host.close();
+    }
+
+    /// Build a minimal valid 16-bit mono RIFF/WAVE buffer with an optional `smpl` loop start frame.
+    fn make_test_wav_bytes(sample_rate: u32, samples: &[i16], loop_start: Option<u32>) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let smpl_bytes: u32 = if loop_start.is_some() { 8 + 60 } else { 0 };
+        let riff_len = 4 + (8 + 16) + (8 + data_bytes) + smpl_bytes;
+        let mut out = Vec::with_capacity((riff_len + 8) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        if let Some(ls) = loop_start {
+            out.extend_from_slice(b"smpl");
+            out.extend_from_slice(&60u32.to_le_bytes());
+            for _ in 0..7 {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            out.extend_from_slice(&1u32.to_le_bytes()); // 1 sample loop
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // cue id
+            out.extend_from_slice(&0u32.to_le_bytes()); // type
+            out.extend_from_slice(&ls.to_le_bytes()); // start
+            out.extend_from_slice(&(samples.len() as u32).to_le_bytes()); // end
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn static_speakers_attenuate_with_distance_never_stack_and_silence_on_menu_pause() {
+        let mut host = LiveAudioHost::open(false);
+        let default_axis = Axis {
+            forward: Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            left: Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            up: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+        };
+        host.set_listener(
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            default_axis,
+            false,
+        );
+
+        let wav = make_test_wav_bytes(11025, &[12_000i16; 256], Some(0));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "quake_audio_host_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(tmp_dir.join("sound/ambience")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("sound/misc")).unwrap();
+        std::fs::write(tmp_dir.join("sound/ambience/fire1.wav"), &wav).unwrap();
+        std::fs::write(
+            tmp_dir.join("sound/misc/menu1.wav"),
+            make_test_wav_bytes(11025, &[10_000i16; 128], None),
+        )
+        .unwrap();
+        let cat = SyncInstalledCatalog {
+            corpus_root: tmp_dir.to_string_lossy().into_owned(),
+            generation: 0,
+            root_archives: Vec::new(),
+            products: vec![quake_content::catalog_index::SyncCatalogProduct {
+                id: "q1-classic-id1".to_string(),
+                expectation_id: "q1-classic-id1".to_string(),
+                family: "q1".to_string(),
+                edition: "classic".to_string(),
+                campaign: "id1".to_string(),
+                content_directory: "id1".to_string(),
+                base_product: None,
+                availability: quake_content::catalog_index::SyncAvailability::Installed,
+                loose_root: Some(tmp_dir.to_string_lossy().into_owned()),
+                user_root: None,
+                archives: Vec::new(),
+                user_archives: Vec::new(),
+                maps: Vec::new(),
+                diagnostics: Vec::new(),
+            }],
+        };
+        let reader = CatalogSceneAssetReader::from_catalog(&cat, "q1-classic-id1").unwrap();
+
+        // 1) 25 distant `ATTN_STATIC (3.0)` torches at 800u (> 333u cutoff) MUST produce exact 0 output!
+        let distant_speakers: Vec<crate::gameplay::TargetSpeaker> = (0..25)
+            .map(|i| crate::gameplay::TargetSpeaker {
+                targetname: None,
+                origin: [800.0 + (i as f32) * 16.0, 0.0, 0.0],
+                noise: "ambience/fire1.wav".to_string(),
+                looped: true,
+                active: true,
+                volume: 0.5,
+                attenuation: 3.0,
+            })
+            .collect();
+        let mut mask = Vec::new();
+        host.sync_looped_speakers(&reader, GameFamily::Q1, &distant_speakers, &mut mask);
+        let distant_pcm = host.mix_headless_frames(512).expect("mix distant");
+        let max_distant = distant_pcm
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_distant, 0,
+            "distant ATTN_STATIC speakers beyond 333u must be completely silent"
+        );
+
+        // 2) Nearby torch at (0, 100, 0) (to the listener's left) attenuates & pans left, and
+        //    calling `sync_looped_speakers` 20 times NEVER stacks duplicate voices!
+        host.stop_world_sounds();
+        mask.clear();
+        let nearby = vec![crate::gameplay::TargetSpeaker {
+            targetname: None,
+            origin: [0.0, 100.0, 0.0],
+            noise: "ambience/fire1.wav".to_string(),
+            looped: true,
+            active: true,
+            volume: 0.5,
+            attenuation: 3.0,
+        }];
+        for _ in 0..20 {
+            host.sync_looped_speakers(&reader, GameFamily::Q1, &nearby, &mut mask);
+        }
+        let near_pcm = host.mix_headless_frames(512).expect("mix nearby");
+        let left_peak = near_pcm
+            .iter()
+            .step_by(2)
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let right_peak = near_pcm
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            left_peak > 500 && left_peak < 12_000,
+            "unexpected left_peak={left_peak}"
+        );
+        assert!(
+            left_peak > right_peak,
+            "emitter at +Y (listener left) must pan louder in left ear ({left_peak} vs {right_peak})"
+        );
+
+        // 3) Entering the Esc menu (`stop_world_sounds`) immediately silences world ambients,
+        //    while menu selection sounds (`ui:move`) still play crisply!
+        host.stop_world_sounds();
+        let paused_pcm = host.mix_headless_frames(512).expect("mix paused");
+        assert_eq!(
+            paused_pcm
+                .iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0),
+            0,
+            "world sounds must not persist into the paused menu"
+        );
+
+        host.play_ui_sound(Some(&cat), "", "move");
+        let menu_pcm = host.mix_headless_frames(256).expect("mix menu move");
+        assert!(
+            menu_pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) > 1000,
+            "startup menu selection sound must produce audible PCM output even when level == None"
+        );
+
+        // 4) Detached `CHAN_AUTO` one-shot using a WAV with a `smpl` loop marker must NOT loop forever!
+        host.stop_world_sounds();
+        host.play_at(
+            &reader,
+            GameFamily::Q1,
+            "ambience/fire1.wav",
+            Vec3 {
+                x: 32.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            0.8,
+        );
+        let _ = host.mix_headless_frames(2048).expect("consume one-shot");
+        let after_oneshot = host.mix_headless_frames(512).expect("after one-shot ended");
+        assert_eq!(
+            after_oneshot
+                .iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0),
+            0,
+            "CHAN_AUTO one-shot must end cleanly even if WAV contains a loop marker"
+        );
+
+        host.close();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

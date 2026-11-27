@@ -1316,6 +1316,26 @@ impl<'a> UnifiedAudio<'a> {
         }
     }
 
+    /// Stop a local (listener-entity) channel on a specific seat without affecting other voices.
+    pub fn stop_local_channel(&mut self, seat: &SeatId, family: SoundFamily, channel: i64) {
+        let cmd = source_sound_channel(family, channel);
+        let crate::types::SoundChannelCommand::Channel(shared_ch) = cmd else {
+            return;
+        };
+        for index in 0..self.seats.len() {
+            if &self.seats[index].listener.seat != seat {
+                continue;
+            }
+            let local_entity = match self.seats[index].listener.actor.clone() {
+                None => 0,
+                Some(actor) => self.entity(&actor, None),
+            };
+            self.seats[index]
+                .mixer
+                .stop_shared_channel(local_entity, Some(shared_ch.clone()));
+        }
+    }
+
     fn loop_position(
         &mut self,
         request: &LoopSound,
@@ -2331,6 +2351,17 @@ impl<'a> UnifiedAudio<'a> {
             self.output_started = true;
         }
         Ok(())
+    }
+
+    /// Stop all active SFX, static sounds, leaf ambients, and entity loops across all seats
+    /// while leaving attached music/DSP buses and the hardware output device open.
+    pub fn stop_all_effects(&mut self) {
+        for state in &mut self.seats {
+            state.mixer.stop_all();
+            state.loops.clear();
+            state.reverb.reset();
+            state.underwater.reset();
+        }
     }
 
     pub fn stop_all(&mut self) {

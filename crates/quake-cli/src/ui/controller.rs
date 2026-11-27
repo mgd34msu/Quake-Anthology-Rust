@@ -197,6 +197,7 @@ pub struct UiController {
     shift: bool,
     control: bool,
     pub capturing_binding: bool,
+    pending_sounds: Vec<&'static str>,
 }
 
 impl Default for UiController {
@@ -225,7 +226,18 @@ impl UiController {
             shift: false,
             control: false,
             capturing_binding: false,
+            pending_sounds: Vec::new(),
         }
+    }
+
+    pub fn queue_sound(&mut self, event: &'static str) {
+        if self.pending_sounds.last().copied() != Some(event) {
+            self.pending_sounds.push(event);
+        }
+    }
+
+    pub fn take_pending_sounds(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.pending_sounds)
     }
 
     pub fn active_menu(&self) -> Option<&str> {
@@ -242,6 +254,7 @@ impl UiController {
 
     pub fn open_menu(&mut self, id: impl Into<String>) {
         let id = id.into();
+        let had_menus = !self.stack.is_empty();
         if let Some(pos) = self.stack.iter().position(|m| m.id == id) {
             self.stack.truncate(pos + 1);
             return;
@@ -253,6 +266,9 @@ impl UiController {
         });
         self.dragging = None;
         self.menu_drag_offset = None;
+        if had_menus {
+            self.queue_sound("open");
+        }
     }
 
     pub fn close_menu(&mut self) -> Option<String> {
@@ -260,6 +276,7 @@ impl UiController {
         self.capturing_binding = false;
         self.dragging = None;
         self.menu_drag_offset = None;
+        self.queue_sound("close");
         Some(popped.id)
     }
 
@@ -432,23 +449,29 @@ impl UiController {
         if interactive.is_empty() {
             return;
         }
-        let current = self.focused_control();
+        let current = self.focused_control().map(str::to_string);
         let idx = current
+            .as_deref()
             .and_then(|fid| interactive.iter().position(|c| c.id == fid))
             .unwrap_or(0);
         let next_idx = (idx as isize + direction).rem_euclid(interactive.len() as isize) as usize;
         let next_id = interactive[next_idx].id.clone();
+        let changed = current.as_deref() != Some(next_id.as_str());
         if let Some(top) = self.stack.last_mut() {
             top.focus = Some(next_id.clone());
         }
         self.reveal(menu, &next_id);
+        if changed {
+            self.queue_sound("move");
+        }
     }
 
-    fn change_control(&self, control: &UiControl, direction: isize) -> Option<UiControlEvent> {
+    fn change_control(&mut self, control: &UiControl, direction: isize) -> Option<UiControlEvent> {
         if !control.is_interactive() {
+            self.queue_sound("reject");
             return None;
         }
-        match &control.kind {
+        let ev = match &control.kind {
             UiControlKind::Toggle { checked } => Some(UiControlEvent::ToggleChanged {
                 id: control.id.clone(),
                 checked: !checked,
@@ -476,17 +499,25 @@ impl UiController {
                 })
             }
             _ => None,
+        };
+        if ev.is_some() {
+            self.queue_sound("change");
         }
+        ev
     }
 
-    fn activate_control(&self, control: &UiControl) -> Option<UiControlEvent> {
+    fn activate_control(&mut self, control: &UiControl) -> Option<UiControlEvent> {
         if !control.is_interactive() {
+            self.queue_sound("reject");
             return None;
         }
         match &control.kind {
-            UiControlKind::Button => Some(UiControlEvent::ActivateButton {
-                id: control.id.clone(),
-            }),
+            UiControlKind::Button => {
+                self.queue_sound("change");
+                Some(UiControlEvent::ActivateButton {
+                    id: control.id.clone(),
+                })
+            }
             UiControlKind::Toggle { .. }
             | UiControlKind::Slider { .. }
             | UiControlKind::Choice { .. } => self.change_control(control, 1),
@@ -494,14 +525,13 @@ impl UiController {
                 id: control.id.clone(),
                 text: text.clone(),
             }),
-            UiControlKind::List { selected, .. } => {
-                selected
-                    .as_ref()
-                    .map(|row_id| UiControlEvent::ListActivated {
-                        id: control.id.clone(),
-                        row_id: row_id.clone(),
-                    })
-            }
+            UiControlKind::List { selected, .. } => selected.as_ref().map(|row_id| {
+                self.queue_sound("change");
+                UiControlEvent::ListActivated {
+                    id: control.id.clone(),
+                    row_id: row_id.clone(),
+                }
+            }),
         }
     }
 
@@ -675,6 +705,9 @@ impl UiController {
                     if let Some(n) = next {
                         let clamped = n.clamp(0, enabled_rows.len() as isize - 1) as usize;
                         let target = enabled_rows[clamped].id.clone();
+                        if selected.as_deref() != Some(target.as_str()) {
+                            self.queue_sound("move");
+                        }
                         if let Some(src_idx) = rows.iter().position(|r| r.id == target) {
                             let top = self.list_tops.get(&ctrl.id).copied().unwrap_or(0);
                             let new_top = if src_idx < top {
@@ -807,8 +840,17 @@ impl UiController {
         if let Some(drag_id) = self.dragging.clone() {
             if let Some(ctrl) = menu.controls.iter().find(|c| c.id == drag_id) {
                 match &ctrl.kind {
-                    UiControlKind::Slider { min, max, step, .. } => {
+                    UiControlKind::Slider {
+                        value: cur_val,
+                        min,
+                        max,
+                        step,
+                        ..
+                    } => {
                         let value = self.slider_from_cursor(ctrl.rect, *min, *max, *step);
+                        if (value - *cur_val).abs() > 1e-9 {
+                            self.queue_sound("change");
+                        }
                         return vec![UiControlEvent::SliderChanged { id: drag_id, value }];
                     }
                     UiControlKind::List {
@@ -846,8 +888,15 @@ impl UiController {
             .rev()
             .find(|c| self.hit(&menu, c))
             .map(|c| c.id.clone());
+        let focus_changed = match (&hovered, self.stack.last()) {
+            (Some(hid), Some(top)) => top.focus.as_deref() != Some(hid.as_str()),
+            _ => false,
+        };
         if let (Some(hid), Some(top)) = (hovered, self.stack.last_mut()) {
             top.focus = Some(hid);
+        }
+        if focus_changed {
+            self.queue_sound("move");
         }
         Vec::new()
     }
@@ -923,6 +972,11 @@ impl UiController {
             .find(|c| self.hit(&menu, c))
             .cloned()
         else {
+            if menu.controls.iter().rev().any(|c| {
+                c.visible && !c.enabled && c.rect.contains(self.cursor_ui.0, self.cursor_ui.1)
+            }) {
+                self.queue_sound("reject");
+            }
             return Vec::new();
         };
         if let Some(top) = self.stack.last_mut() {
@@ -932,6 +986,7 @@ impl UiController {
             UiControlKind::Slider { min, max, step, .. } => {
                 self.dragging = Some(ctrl.id.clone());
                 let value = self.slider_from_cursor(ctrl.rect, *min, *max, *step);
+                self.queue_sound("change");
                 vec![UiControlEvent::SliderChanged { id: ctrl.id, value }]
             }
             UiControlKind::TextEntry { text, .. } => {
@@ -974,6 +1029,7 @@ impl UiController {
                     top + ((self.cursor_ui.1 - ctrl.rect.y) / h).floor().max(0.0) as usize;
                 if let Some(row) = rows.get(row_idx) {
                     if row.enabled {
+                        self.queue_sound("change");
                         let mut out = vec![UiControlEvent::ListSelected {
                             id: ctrl.id.clone(),
                             row_id: row.id.clone(),
@@ -993,6 +1049,8 @@ impl UiController {
                             });
                         }
                         return out;
+                    } else {
+                        self.queue_sound("reject");
                     }
                 }
                 Vec::new()

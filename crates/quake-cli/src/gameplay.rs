@@ -3031,6 +3031,26 @@ impl GameplaySoundEvent {
             attenuation: 1.0,
         }
     }
+
+    pub fn world_attenuated(
+        bank: SoundBank,
+        path: impl Into<String>,
+        origin: [f32; 3],
+        channel: i64,
+        actor_slot: Option<usize>,
+        gain: f32,
+        attenuation: f32,
+    ) -> Self {
+        Self {
+            bank,
+            path: path.into(),
+            origin: Some(origin),
+            gain,
+            channel,
+            actor_slot,
+            attenuation,
+        }
+    }
 }
 
 /// High-level monster animation state resolved against actual `.mdl`/`.md2`/`.md3` frame names.
@@ -3272,13 +3292,14 @@ struct TargetLaser {
 }
 
 #[derive(Clone, Debug)]
-struct TargetSpeaker {
-    targetname: Option<String>,
-    origin: [f32; 3],
-    noise: String,
-    looped: bool,
-    active: bool,
-    timer: f32,
+pub struct TargetSpeaker {
+    pub targetname: Option<String>,
+    pub origin: [f32; 3],
+    pub noise: String,
+    pub looped: bool,
+    pub active: bool,
+    pub volume: f32,
+    pub attenuation: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -4444,7 +4465,8 @@ impl LevelGameplay {
                                         noise: "ambience/fire1.wav".to_string(),
                                         looped: true,
                                         active: true,
-                                        timer: 0.25,
+                                        volume: 0.5,
+                                        attenuation: 3.0,
                                     });
                                 }
                                 "light_flame_large_yellow" => {
@@ -4461,7 +4483,8 @@ impl LevelGameplay {
                                         noise: "ambience/fire1.wav".to_string(),
                                         looped: true,
                                         active: true,
-                                        timer: 0.25,
+                                        volume: 0.5,
+                                        attenuation: 3.0,
                                     });
                                 }
                                 "light_flame_small_yellow" | "light_flame_small_white" => {
@@ -4478,7 +4501,8 @@ impl LevelGameplay {
                                         noise: "ambience/fire1.wav".to_string(),
                                         looped: true,
                                         active: true,
-                                        timer: 0.25,
+                                        volume: 0.5,
+                                        attenuation: 3.0,
                                     });
                                 }
                                 _ => {}
@@ -4491,26 +4515,28 @@ impl LevelGameplay {
                     if let Some(pos) =
                         quake_formats::q1_entity_value(ent, "origin").and_then(parse_vec3)
                     {
-                        let noise = match classname.as_str() {
-                            "ambient_comp_hum" => Some("ambience/comp1.wav"),
-                            "ambient_drip" => Some("ambience/drip1.wav"),
-                            "ambient_drone" => Some("ambience/drone6.wav"),
-                            "ambient_flouro_buzz" => Some("ambience/buzz1.wav"),
-                            "ambient_light_buzz" => Some("ambience/fl_hum1.wav"),
-                            "ambient_suck_wind" => Some("ambience/suck1.wav"),
-                            "ambient_swamp1" => Some("ambience/swamp1.wav"),
-                            "ambient_swamp2" => Some("ambience/swamp2.wav"),
-                            "ambient_thunder" => Some("ambience/thunder1.wav"),
+                        // Exact volumes & `ATTN_STATIC (3.0)` from `qsrc/quake/QW/progs/misc.qc:628-690`.
+                        let noise_vol = match classname.as_str() {
+                            "ambient_comp_hum" => Some(("ambience/comp1.wav", 1.0)),
+                            "ambient_drip" => Some(("ambience/drip1.wav", 0.5)),
+                            "ambient_drone" => Some(("ambience/drone6.wav", 0.5)),
+                            "ambient_flouro_buzz" => Some(("ambience/buzz1.wav", 1.0)),
+                            "ambient_light_buzz" => Some(("ambience/fl_hum1.wav", 0.5)),
+                            "ambient_suck_wind" => Some(("ambience/suck1.wav", 1.0)),
+                            "ambient_swamp1" => Some(("ambience/swamp1.wav", 0.5)),
+                            "ambient_swamp2" => Some(("ambience/swamp2.wav", 0.5)),
+                            "ambient_thunder" => Some(("ambience/thunder1.wav", 0.5)),
                             _ => None,
                         };
-                        if let Some(snd) = noise {
+                        if let Some((snd, vol)) = noise_vol {
                             speakers.push(TargetSpeaker {
                                 targetname: None,
                                 origin: pos,
                                 noise: snd.to_string(),
                                 looped: true,
                                 active: true,
-                                timer: 0.25,
+                                volume: vol,
+                                attenuation: 3.0,
                             });
                         }
                     }
@@ -4823,13 +4849,32 @@ impl LevelGameplay {
                     {
                         let looped = (spawnflags & 1) != 0 || (spawnflags & 2) != 0;
                         let active = (spawnflags & 1) != 0;
+                        let volume = quake_formats::q1_entity_value(ent, "volume")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0);
+                        let raw_attn = quake_formats::q1_entity_value(ent, "attenuation")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(0.0);
+                        // Authentic Q2/Q3 `SP_target_speaker` (`g_target.c`):
+                        // `-1` or Q3 `GLOBAL (4)` -> `ATTN_NONE (0.0)`; `0` -> `ATTN_STATIC (3.0)` if looped else `ATTN_NORM (1.0)`.
+                        let attenuation = if (spawnflags & 4) != 0 || raw_attn < 0.0 {
+                            0.0
+                        } else if raw_attn > 0.0 {
+                            raw_attn
+                        } else if looped {
+                            3.0
+                        } else {
+                            1.0
+                        };
                         speakers.push(TargetSpeaker {
                             targetname: targetname.clone(),
                             origin,
                             noise,
                             looped,
                             active,
-                            timer: 0.25,
+                            volume,
+                            attenuation,
                         });
                     }
                     continue;
@@ -13087,24 +13132,27 @@ impl LevelGameplay {
                 if s.looped {
                     s.active = !s.active;
                 } else {
-                    self.pending_sounds.push(GameplaySoundEvent::world(
-                        SoundBank::Map,
-                        s.noise.clone(),
-                        s.origin,
-                        0,
-                        None,
-                        0.85,
-                    ));
+                    self.pending_sounds
+                        .push(GameplaySoundEvent::world_attenuated(
+                            SoundBank::Map,
+                            s.noise.clone(),
+                            s.origin,
+                            0,
+                            None,
+                            s.volume,
+                            s.attenuation,
+                        ));
                 }
             }
         }
         // Activate matching inline brush movers (including linked door pairs, `DOOR_TOGGLE`, and targeted `func_plat`!).
         let mut unlocked_banner: Option<String> = None;
         let mut locked_banner: Option<&'static str> = None;
-        let mut mover_sounds: Vec<([f32; 3], &'static str)> = Vec::new();
+        let mut mover_sounds: Vec<(usize, [f32; 3], &'static str)> = Vec::new();
         let mut linked_to_open: Vec<usize> = Vec::new();
         let mut linked_to_close: Vec<usize> = Vec::new();
-        for m in &mut self.movers {
+        for (m_idx, m) in self.movers.iter_mut().enumerate() {
+            let m_slot = 500 + (m_idx % 400);
             if m.targetname.as_deref() != Some(target_name) {
                 continue;
             }
@@ -13132,7 +13180,11 @@ impl LevelGameplay {
             if m.kind == MoverKind::DoorSecret {
                 if m.secret_stage == 0 {
                     m.secret_stage = 1;
-                    mover_sounds.push((m.center(self.time), door_sound(self.map_family)));
+                    mover_sounds.push((
+                        m_slot,
+                        m.center(self.time),
+                        door_stop_sound(self.map_family),
+                    ));
                     if let Some(kt) = &m.killtarget {
                         kill_now.push(kt.clone());
                     }
@@ -13175,13 +13227,14 @@ impl LevelGameplay {
                             2 => "doors/baseuse.wav",
                             _ => "doors/meduse.wav",
                         };
-                        mover_sounds.push((m.center(self.time), unlock_snd));
+                        mover_sounds.push((m_slot, m.center(self.time), unlock_snd));
                     }
                     m.required_key = KeyFlags::NONE;
                     unlocked_banner = Some("Door unlocked!".to_string());
                 } else {
                     locked_banner = Some(m.required_key.missing_banner());
                     mover_sounds.push((
+                        m_slot,
                         m.center(self.time),
                         locked_door_sound(self.map_family, self.worldtype),
                     ));
@@ -13192,7 +13245,11 @@ impl LevelGameplay {
                 match m.state {
                     MoverState::Closed | MoverState::Closing => {
                         m.state = MoverState::Opening;
-                        mover_sounds.push((m.center(self.time), door_sound(self.map_family)));
+                        mover_sounds.push((
+                            m_slot,
+                            m.center(self.time),
+                            door_sound(self.map_family),
+                        ));
                         if let Some(g) = m.link_group {
                             linked_to_open.push(g);
                         }
@@ -13209,7 +13266,11 @@ impl LevelGameplay {
                     }
                     MoverState::Open(_) | MoverState::Opening => {
                         m.state = MoverState::Closing;
-                        mover_sounds.push((m.center(self.time), door_sound(self.map_family)));
+                        mover_sounds.push((
+                            m_slot,
+                            m.center(self.time),
+                            door_sound(self.map_family),
+                        ));
                         if let Some(g) = m.link_group {
                             linked_to_close.push(g);
                         }
@@ -13220,7 +13281,7 @@ impl LevelGameplay {
             match m.state {
                 MoverState::Closed | MoverState::Closing => {
                     m.state = MoverState::Opening;
-                    mover_sounds.push((m.center(self.time), door_sound(self.map_family)));
+                    mover_sounds.push((m_slot, m.center(self.time), door_sound(self.map_family)));
                     if let Some(g) = m.link_group {
                         linked_to_open.push(g);
                     }
@@ -13264,13 +13325,13 @@ impl LevelGameplay {
                 }
             }
         }
-        for (pos, snd) in mover_sounds {
+        for (m_slot, pos, snd) in mover_sounds {
             self.pending_sounds.push(GameplaySoundEvent::world(
                 SoundBank::Map,
                 snd,
                 pos,
-                0,
-                None,
+                2,
+                Some(m_slot),
                 0.75,
             ));
         }
@@ -13505,30 +13566,19 @@ impl LevelGameplay {
         }
     }
 
+    pub fn speakers(&self) -> &[TargetSpeaker] {
+        &self.speakers
+    }
+
     fn step_world_devices(
         &mut self,
         dt: f32,
         player: &mut PlayerController,
         collider: &WorldCollider,
     ) {
-        // Looping ambient `target_speaker` emitters.
-        for s in &mut self.speakers {
-            if !s.looped || !s.active {
-                continue;
-            }
-            s.timer -= dt;
-            if s.timer <= 0.0 {
-                s.timer = 3.0;
-                self.pending_sounds.push(GameplaySoundEvent::world(
-                    SoundBank::Map,
-                    s.noise.clone(),
-                    s.origin,
-                    0,
-                    None,
-                    0.65,
-                ));
-            }
-        }
+        // Looping `ambient_*` / torch / `target_speaker` emitters are registered as persistent
+        // spatialized static loops via `LiveAudioHost::sync_looped_speakers` (never re-fired as
+        // overlapping `CHAN_AUTO` one-shots!).
 
         // Active `target_laser` damage beams.
         let p_maxs = player.active_maxs();
@@ -13782,7 +13832,8 @@ impl LevelGameplay {
         let mut carried_player = false;
         let held_keys = KeyFlags::from_bits(self.keys);
 
-        for m in &mut self.movers {
+        for (mover_idx, m) in self.movers.iter_mut().enumerate() {
+            let mover_audio_slot = Some(500 + (mover_idx % 400));
             if !m.visible {
                 continue;
             }
@@ -13923,8 +13974,8 @@ impl LevelGameplay {
                         SoundBank::Map,
                         plat_sound(self.map_family),
                         m.center(self.time),
-                        0,
-                        None,
+                        2,
+                        mover_audio_slot,
                         0.75,
                     ));
                 }
@@ -13940,6 +13991,14 @@ impl LevelGameplay {
                     MoverState::Opening => {
                         m.progress = (m.progress + step).min(1.0);
                         if m.progress >= 1.0 {
+                            self.pending_sounds.push(GameplaySoundEvent::world(
+                                SoundBank::Map,
+                                plat_stop_sound(self.map_family),
+                                m.center(self.time),
+                                2,
+                                mover_audio_slot,
+                                0.75,
+                            ));
                             if !m.start_open {
                                 // Targeted plat just finished lowering from top to bottom:
                                 // convert it into a normal bottom-resting plat!
@@ -13957,6 +14016,14 @@ impl LevelGameplay {
                             m.state = MoverState::Open(m.wait.max(3.0));
                         } else if rem - dt <= 0.0 {
                             m.state = MoverState::Closing;
+                            self.pending_sounds.push(GameplaySoundEvent::world(
+                                SoundBank::Map,
+                                plat_sound(self.map_family),
+                                m.center(self.time),
+                                2,
+                                mover_audio_slot,
+                                0.75,
+                            ));
                         } else {
                             m.state = MoverState::Open(rem - dt);
                         }
@@ -13965,6 +14032,14 @@ impl LevelGameplay {
                         m.progress = (m.progress - step).max(0.0);
                         if m.progress <= 0.0 {
                             m.state = MoverState::Closed;
+                            self.pending_sounds.push(GameplaySoundEvent::world(
+                                SoundBank::Map,
+                                plat_stop_sound(self.map_family),
+                                m.center(self.time),
+                                2,
+                                mover_audio_slot,
+                                0.75,
+                            ));
                         }
                     }
                 }
@@ -14114,8 +14189,8 @@ impl LevelGameplay {
                             SoundBank::Map,
                             snd,
                             m.center(self.time),
-                            0,
-                            None,
+                            2,
+                            mover_audio_slot,
                             0.75,
                         ));
                     }
@@ -14133,6 +14208,16 @@ impl LevelGameplay {
                         m.progress = (m.progress + step).min(1.0);
                         if m.progress >= 1.0 {
                             m.state = MoverState::Open(m.wait);
+                            if m.kind == MoverKind::Door {
+                                self.pending_sounds.push(GameplaySoundEvent::world(
+                                    SoundBank::Map,
+                                    door_stop_sound(self.map_family),
+                                    m.center(self.time),
+                                    2,
+                                    mover_audio_slot,
+                                    0.75,
+                                ));
+                            }
                         }
                     }
                     MoverState::Open(rem) => {
@@ -14142,6 +14227,16 @@ impl LevelGameplay {
                             m.state = MoverState::Open(m.wait);
                         } else if rem - dt <= 0.0 {
                             m.state = MoverState::Closing;
+                            if m.kind == MoverKind::Door {
+                                self.pending_sounds.push(GameplaySoundEvent::world(
+                                    SoundBank::Map,
+                                    door_sound(self.map_family),
+                                    m.center(self.time),
+                                    2,
+                                    mover_audio_slot,
+                                    0.75,
+                                ));
+                            }
                         } else {
                             m.state = MoverState::Open(rem - dt);
                         }
@@ -14150,6 +14245,16 @@ impl LevelGameplay {
                         m.progress = (m.progress - step).max(0.0);
                         if m.progress <= 0.0 {
                             m.state = MoverState::Closed;
+                            if m.kind == MoverKind::Door {
+                                self.pending_sounds.push(GameplaySoundEvent::world(
+                                    SoundBank::Map,
+                                    door_stop_sound(self.map_family),
+                                    m.center(self.time),
+                                    2,
+                                    mover_audio_slot,
+                                    0.75,
+                                ));
+                            }
                             if let Some(tgt) = &m.target {
                                 if self.areaportals.contains_key(tgt) {
                                     to_trigger.push(tgt.clone());
@@ -26053,9 +26158,17 @@ fn classify_enemy(
 
 fn door_sound(family: GameFamily) -> &'static str {
     match family {
-        GameFamily::Q1 => "doors/drclos4.wav",
+        GameFamily::Q1 => "doors/doormove1.wav",
         GameFamily::Q2 => "doors/dr1_strt.wav",
         GameFamily::Q3 => "sound/movers/doors/dr1_strt.wav",
+    }
+}
+
+fn door_stop_sound(family: GameFamily) -> &'static str {
+    match family {
+        GameFamily::Q1 => "doors/drclos4.wav",
+        GameFamily::Q2 => "doors/dr1_end.wav",
+        GameFamily::Q3 => "sound/movers/doors/dr1_end.wav",
     }
 }
 
@@ -26064,6 +26177,14 @@ fn plat_sound(family: GameFamily) -> &'static str {
         GameFamily::Q1 => "plats/medplat1.wav",
         GameFamily::Q2 => "plats/pt1_strt.wav",
         GameFamily::Q3 => "sound/movers/plats/pt1_strt.wav",
+    }
+}
+
+fn plat_stop_sound(family: GameFamily) -> &'static str {
+    match family {
+        GameFamily::Q1 => "plats/medplat2.wav",
+        GameFamily::Q2 => "plats/pt1_end.wav",
+        GameFamily::Q3 => "sound/movers/plats/pt1_end.wav",
     }
 }
 
@@ -27302,7 +27423,19 @@ mod tests {
         assert_eq!(gp.is_areaportal_open("wall1"), Some(true));
         assert!(gp.health < 100, "target_laser should damage player in beam");
         assert!(!gp.active_beams().is_empty(), "target_laser must emit beam");
-        assert!(gp.pending_sounds.iter().any(|s| s.path == "world/amb1.wav"));
+        assert!(
+            gp.speakers().iter().any(|s| {
+                s.noise == "world/amb1.wav"
+                    && s.looped
+                    && s.active
+                    && (s.attenuation - 3.0).abs() < 1e-5
+            }),
+            "looped target_speaker must be active as a persistent ATTN_STATIC emitter"
+        );
+        assert!(
+            !gp.pending_sounds.iter().any(|s| s.path == "world/amb1.wav"),
+            "looped target_speaker must not spam CHAN_AUTO one-shot pending_sounds"
+        );
         // Train moved toward pc1 (x = 200 - mins.x(100) = +100 offset).
         let train_inline = gp
             .inline_models()

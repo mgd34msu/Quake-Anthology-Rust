@@ -234,6 +234,7 @@ fn get_or_open_cached_archive(archive_path: &str, format: &str) -> Option<Cached
 
 /// Scene asset reader over one catalog product chain backed by process-wide zero-copy `mmap`
 /// PAK caches and `Arc`-shared PK3/KPF indices (Item 11).
+#[derive(Clone)]
 pub struct CatalogSceneAssetReader {
     chain: Vec<SyncCatalogProduct>,
     root_archives: Vec<SyncCatalogArchive>,
