@@ -796,8 +796,6 @@ impl EntityPose {
 struct Preparer<'e, 'c> {
     entity: Rc<SceneEntity<'e>>,
     context: &'c ModelPreparationContext,
-    #[allow(dead_code)]
-    flags: EntityFlags,
     shell: Option<Vec3f64>,
     color: Vec4f64,
     surfaces: Vec<PreparedModelSurface<'e>>,
@@ -1094,7 +1092,6 @@ pub fn prepare_entity_at_transform<'e>(
     let mut preparer = Preparer {
         entity: selected_entity,
         context,
-        flags: entity.flags,
         shell,
         color,
         surfaces: Vec::new(),

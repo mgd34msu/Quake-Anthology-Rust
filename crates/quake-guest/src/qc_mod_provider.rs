@@ -1648,7 +1648,6 @@ pub struct ProviderHost<'a> {
     actors_by_slot: Rc<RefCell<HashMap<usize, ActorId>>>,
     precached: Rc<RefCell<HashMap<String, u32>>>,
     initialized: &'a mut bool,
-    #[allow(dead_code)]
     clients_maximum: usize,
     entity_count: usize,
     module: String,
@@ -1657,7 +1656,11 @@ pub struct ProviderHost<'a> {
     resource_exists: Rc<dyn Fn(&str, &str) -> bool>,
 }
 
-impl<'a> ProviderHost<'a> {}
+impl<'a> ProviderHost<'a> {
+    pub fn clients_maximum(&self) -> usize {
+        self.clients_maximum
+    }
+}
 
 fn encode_host_bytes(
     projections: &HashMap<ActorId, usize>,

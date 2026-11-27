@@ -7,8 +7,6 @@
 //! `monster.inflictor`) plus the damage-entry call stack that supplies
 //! provenance. `native_mod_deferred` kernels provide the accumulator
 //! math; this layer is the rerelease-shaped live binding.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_deferred_live;` to `lib.rs`.
 
 use quake_contracts::gameplay::{AttackProvenance, DamageRequest};
 use quake_contracts::identity::ActorId;

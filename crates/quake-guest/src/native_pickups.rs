@@ -6,8 +6,6 @@
 //! `native_mod_entries` exact-frame binding, `GuestCallRunner`
 //! inline-region / processor-capture seams, and the
 //! `native_mod_provider` scalar dispatch.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_pickups;` to `lib.rs`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -218,7 +216,6 @@ pub struct NativePrimaryPickups {
     profile: PickupProfile,
     frames: Vec<Option<Frame>>,
     closed: bool,
-    #[allow(dead_code)]
     supply_owner: Option<String>,
 }
 
@@ -230,6 +227,9 @@ fn argument(values: &[GuestCallValue], index: usize) -> Result<u64, String> {
 }
 
 impl NativePrimaryPickups {
+    pub fn supply_owner(&self) -> Option<&str> {
+        self.supply_owner.as_deref()
+    }
     pub fn new(host: PickupHost, profile: PickupProfile) -> Result<Self, String> {
         if profile
             .grants

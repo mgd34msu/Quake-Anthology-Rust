@@ -592,8 +592,6 @@ pub struct RecordingGlDevice {
     next_framebuffer: u32,
     next_program: u32,
     next_shader: u32,
-    #[allow(dead_code)]
-    next_uniform: i32,
     enabled: Vec<u32>,
     bound_texture: u32,
     active_unit: i32,
@@ -623,7 +621,6 @@ impl RecordingGlDevice {
             next_framebuffer: 0,
             next_program: 0,
             next_shader: 0,
-            next_uniform: 0,
             enabled: Vec::new(),
             bound_texture: 0,
             active_unit: 0x84c0_i32,

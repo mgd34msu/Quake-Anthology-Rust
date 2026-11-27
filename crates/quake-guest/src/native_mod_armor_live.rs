@@ -8,8 +8,6 @@
 //! reads/writes against real typed storage through the
 //! `native_mod_provider` scalar dispatch (`scalar` /
 //! `storage_bytes`), mirroring `q1_addon_ctf_live` in `quake-content`.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_armor_live;` to `lib.rs`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

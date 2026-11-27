@@ -65,9 +65,6 @@ enum SseFault {
     Exception { vector: u8, detail: &'static str },
 }
 
-#[allow(dead_code)]
-type SseResult = Result<(), SseFault>;
-
 fn unsupported(message: &str) -> SseFault {
     SseFault::Unsupported(message.to_string())
 }

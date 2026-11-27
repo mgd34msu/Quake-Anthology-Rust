@@ -9,8 +9,6 @@
 //! `src/compat/q2/native-primary-validation.ts`
 //! (`validateNativePrimary`), and `src/compat/q2/compatibility.ts`
 //! (`parseNativeCompatibility`) over `serde_json` + `PeFile`.
-//!
-//! NEEDS-LIB-REGISTRATION: already registered (`pub mod native_primary_profiles;`).
 
 use crate::native_primary_player_profile::{XATRIX_1998_DIGEST, XATRIX_DIGEST};
 
@@ -811,17 +809,6 @@ pub fn parse_native_compatibility(
         });
     }
     Ok(selected)
-}
-
-#[allow(dead_code)]
-fn scalar_width(encoding: &str) -> Result<i64, String> {
-    match encoding {
-        "int8" | "uint8" => Ok(1),
-        "int16" | "uint16" => Ok(2),
-        "int32" | "uint32" | "float32" => Ok(4),
-        "int64" | "uint64" | "float64" => Ok(8),
-        _ => Err("Native primary field has no declared source record".to_string()),
-    }
 }
 
 fn image_bound(

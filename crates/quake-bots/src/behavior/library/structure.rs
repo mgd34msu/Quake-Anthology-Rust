@@ -113,8 +113,6 @@ fn byte_string(value: &str, maximum_bytes: usize) -> String {
 
 const PUNCT_SUBTRACT: i32 = 30;
 const PUNCT_COMMA: i32 = 40;
-#[allow(dead_code)]
-const PUNCT_BRACE_OPEN: i32 = 46;
 const PUNCT_BRACE_CLOSE: i32 = 47;
 
 fn is_punctuation(record: &ScriptTokenRecord, punctuation: i32) -> bool {

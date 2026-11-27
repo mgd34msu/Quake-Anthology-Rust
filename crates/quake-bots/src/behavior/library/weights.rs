@@ -1029,10 +1029,6 @@ fn evolve_leaf(heap: &mut WeightHeap, leaf: u32, random: &mut dyn BotRandom) {
 
 enum WeightReadFailure {
     Config(WeightConfigError),
-    #[allow(dead_code)]
-    Source(ScriptLanguageError),
-    #[allow(dead_code)]
-    Owner(String),
 }
 
 /// Store load failure: parse diagnostics (`Config`), missing
@@ -1252,15 +1248,6 @@ impl WeightConfigStore {
                 self.print_report(&diagnostics);
                 reader.dispose();
                 Err(WeightLoadFailure::Config(error))
-            }
-            Err(WeightReadFailure::Source(failure)) => {
-                self.print_report(&diagnostics);
-                reader.dispose();
-                Err(WeightLoadFailure::Source(failure))
-            }
-            Err(WeightReadFailure::Owner(message)) => {
-                reader.dispose();
-                Err(WeightLoadFailure::Other(message))
             }
         }
     }
@@ -1826,12 +1813,7 @@ impl<'a, R: IncludeResolver> WeightParser<'a, R> {
                         set_i32(memory, allocation, sep::THRESHOLD, MAX_INVENTORY_VALUE);
                     });
                     if let Err(failure) = self.parse_return(separators) {
-                        match &failure {
-                            WeightReadFailure::Config(_) | WeightReadFailure::Source(_) => {
-                                self.heap.borrow_mut().free_separator(separators);
-                            }
-                            WeightReadFailure::Owner(_) => {}
-                        }
+                        self.heap.borrow_mut().free_separator(separators);
                         return Err(failure);
                     }
                     separators

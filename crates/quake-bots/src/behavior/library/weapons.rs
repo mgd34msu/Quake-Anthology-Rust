@@ -1393,7 +1393,7 @@ impl<'a> WeaponAi<'a> {
             Err(failure) => {
                 match failure {
                     ConfigFailure::Message(message) => self.emit("error", &message, path),
-                    ConfigFailure::Language(_) => {}
+                    ConfigFailure::Language => {}
                 }
                 self.current_config = None;
                 self.emit("fatal", "couldn't load the weapon config", path);
@@ -1420,33 +1420,11 @@ impl<'a> WeaponAi<'a> {
         }
     }
 
-    #[allow(dead_code)]
-    fn append_script_diagnostics(
-        &mut self,
-        diagnostics: &[ScriptDiagnostic],
-        origin: &str,
-    ) -> bool {
-        append_script_diagnostics(
-            &mut self.reported,
-            self.report.as_deref(),
-            diagnostics,
-            origin,
-        )
-    }
-
     fn state_index(&self, handle: usize) -> Option<usize> {
         if handle == 0 || handle > MAX_WEAPON_STATES {
             return None;
         }
         Some(handle)
-    }
-
-    #[allow(dead_code)]
-    fn state_exists(&self, handle: usize) -> bool {
-        match self.state_index(handle) {
-            Some(index) => self.states[index].is_some(),
-            None => false,
-        }
     }
 
     fn require_state(&mut self, handle: usize) -> bool {
@@ -2100,9 +2078,8 @@ fn append_script_diagnostics(
     true
 }
 
-#[allow(dead_code)]
 enum ConfigFailure {
-    Language(ScriptLanguageError),
+    Language,
     Message(String),
 }
 
@@ -2216,12 +2193,12 @@ fn load_config(
                 full,
             ))
         }
-        Err(failure) => {
+        Err(_) => {
             memory
                 .borrow_mut()
                 .free(Some(allocation))
                 .expect("weapon config allocation");
-            Err(ConfigFailure::Language(failure))
+            Err(ConfigFailure::Language)
         }
     }
 }

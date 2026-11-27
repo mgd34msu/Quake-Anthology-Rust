@@ -8,9 +8,7 @@
 //! Rust threading model plus the GL/SDL platform. Payloads stage as
 //! `WireValue` (the structured-clone product of `worker-protocol`).
 
-use crate::worker_protocol::{
-    wire_boolean, wire_integer, wire_list, wire_record, wire_string, WireError, WireValue,
-};
+use crate::worker_protocol::{wire_record, WireError, WireValue};
 
 /// `Failure` in `render/worker-transport.ts`.
 #[derive(Debug, Clone, PartialEq)]
@@ -242,15 +240,4 @@ pub fn restore_failure(failure: &WorkerFailureKind) -> RestoredError {
             },
         },
     }
-}
-
-/// Reuse the protocol validators so transport rejects with the same
-/// strings where the shapes overlap (kept for call-site symmetry).
-#[allow(dead_code)]
-fn _unused(v: &WireValue) -> Result<(), WireError> {
-    let _ = wire_integer(v)?;
-    let _ = wire_boolean(v)?;
-    let _ = wire_string(v)?;
-    let _ = wire_list(v)?;
-    Ok(())
 }

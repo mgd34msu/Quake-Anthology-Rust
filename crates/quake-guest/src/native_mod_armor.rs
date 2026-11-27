@@ -6,8 +6,6 @@
 //! the `native_mod_provider` scalar dispatch (`scalar` /
 //! `storage_bytes`) plus the injected `scalar` / `observeWrites`
 //! seams and the `GuestCallbackTable` memory check seam.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_armor;` to `lib.rs`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -201,8 +199,6 @@ pub struct ArmorHost {
 
 struct Location {
     base: i64,
-    #[allow(dead_code)]
-    field: ArmorField,
 }
 
 struct Store {
@@ -213,15 +209,21 @@ struct Store {
 
 /// `NativeModArmorState` in `native-mod-armor.ts`.
 pub struct NativeModArmorState {
-    #[allow(dead_code)]
     definition: ArmorDefinition,
-    #[allow(dead_code)]
     declaration: ArmorDeclaration,
     host: ArmorHost,
     fields: Vec<ArmorField>,
 }
 
 impl NativeModArmorState {
+    pub fn definition(&self) -> &ArmorDefinition {
+        &self.definition
+    }
+
+    pub fn declaration(&self) -> &ArmorDeclaration {
+        &self.declaration
+    }
+
     pub fn new(
         definition: ArmorDefinition,
         declaration: ArmorDeclaration,
@@ -365,10 +367,7 @@ impl NativeModArmorState {
             return Ok(None);
         };
         (self.host.check)(base + field.offset, field_bytes(field.encoding), "read")?;
-        Ok(Some(Location {
-            base,
-            field: field.clone(),
-        }))
+        Ok(Some(Location { base }))
     }
 
     fn value(&self, slot: usize, field: &ArmorField) -> Result<Option<f64>, String> {

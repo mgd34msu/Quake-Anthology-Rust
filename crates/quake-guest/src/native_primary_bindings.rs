@@ -27,8 +27,6 @@
 //! register/memory reads inside a region go through the host, which
 //! the wiring adapter backs with the live CPU/memory — the same
 //! objects TS shares).
-//!
-//! NEEDS-LIB-REGISTRATION: already registered (`pub mod native_primary_bindings;`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};

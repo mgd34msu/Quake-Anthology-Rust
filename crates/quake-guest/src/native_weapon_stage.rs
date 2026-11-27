@@ -7,8 +7,6 @@
 //! binding and `GuestCallRunner::bind_inline_region` seams
 //! (host registers via `bind_native_mod_entry` /
 //! `bind_inline_region` with the execute bodies below).
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_weapon_stage;` to `lib.rs`.
 
 use std::rc::Rc;
 

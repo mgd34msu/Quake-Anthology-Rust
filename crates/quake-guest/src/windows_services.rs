@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Windows service installation.
-//! NEEDS-LIB-REGISTRATION: add `pub mod windows_services;` to
-//! `crates/quake-guest/src/lib.rs`.
 //!
 //! Port of `src/guest/runtime/windows/kernel.ts` (`installKernel`,
 //! `installFiles`, `installLocale`) and
@@ -641,8 +639,7 @@ impl WindowsServices {
         &mut self.memory
     }
 
-    #[allow(dead_code)]
-    fn ensure(&mut self, offset: usize, length: usize) -> Result<(), String> {
+    pub fn ensure(&mut self, offset: usize, length: usize) -> Result<(), String> {
         let end = offset
             .checked_add(length)
             .ok_or_else(|| "Windows range overflows".to_string())?;
@@ -699,8 +696,7 @@ impl WindowsServices {
         let _ = heap;
     }
 
-    #[allow(dead_code)]
-    fn read_cstr(&self, address: usize) -> Result<String, String> {
+    pub fn read_cstr(&self, address: usize) -> Result<String, String> {
         Ok(windows_crt::read_cstr(&self.memory, address)?
             .into_iter()
             .map(|b| b as char)

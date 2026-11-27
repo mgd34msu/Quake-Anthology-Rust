@@ -2307,12 +2307,15 @@ pub struct SdlWindowDevice {
     gamma_capability: Option<SdlGammaCapability>,
     gamma_display_index: i64,
     gamma_display_name: String,
-    #[allow(dead_code)]
     driver: Option<String>,
     driver_loaded: bool,
 }
 
 impl SdlWindowDevice {
+    /// Configured OpenGL library/driver override, if any.
+    pub fn driver(&self) -> Option<&str> {
+        self.driver.as_deref()
+    }
     fn opened(&self) -> Result<(), String> {
         if !self.open {
             return Err("SDL window is closed".to_string());

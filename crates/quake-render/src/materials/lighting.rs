@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Lightstyles, lightmap accumulation and BSPX coordinates.
 //! Port of `src/materials/lighting.ts` (gl_rlight.c/gl_light.c/gl_rsurf.c,
-//! Ironwail and q2repro).
+//! vkQuake and q2repro).
 
 use crate::resources::ImageLevel;
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};

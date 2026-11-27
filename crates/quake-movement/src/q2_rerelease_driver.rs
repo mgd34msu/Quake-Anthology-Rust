@@ -45,8 +45,6 @@ pub struct RereleaseMove<'n, 't> {
     pm_waterfriction: f64,
     pm_waterspeed: f64,
     flight: bool,
-    #[allow(dead_code)]
-    strafejump: bool,
     speed_multiplier: f64,
     accepted_bounds: Option<quake_contracts::math::Bounds>,
     accepted_duck: i32,
@@ -91,7 +89,6 @@ impl<'n, 't> RereleaseMove<'n, 't> {
             pm_friction: 6.0,
             pm_waterfriction: 1.0,
             pm_waterspeed: 400.0,
-            strafejump: false,
             flight,
             speed_multiplier,
             accepted_bounds: pm.previous_bounds,

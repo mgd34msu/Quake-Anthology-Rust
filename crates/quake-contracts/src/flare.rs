@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod flare;` to crates/quake-contracts/src/lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Scene flare contracts.
 //! Port of `src/contracts/flare.ts` (`SceneFlare`).

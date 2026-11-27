@@ -252,9 +252,7 @@ pub fn pickup_faded(time: i32, pickup_time: i32) -> Option<f64> {
 /// product/shared-state gates, and emits the source corner order.
 pub struct ClientHudCorners {
     product_is_missionpack: bool,
-    #[allow(dead_code)]
     state_product_is_missionpack: bool,
-    #[allow(dead_code)]
     static_product_is_missionpack: bool,
     previous_times: [i32; 4],
     fps_index: i32,
@@ -289,6 +287,14 @@ impl ClientHudCorners {
             fps_index: 0,
             previous_milliseconds: 0,
         })
+    }
+
+    pub fn state_product_is_missionpack(&self) -> bool {
+        self.state_product_is_missionpack
+    }
+
+    pub fn static_product_is_missionpack(&self) -> bool {
+        self.static_product_is_missionpack
     }
 
     pub fn require_base(&self, source_name: &str) -> Result<(), String> {

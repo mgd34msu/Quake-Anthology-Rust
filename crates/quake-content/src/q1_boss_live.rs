@@ -83,7 +83,6 @@ fn health(game: &Q1EntityServices, token: u64) -> f64 {
     game.host.health_of(token)
 }
 
-#[allow(dead_code)]
 fn get_ref(game: &Q1EntityServices, token: u64, key: &str) -> Option<u64> {
     game.entity(token)?
         .fields
@@ -91,7 +90,6 @@ fn get_ref(game: &Q1EntityServices, token: u64, key: &str) -> Option<u64> {
         .and_then(|v| v.parse::<u64>().ok())
 }
 
-#[allow(dead_code)]
 fn set_ref(game: &mut Q1EntityServices, token: u64, key: &str, value: Option<u64>) {
     if let Some(actor) = game.entity_mut(token) {
         match value {

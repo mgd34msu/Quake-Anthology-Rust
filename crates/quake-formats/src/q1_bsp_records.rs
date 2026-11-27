@@ -3,7 +3,7 @@
 //! Port of `src/formats/q1-map/records.ts` (`readPlanes`,
 //! `readNodes`, `readClipnodes`, `readLeaves`, `readEdges`,
 //! `readFaces`, `readTextureInfo`, `readModels`): binary lump
-//! decoding adapted from the reference port and Ironwail
+//! decoding adapted from WinQuake and vkQuake
 //! `gl_model.c`. GPL-2.0-or-later.
 
 #[derive(Clone, Copy, Debug, PartialEq)]

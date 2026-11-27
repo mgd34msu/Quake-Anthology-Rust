@@ -5,8 +5,6 @@
 //! it is never a fabricated native return value. Live over the
 //! `AbiProcessorSnapshot` capture/restore seam (`captureAbiProcessorState`
 //! / `restoreAbiProcessorState` in `guest/abi/runner.ts`).
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_invocations;` to `lib.rs`.
 
 use std::collections::HashMap;
 use std::rc::Rc;

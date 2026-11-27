@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Replacement conventions from Ironwail and q2repro.
+//! Replacement conventions from Quake Rerelease and q2repro.
 //! Port of `src/formats/q3-model/replacements.ts`.
 
 use crate::md5::DecodedMd5Model;

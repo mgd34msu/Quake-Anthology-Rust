@@ -6,9 +6,6 @@
 //! `src/guest/runtime/system-v/locale.ts` (`SystemVClassicLocale`)
 //! plus the `libc`-side ctype kernels in `crate::system_v_libc`.
 //!
-//! NEEDS-LIB-REGISTRATION: add `pub mod system_v_iostream;` to
-//! `crates/quake-guest/src/lib.rs` next to `pub mod system_v_libc;`.
-//!
 //! Guest addresses are `u64` flat-memory offsets. Vtable dispatch of
 //! facet virtuals stays on the caller seam: this module names every
 //! unsupported virtual (`__guest_<facet>_virtual_<slot>`) exactly like

@@ -584,8 +584,7 @@ impl<'a> ScriptLexer<'a> {
         ScriptLexer::new_storage(storage, path, options.flags, max_token_length)
     }
 
-    #[allow(dead_code)]
-    fn is_storage(&self) -> bool {
+    pub fn is_storage(&self) -> bool {
         matches!(self.source, LexerSource::Storage(_))
     }
 
@@ -661,8 +660,7 @@ impl<'a> ScriptLexer<'a> {
         }
     }
 
-    #[allow(dead_code)]
-    fn top_byte(&self) -> Option<u8> {
+    pub fn top_byte(&self) -> Option<u8> {
         let offset = self.offset() as usize;
         if offset >= self.source_length() as usize {
             return None;

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_weapon;` to `lib.rs`.
 //! Native rerelease weapon-behavior runtime.
 //! Port of `bindNativeWeaponProfile` in
 //! `src/compat/q2/rerelease/weapon-behavior-profile.ts`: the

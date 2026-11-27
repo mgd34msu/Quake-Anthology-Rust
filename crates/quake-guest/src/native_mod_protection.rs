@@ -7,8 +7,6 @@
 //! (`scalar` / `transfer` / `invoke` via `GuestCallRunner`
 //! dispatch); canonical client / combat / inventory wiring stays
 //! host-side (cross-crate remainder).
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_protection;` to `lib.rs`.
 
 use std::collections::HashMap;
 
@@ -147,13 +145,16 @@ pub struct NativeModProtection {
     instance: String,
     counters: Vec<Counter>,
     entries: HashMap<ActorId, (ClientId, Vec<ReservationHandle>, bool)>,
-    #[allow(dead_code)]
     stages: Vec<Stage>,
     active: bool,
     ops: ProtectionOps,
 }
 
 impl NativeModProtection {
+    pub fn stages(&self) -> &[Stage] {
+        &self.stages
+    }
+
     pub fn new(
         definitions: Vec<ProtectionDefinition>,
         declaration: ProtectionDeclaration,
@@ -243,8 +244,7 @@ impl NativeModProtection {
         items
     }
 
-    #[allow(dead_code)]
-    fn storage(&self) -> Option<NativeModArmorState> {
+    pub fn storage(&self) -> Option<NativeModArmorState> {
         let _ = self.declaration.entity_record.clone();
         let definition = ArmorDefinition::Source {
             regular: self
@@ -548,17 +548,5 @@ impl NativeModProtection {
 
     pub fn is_active(&self) -> bool {
         self.active
-    }
-}
-
-#[allow(dead_code)]
-trait ActorEq {
-    fn equals_unused(&self, other: &ActorId) -> bool;
-}
-
-#[allow(dead_code)]
-impl ActorEq for ActorId {
-    fn equals_unused(&self, other: &ActorId) -> bool {
-        self.equals(other)
     }
 }

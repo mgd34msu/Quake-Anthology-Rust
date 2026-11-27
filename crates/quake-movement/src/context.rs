@@ -96,7 +96,6 @@ pub struct MovementContext<'a> {
     actor: OwnedActor,
     environment: MovementEnvironment,
     shape: TraceShape,
-    #[allow(dead_code)]
     current_bounds: Option<Bounds>,
     options: MovementOptions<'a>,
     source_mode: i32,
@@ -114,7 +113,7 @@ impl<'a> MovementContext<'a> {
         actor: OwnedActor,
         environment: MovementEnvironment,
         shape: TraceShape,
-        #[allow(dead_code)] current_bounds: Option<Bounds>,
+        current_bounds: Option<Bounds>,
         source_mode: i32,
         options: MovementOptions<'a>,
     ) -> Self {
@@ -133,6 +132,10 @@ impl<'a> MovementContext<'a> {
             contacts: Vec::new(),
             effects: Vec::new(),
         }
+    }
+
+    pub fn current_bounds(&self) -> Option<&Bounds> {
+        self.current_bounds.as_ref()
     }
 
     pub fn project_client_mode(&mut self) {

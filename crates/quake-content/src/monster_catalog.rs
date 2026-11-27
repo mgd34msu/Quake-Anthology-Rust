@@ -187,21 +187,3 @@ pub fn monster_resources(
     }
     Ok(resources)
 }
-
-/// `defaultMonsterRoster` availability placeholder: the default definition
-/// is always the first source's first creature.
-#[allow(dead_code)]
-fn _default_roster_entry(
-    sources: &[MonsterSourceDefinition],
-) -> Option<MonsterDefinitionReference> {
-    sources.iter().next().and_then(|source| {
-        source
-            .creatures
-            .first()
-            .map(|(classname, _)| MonsterDefinitionReference {
-                content: String::new(),
-                provider: source.provider.clone(),
-                classname: classname.clone(),
-            })
-    })
-}

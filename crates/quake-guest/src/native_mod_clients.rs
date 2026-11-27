@@ -9,8 +9,6 @@
 //! Canonical client services and source-call dispatch answer
 //! through the seam closures; the companions `qc_mod_clients.rs`
 //! and `qvm_mod_clients.rs` use the same shape.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_clients;` to `lib.rs`.
 
 use std::collections::{HashMap, HashSet};
 

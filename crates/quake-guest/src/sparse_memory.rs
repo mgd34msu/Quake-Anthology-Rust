@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Sparse guest memory.
-//! NEEDS-LIB-REGISTRATION: add `pub mod sparse_memory;` to
-//! `crates/quake-guest/src/lib.rs`.
 //!
 //! Port of `src/guest/core/memory.ts` (`SparseGuestMemory`).
 //!
@@ -291,16 +289,6 @@ struct Slab {
     next: usize,
 }
 
-#[allow(dead_code)]
-struct WriteObserver {
-    sequence: u64,
-    chunks: Vec<Chunk>,
-    ranges: Vec<WatchedRange>,
-    // erased callback: `&mut self` via interior mutability is avoided by
-    // storing an index into the memory's callback table.
-    id: usize,
-}
-
 #[derive(Clone, Debug)]
 struct WatchedRange {
     storage_id: usize,
@@ -311,19 +299,13 @@ struct WatchedRange {
 }
 
 struct StoredObserver {
-    #[allow(dead_code)]
     sequence: u64,
-    #[allow(dead_code)]
-    chunk_count: usize,
     ranges: Vec<WatchedRange>,
     callback: Box<dyn FnMut(&[GuestWrittenRange])>,
 }
 
-#[allow(dead_code)]
 const PAGE_BYTES: usize = 4096;
 const PAGES_PER_SLAB: usize = 64;
-#[allow(dead_code)]
-const OBSERVER_PAGE_BYTES: usize = 4096;
 
 static NEXT_ADDRESS_SPACE: AtomicU64 = AtomicU64::new(1);
 static NEXT_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1580,7 +1562,6 @@ impl SparseGuestMemory {
             id,
             StoredObserver {
                 sequence,
-                chunk_count: chunks.len(),
                 ranges,
                 callback,
             },

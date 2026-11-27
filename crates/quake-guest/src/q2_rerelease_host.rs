@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Rerelease host dispatch: actor lifetimes, spatial filter, trace
 //! encoding, surface cache, and foreign-actor projections.
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_host;` to lib.rs
 
 use std::collections::{HashMap, HashSet};
 
@@ -189,21 +188,20 @@ pub enum HostImportResult {
     Aggregate(Vec<u8>),
 }
 
-#[allow(dead_code)]
 impl HostImportCall {
-    fn integer(&self, index: usize) -> i64 {
+    pub fn integer(&self, index: usize) -> i64 {
         match self.args.get(index) {
             Some(HostValue::Int(v)) => *v,
             _ => 0,
         }
     }
-    fn pointer(&self, index: usize) -> Option<u64> {
+    pub fn pointer(&self, index: usize) -> Option<u64> {
         match self.args.get(index) {
             Some(HostValue::Pointer(p)) => *p,
             _ => None,
         }
     }
-    fn required_pointer(&self, index: usize) -> u64 {
+    pub fn required_pointer(&self, index: usize) -> u64 {
         self.pointer(index).expect("pointer argument is required")
     }
 }

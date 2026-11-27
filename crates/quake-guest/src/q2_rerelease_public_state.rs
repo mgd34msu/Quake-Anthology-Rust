@@ -5,8 +5,6 @@
 //! `g_local.h` private members. Buffers are raw little-endian guest
 //! images; field offsets come from the `layouts.ts` member lists below
 //! laid out with the same `structure()` algorithm.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_public_state;` to `lib.rs`.
 
 use quake_contracts::math::Vec3;
 use quake_contracts::protocol::{Q2RereleaseEntityState, Q2RereleasePlayerState};

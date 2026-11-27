@@ -499,8 +499,6 @@ struct ConsoleMessageCell {
     memory: SharedMemory,
     allocation: BotMemoryAllocation,
     offset: usize,
-    #[allow(dead_code)]
-    pointer: u32,
 }
 
 impl ConsoleMessageCell {
@@ -508,13 +506,11 @@ impl ConsoleMessageCell {
         memory: SharedMemory,
         allocation: BotMemoryAllocation,
         offset: usize,
-        pointer: u32,
     ) -> ConsoleMessageCell {
         ConsoleMessageCell {
             memory,
             allocation,
             offset,
-            pointer,
         }
     }
     fn handle(&self) -> i32 {
@@ -906,10 +902,7 @@ impl<'a> BotChatLibrary<'a> {
         }
         let cell = self.console_cells.get(&word)?;
         Some(ConsoleMessageCellView {
-            pointer: word,
             handle: cell.handle(),
-            next: cell.link(272),
-            prev: cell.link(268),
         })
     }
 
@@ -1368,7 +1361,6 @@ impl<'a> BotChatLibrary<'a> {
                 Rc::clone(&self.memory),
                 heap,
                 index * CONSOLE_MESSAGE_BYTES,
-                pointer,
             );
             cell.set_link(268, previous.unwrap_or(0));
             match previous {
@@ -3109,12 +3101,7 @@ impl<'a> BotChatLibrary<'a> {
             }
             self.console_cells.insert(
                 *pointer as u32,
-                ConsoleMessageCell::new(
-                    Rc::clone(&self.memory),
-                    allocation,
-                    *offset as usize,
-                    *pointer as u32,
-                ),
+                ConsoleMessageCell::new(Rc::clone(&self.memory), allocation, *offset as usize),
             );
         }
         let console_cell = |pointer: i64| -> Result<Option<u32>, String> {
@@ -3367,13 +3354,8 @@ fn restore_randoms(
     Ok(lists)
 }
 
-#[allow(dead_code)]
 struct ConsoleMessageCellView {
-    pointer: u32,
     handle: i32,
-    next: u32,
-    #[allow(dead_code)]
-    prev: u32,
 }
 
 fn chat_allocation(chat: &ChatInitial) -> BotMemoryAllocation {

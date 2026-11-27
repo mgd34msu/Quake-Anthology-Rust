@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod qc_derivation;` to `lib.rs`.
 //! QuakeC program-walking derivation layer for the q1 id1-family
 //! content modules (`src/content/q1/quakec/*.ts`).
 //!

@@ -405,13 +405,16 @@ pub struct QcModProtectionLive {
     entries: std::collections::HashMap<quake_contracts::identity::ActorId, Vec<LiveLane>>,
     clients: std::collections::HashMap<quake_contracts::identity::ActorId, ClientId>,
     stages: Vec<LiveStage>,
-    #[allow(dead_code)]
     regions_ok: bool,
     definitions: std::collections::HashMap<String, ModQcProtection>,
     regions: Vec<ModQcArmorStage>,
 }
 
 impl QcModProtectionLive {
+    pub fn regions_ok(&self) -> bool {
+        self.regions_ok
+    }
+
     pub fn new(regions_ok: bool) -> Self {
         Self {
             entries: std::collections::HashMap::new(),

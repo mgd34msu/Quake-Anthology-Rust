@@ -23,9 +23,9 @@ use quake_contracts::numeric::{ArithmeticProfile, FloatToIntProfile, NumericProf
 
 use crate::fast_vm::{CompiledQcProgram, FastQcOp};
 
-/// Number of rotating `pr_string_temp` slots (QuakeSpasm `STRINGTEMP_BUFFERS`).
+/// Number of rotating `pr_string_temp` slots (vkQuake `pr_cmds.c` `STRINGTEMP_BUFFERS`).
 pub const QC_STRINGTEMP_BUFFERS: usize = 16;
-/// Minimum capacity per rotating temp string slot (QuakeSpasm `STRINGTEMP_LENGTH`).
+/// Minimum capacity per rotating temp string slot (vkQuake `pr_cmds.c` `STRINGTEMP_LENGTH`).
 const QC_STRINGTEMP_LENGTH: usize = 1024;
 const QC_STRINGTEMP_NAMES: [&str; QC_STRINGTEMP_BUFFERS] = [
     "pr_string_temp_0",
@@ -108,7 +108,7 @@ impl QcStrings {
     }
 
     /// Allocate into the 16-slot rotating `pr_string_temp` ring buffer
-    /// (`quakespasm/Quake/pr_cmds.c:25-33`) so multi-`ftos`/`vtos` calls
+    /// (`vkquake/Quake/pr_cmds.c:25-33`) so multi-`ftos`/`vtos` calls
     /// in a single expression never clobber each other.
     pub fn alloc_temp_string(&mut self, text: &str) -> Result<i32, QcFault> {
         self.temp_string_index = (self.temp_string_index + 1) & (QC_STRINGTEMP_BUFFERS - 1);

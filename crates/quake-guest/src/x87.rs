@@ -285,8 +285,7 @@ fn encode_binary_hi(bits: &BigUint) -> bool {
     (high & 0x7fff) == 0 && bits.low_u64() != 0
 }
 
-#[allow(dead_code)]
-pub(crate) fn push_raw(state: &mut X87State, bits: &BigUint) -> Result<(), X87Error> {
+pub fn push_raw(state: &mut X87State, bits: &BigUint) -> Result<(), X87Error> {
     let next = (top(state) + 7) & 7;
     let mut bits = bits.clone();
     if tag(state, next) != 3 {

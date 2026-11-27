@@ -21,8 +21,8 @@ pub fn output_gamma_table(gamma: f64) -> Result<Option<Vec<u8>>, String> {
     .map_err(|error| format!("{error:?}"))
 }
 
-/// Apply an authentic full-screen sinusoidal underwater pixel warp post-process
-/// (matching Ironwail's safe-area `warpscale_fragment_shader`) from `src` RGBA8
+/// Apply an opt-in full-screen sinusoidal underwater pixel warp post-process
+/// (safe-area screen warp matching `gl_output_gamma::FRAGMENT_SHADER`) from `src` RGBA8
 /// pixels into `dst` RGBA8 pixels.
 ///
 /// - Opt-in: when `strength <= 0.0` (or non-finite), copies `src` into `dst`

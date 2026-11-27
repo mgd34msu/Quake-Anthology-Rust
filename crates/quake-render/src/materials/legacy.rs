@@ -692,8 +692,8 @@ pub fn prepare_legacy_material_batches(
         }
     }
     if let Some(fullbright) = context.fullbright {
-        // Additive blending (One, One) with AlphaTest::None matches QuakeSpasm
-        // `r_world.c` `R_DrawTextureChains_Glow` so bilinear filtering against
+        // Additive blending (One, One) with AlphaTest::None matches the Q1
+        // fullbright glow pass so bilinear filtering against
         // transparent black (0,0,0,0) fullbright mask texels never bleeds a
         // dark halo around glowing pixels.
         let fb_r = (tint.x / 255.0) * alpha;
@@ -940,7 +940,7 @@ pub fn split_q1_sky_texture(image: &RenderImage) -> SplitSkyTexture {
     }
 }
 
-/** Ironwail Sky_LoadTextureQ64: upper translucent foreground and lower indexed background. */
+/** vkQuake `gl_sky.c` `Sky_LoadTextureQ64`: upper translucent foreground and lower indexed background. */
 pub fn split_q64_sky_texture(image: &RenderImage) -> SplitSkyTexture {
     let (level, palette_colors) = match image {
         RenderImage::Indexed8 {

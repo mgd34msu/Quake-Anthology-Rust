@@ -6,8 +6,6 @@
 //! batching; these records retain the originating canonical attack.
 //! Live over the `native_mod_provider` scalar dispatch plus the
 //! injected memory/actor seams.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_deferred;` to `lib.rs`.
 
 use std::collections::HashMap;
 

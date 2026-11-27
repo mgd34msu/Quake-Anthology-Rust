@@ -30,7 +30,6 @@ use quake_contracts::numeric::NumericProfile;
 
 use crate::fast_vm::{CompiledQvmProgram, FastQvmOp};
 use crate::qvm_cgame_body::{BodyHostCall, QvmSceneBodySubmissions};
-use crate::qvm_common::QvmCalendar;
 use crate::qvm_game_data::QvmGameData;
 use crate::qvm_game_data_view::GameDataView;
 use crate::qvm_game_memory::GameMemory;
@@ -409,17 +408,12 @@ struct ObserverEntry {
 struct ObserverScope {
     instruction_index: usize,
     stack: usize,
-    #[allow(dead_code)]
-    return_pc: usize,
     operand_depth: usize,
     call: QvmFunctionCall,
 }
 
 struct WordEditScope {
-    #[allow(dead_code)]
     stack: usize,
-    #[allow(dead_code)]
-    return_pc: usize,
     base: usize,
     saved: Vec<(usize, i32)>,
 }
@@ -434,9 +428,7 @@ struct CounterScope {
     remaining: u64,
 }
 
-#[allow(dead_code)]
 struct ActiveRegionEval {
-    instruction_index: usize,
     region: RegionEvaluation,
     inputs: Vec<i32>,
     frame_size: usize,
@@ -1388,7 +1380,6 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             .saturating_sub(8 + 10 * 4)
             .max(stack_start);
         self.region_eval = Some(ActiveRegionEval {
-            instruction_index,
             region: region.clone(),
             inputs: inputs.to_vec(),
             frame_size,
@@ -2590,7 +2581,6 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     let saved = self.apply_word_edits(entry_sp + 8, argument_bytes, &edits)?;
                     edit_scopes.push(WordEditScope {
                         stack: entry_sp,
-                        return_pc: usize::MAX,
                         base: entry_sp + 8,
                         saved,
                     });
@@ -3189,7 +3179,6 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                                     self.apply_word_edits(sp + 8, argument_bytes, &edits)?;
                                 edit_scopes.push(WordEditScope {
                                     stack: sp,
-                                    return_pc,
                                     base: sp + 8,
                                     saved,
                                 });
@@ -3219,7 +3208,6 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                                     active_observers.push(ObserverScope {
                                         instruction_index: target_index,
                                         stack: sp,
-                                        return_pc,
                                         operand_depth,
                                         call,
                                     });
@@ -3244,7 +3232,6 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                                     active_observers.push(ObserverScope {
                                         instruction_index: target_index,
                                         stack: sp,
-                                        return_pc,
                                         operand_depth,
                                         call,
                                     });
@@ -3260,7 +3247,6 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                                 active_observers.push(ObserverScope {
                                     instruction_index: target_index,
                                     stack: sp,
-                                    return_pc,
                                     operand_depth,
                                     call,
                                 });
@@ -4049,21 +4035,4 @@ pub fn qvm_api_identity(role: QvmRole, profile: AbiProfile) -> Q3ApiIdentity {
         QvmRole::Cgame => Q3ApiIdentity::Q3Cgame { version },
         QvmRole::Ui => Q3ApiIdentity::Q3Ui { version },
     }
-}
-
-#[allow(dead_code)]
-fn _assert_types() {
-    let _: fn() = || {
-        let _: QvmCalendar = QvmCalendar {
-            second: 0,
-            minute: 0,
-            hour: 0,
-            day: 0,
-            month: 0,
-            year: 0,
-            weekday: 0,
-            year_day: 0,
-            is_dst: 0,
-        };
-    };
 }

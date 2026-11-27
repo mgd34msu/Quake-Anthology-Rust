@@ -4,9 +4,6 @@
 //! facet vtable, `_Locimp` global, recursive locks, `_Locinfo`
 //! yarn construction/teardown, and the `_Getcvt` shape.
 //!
-//! NEEDS-LIB-REGISTRATION: add `pub mod windows_msvc_locale;` to
-//! `crates/quake-guest/src/lib.rs` next to `pub mod windows_crt;`.
-//!
 //! Guest addresses are `u64` flat-memory offsets. `vtable read-only`
 //! protection is recorded as a protected range; the guest CPU may
 //! still read the vtable (dispatch goes through the table entries).

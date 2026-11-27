@@ -47,7 +47,6 @@ fn bridge_imul(state: &mut ProcessorState, width: u32, left: u64, right: u64) ->
 
 /// Word (u32) indices into the register file (2 words per register).
 pub const EAX_WORD: usize = 0;
-#[allow(dead_code)]
 pub const ECX_WORD: usize = 2;
 pub const EDX_WORD: usize = 4;
 pub const ESP_WORD: usize = 8;

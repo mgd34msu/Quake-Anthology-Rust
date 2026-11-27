@@ -2,7 +2,7 @@
 //! Command dialect and context.
 //! Port of `src/contracts/common.ts`.
 
-use crate::identity::{ClientId, ProviderId, SeatId, SessionId};
+use crate::identity::{ClientId, SeatId, SessionId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandDialect {
@@ -95,8 +95,3 @@ pub enum CvarInfoTarget {
 }
 
 pub type ModuleIdentity = String;
-
-#[allow(dead_code)]
-fn _assert_types() {
-    let _ = std::mem::size_of::<ProviderId>();
-}

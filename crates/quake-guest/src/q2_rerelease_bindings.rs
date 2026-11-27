@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Rerelease state bindings: world profile, pickup profile, weapon
 //! declarations, combat / movement / public / source state.
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_bindings;` to lib.rs
 
 use std::collections::{HashMap, HashSet};
 

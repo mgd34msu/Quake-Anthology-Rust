@@ -6,8 +6,6 @@
 //! (`withRereleasePrimaryProtection`). The armor/traits derivations live
 //! in `q2_rerelease_bindings.rs`; this module reads and writes the
 //! source-private bytes through the layout offsets below.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_combat_binding;` to `lib.rs`.
 
 use std::collections::HashMap;
 

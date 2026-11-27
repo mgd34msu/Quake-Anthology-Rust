@@ -3,8 +3,6 @@
 //! Port of `describeQcHost` and `loadMountedQcProgram` from
 //! `src/compat/qc/profile.ts` (the IO + layout legs over the
 //! pure kernels in `qc_profile.rs`).
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod qc_profile_live;` to `lib.rs`.
 
 use crate::qc_builtins::QcBuiltinRegistry;
 use crate::qc_profile::{

@@ -8,8 +8,6 @@
 //! `quake-guest` does not depend on `quake-content`). Foreign
 //! attacks keep their provenance; only the arguments entering Q2
 //! are lowered.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_damage;` to `lib.rs`.
 
 use quake_contracts::gameplay::{
     ArmorDamageFlags, AttackProvenanceCause, DamageRequest, Q2NativeCause,

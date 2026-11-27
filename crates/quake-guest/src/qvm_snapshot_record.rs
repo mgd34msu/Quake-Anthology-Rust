@@ -6,8 +6,6 @@
 //! `writeSourceQvmGameState`, plus `qvmUserCommandLayout` and the
 //! `writeQvmUserCommand` / `readQvmUserCommand` legs reusing
 //! `qvm_entity_record` and `qvm_player_record` kernels.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod qvm_snapshot_record;` to `lib.rs`.
 
 use crate::qvm_memory::QvmMemory;
 use crate::qvm_user_command::QvmAbiProfile;

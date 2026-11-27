@@ -7,8 +7,6 @@
 //! `qvmClientStateSyscall` (`client-state-syscalls.ts`) with the
 //! dispatcher patterns from `qvm_client_game.rs` / `qvm_server_game.rs`:
 //! real guest-memory writes, host traits, and `None` for unhandled.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod qvm_client_traps;` to `lib.rs`.
 
 use crate::qvm_game_state::{write_qvm_game_state, QvmGameState};
 use crate::qvm_memory::QvmMemory;

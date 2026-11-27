@@ -1092,11 +1092,14 @@ pub struct ChatGraphString {
     owner: ChatGraphMemory,
     allocation: BotMemoryAllocation,
     pointer: u32,
-    #[allow(dead_code)]
     offset: usize,
 }
 
 impl ChatGraphString {
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
     pub fn text(&self) -> String {
         self.owner.string_text(self.pointer)
     }
@@ -1863,9 +1866,7 @@ fn token_string(token: &ScriptToken) -> Option<String> {
 }
 
 pub struct ChatDataParser<'a, R: IncludeResolver> {
-    #[allow(dead_code)]
     source: &'a mut ScriptSourceReader<'static, R>,
-    #[allow(dead_code)]
     path: String,
     location_path: String,
     location_line: i32,
@@ -1883,6 +1884,14 @@ pub struct ChatDataParser<'a, R: IncludeResolver> {
 }
 
 impl<'a, R: IncludeResolver> ChatDataParser<'a, R> {
+    pub fn source(&self) -> &ScriptSourceReader<'static, R> {
+        self.source
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn new(
         source: &'a mut ScriptSourceReader<'static, R>,
         path: &str,

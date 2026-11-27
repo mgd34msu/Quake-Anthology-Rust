@@ -124,11 +124,14 @@ pub struct VmRegistryLive {
     debug_level: i32,
     print: String, // buffered print output for tests
     print_log: Vec<String>,
-    #[allow(dead_code)]
     profile_kind: bool, // true=debug
 }
 
 impl VmRegistryLive {
+    pub fn is_debug_profile(&self) -> bool {
+        self.profile_kind
+    }
+
     pub fn new() -> Self {
         Self {
             slots: (0..VM_SLOTS)

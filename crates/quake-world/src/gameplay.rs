@@ -2190,7 +2190,6 @@ pub fn restore_weapon_behavior_checkpoint(
 
 /// `Q1DamageSourceEffects` in `world/gameplay/policies.ts` (Rust hook
 /// shape: closures behind a trait object, mirroring the TS option).
-#[allow(dead_code)]
 pub trait Q1DamageSourceEffects {
     /// `beforeQuad`: may cancel or rewrite the pre-quad amount.
     fn before_quad(&self, amount: f32) -> Option<Result<f32, String>> {

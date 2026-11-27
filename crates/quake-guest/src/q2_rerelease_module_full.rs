@@ -4,8 +4,6 @@
 //! (`RereleaseGuestModule`, `fitRereleaseText`, `MissingRereleaseImport`,
 //! `guestPointer`/`guestInt`/`guestBool`, `resultPointer`): one
 //! interpreter, memory and synchronous runner serve both API tables.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_module_full;` to `lib.rs`.
 
 use std::collections::BTreeMap;
 
@@ -330,13 +328,6 @@ impl EntityTable {
     }
 }
 
-#[allow(dead_code)]
-struct EquipmentScope {
-    client: u64,
-    value: EquipmentMovement,
-    applied: bool,
-}
-
 /// `RereleaseGuestModule` in `module.ts`.
 pub struct RereleaseGuestModule<R, H> {
     memory: RereleaseMemory,
@@ -352,7 +343,7 @@ pub struct RereleaseGuestModule<R, H> {
     command_depth: usize,
     movement: Option<u64>,
     input_bound: bool,
-    equipment: Vec<EquipmentScope>,
+    equipment_depth: usize,
 }
 
 impl<R: RereleaseRunner, H: RereleaseImportHost> RereleaseGuestModule<R, H> {
@@ -396,7 +387,7 @@ impl<R: RereleaseRunner, H: RereleaseImportHost> RereleaseGuestModule<R, H> {
             command_depth: 0,
             movement: None,
             input_bound: false,
-            equipment: Vec::new(),
+            equipment_depth: 0,
         })
     }
 
@@ -673,7 +664,7 @@ impl<R: RereleaseRunner, H: RereleaseImportHost> RereleaseGuestModule<R, H> {
     }
 
     fn release_movement(&mut self) {
-        if self.input_bound || !self.equipment.is_empty() {
+        if self.input_bound || self.equipment_depth > 0 {
             return;
         }
         self.movement = None;
@@ -714,12 +705,9 @@ impl<R: RereleaseRunner, H: RereleaseImportHost> RereleaseGuestModule<R, H> {
         let mut buffer = vec![0u8; USERCMD_BYTE_LENGTH];
         write_rerelease_user_command(&mut buffer, &command);
         self.memory.write_bytes(address, &buffer);
-        if let Some(value) = equipment {
-            self.equipment.push(EquipmentScope {
-                client: client.address,
-                value,
-                applied: false,
-            });
+        let had_equipment = equipment.is_some();
+        if had_equipment {
+            self.equipment_depth += 1;
         }
         let result = self.call_game(
             "ClientThink",
@@ -728,7 +716,9 @@ impl<R: RereleaseRunner, H: RereleaseImportHost> RereleaseGuestModule<R, H> {
                 guest_pointer(Some(address)),
             ],
         );
-        self.equipment.pop();
+        if had_equipment {
+            self.equipment_depth -= 1;
+        }
         self.release_movement();
         self.command_depth -= 1;
         result?;

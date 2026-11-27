@@ -42,17 +42,11 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
-    #[allow(dead_code)]
-    end: usize,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> BitReader<'a> {
-        BitReader {
-            data,
-            bit: 0,
-            end: 0,
-        }
+        BitReader { data, bit: 0 }
     }
 
     fn read(&mut self, count: usize) -> Option<u32> {
