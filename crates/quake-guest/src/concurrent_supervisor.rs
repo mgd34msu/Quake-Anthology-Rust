@@ -923,7 +923,7 @@ impl ConcurrentGuestRuntime for QuakeCGuestRuntime {
         if ctx.composition != ModCompositionMode::Observe {
             self.sync_to_shared(ctx.entities);
         }
-        ctx.events.extend(tick_events.borrow_mut().drain(..));
+        ctx.events.append(&mut *tick_events.borrow_mut());
         Ok(())
     }
 }
@@ -1678,7 +1678,7 @@ impl ConcurrentGuestRuntime for Q3QvmGuestRuntime {
 
         // Clear scoped trace host pointer before leaving `step_tick`.
         self.module.host_mut().trace_host = None;
-        ctx.events.extend(self.module.host_mut().events.drain(..));
+        ctx.events.append(&mut self.module.host_mut().events);
         call_res?;
 
         if ctx.composition != ModCompositionMode::Observe {

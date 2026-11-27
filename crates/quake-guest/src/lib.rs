@@ -216,7 +216,7 @@ pub use pe::{
     PeSection, UnwindRecord, DIRECTORY_EXCEPTION, DIRECTORY_LOAD_CONFIG,
 };
 
-pub use map::{map_pe_image, MappedImage, PeError};
+pub use map::{map_pe_image, map_pe_into_sparse_memory, MappedImage, PeError};
 
 pub use relocate::{apply_relocations, IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW};
 
@@ -247,10 +247,12 @@ pub use fast_vm::{
     FastQcOp, FastQcState, FastQvmOp, FastQvmState,
 };
 pub use native_so::{
-    classic_game_import_table, host_elf_abi, rerelease_game_import_table,
-    validate_native_elf_bytes, validate_native_elf_file, ClassicGameExportC, ClassicGameImportC,
-    ElfNativeAbiInfo, NativeQ2Library, NativeQ3Library, RereleaseGameExportC, RereleaseGameImportC,
-    Q2_CLASSIC_API_VERSION, Q2_RERELEASE_API_VERSION,
+    classic_game_import_table, detect_guest_module_format, host_elf_abi,
+    rerelease_game_import_table, validate_native_elf_bytes, validate_native_elf_file,
+    ClassicGameExportC, ClassicGameImportC, ElfNativeAbiInfo, GuestModuleFormat, NativeQ2Library,
+    NativeQ3Library, RereleaseCsurfaceC, RereleaseCvarC, RereleaseGameExportC,
+    RereleaseGameImportC, RereleaseTraceC, RereleaseUsercmdC, Q2_CLASSIC_API_VERSION,
+    Q2_RERELEASE_API_VERSION,
 };
 pub use natives::{dispatch_trap, native_name, trap_arity, QvmNative, TrapCall};
 pub use q2_emulated_dll::{EmulatedQ2DllHost, EmulatedQ2Edition};
