@@ -578,7 +578,12 @@ fn parse_actor_slot(value: &Value, path: &str) -> Result<ActorSlotCheckpoint, Sa
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let lifetime = match kind {
-        "free" => ActorLifetime::Free { freed_at: None },
+        "free" => ActorLifetime::Free {
+            freed_at: lifetime_value
+                .get("freedAt")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        },
         "active" => {
             let owner = lifetime_value
                 .get("owner")
