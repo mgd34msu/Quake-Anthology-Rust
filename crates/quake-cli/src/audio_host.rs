@@ -549,7 +549,6 @@ impl LiveAudioHost {
     }
 
     /// Configure enhanced spatial audio (HRTF binaural + BSP room EFX reverb, Item 22).
-    #[allow(dead_code)]
     pub fn set_spatial_options(
         &mut self,
         hrtf_enabled: bool,
@@ -578,7 +577,6 @@ impl LiveAudioHost {
     }
 
     /// Compute BSP wall-occlusion gain (`0.08..=1.0`) between listener and sound origin.
-    #[allow(dead_code)]
     pub fn compute_occlusion<F>(&self, sound_origin: Vec3, trace: F) -> f64
     where
         F: Fn(Vec3, Vec3) -> AudioGeometryHit,
@@ -590,7 +588,6 @@ impl LiveAudioHost {
     }
 
     /// Compute frequency-dependent low-pass occlusion factor (`0.0` clear .. `1.0` muffled behind wall).
-    #[allow(dead_code)]
     pub fn compute_occlusion_lpf<F>(&self, sound_origin: Vec3, trace: F) -> f32
     where
         F: Fn(Vec3, Vec3) -> AudioGeometryHit,
@@ -602,7 +599,6 @@ impl LiveAudioHost {
     }
 
     /// Probe surrounding BSP room geometry via 8 rays to dynamically smoothly lerp EFX reverb preset!
-    #[allow(dead_code)]
     pub fn probe_room_environment<F>(&mut self, trace: F)
     where
         F: Fn(Vec3, Vec3) -> AcousticProbeHit,
@@ -638,21 +634,7 @@ impl LiveAudioHost {
         }
     }
 
-    /// Update a moving entity's live wall low-pass occlusion factor (`0.0..=1.0`).
-    #[allow(dead_code)]
-    pub fn update_actor_occlusion(&mut self, slot: usize, occlusion_lpf: f32) {
-        if self.hrtf_enabled || self.reverb_enabled {
-            let _ = self
-                .realtime_tx
-                .try_push(RealtimeAudioCommand::UpdateActorOcclusion {
-                    actor_slot: slot,
-                    occlusion: occlusion_lpf.clamp(0.0, 1.0),
-                });
-        }
-    }
-
     /// Update Q1 BSP leaf ambient levels (`[water, sky, slime, lava]` `0.0..=1.0`).
-    #[allow(dead_code)]
     pub fn set_leaf_ambient_levels(&mut self, levels: [f32; 4]) {
         if self.hrtf_enabled || self.reverb_enabled {
             let _ = self
@@ -1057,31 +1039,8 @@ impl LiveAudioHost {
         }]);
     }
 
-    /// Play a local (head-relative) sound resource from the product catalog.
-    #[allow(dead_code)]
-    pub fn play_local(
-        &mut self,
-        reader: &CatalogSceneAssetReader,
-        family: GameFamily,
-        resource: &str,
-        volume: f64,
-    ) {
-        self.play_ex(
-            reader,
-            family,
-            resource,
-            SoundOrigin::Local,
-            None,
-            None,
-            0,
-            volume,
-            0.0,
-            0.0,
-            None,
-        );
-    }
-
     /// Play a local sound on an explicit Quake channel (e.g., `CHAN_WEAPON = 1`, `CHAN_VOICE = 2`).
+    /// Resources prefixed with `"ui:"` resolve through [`Self::ui_sound_path`].
     pub fn play_local_channel(
         &mut self,
         reader: &CatalogSceneAssetReader,
@@ -1091,10 +1050,14 @@ impl LiveAudioHost {
         volume: f64,
         character_model: Option<&str>,
     ) {
+        let resolved = resource
+            .strip_prefix("ui:")
+            .map(|event| Self::ui_sound_path(family, event))
+            .unwrap_or(resource);
         self.play_ex(
             reader,
             family,
-            resource,
+            resolved,
             SoundOrigin::Local,
             None,
             None,
@@ -1146,40 +1109,8 @@ impl LiveAudioHost {
         );
     }
 
-    /// Play a sound attached to an entity slot (`ActorId`) on an explicit channel & attenuation.
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub fn play_entity(
-        &mut self,
-        reader: &CatalogSceneAssetReader,
-        family: GameFamily,
-        resource: &str,
-        actor_slot: usize,
-        position: Vec3,
-        channel: i64,
-        volume: f64,
-        attenuation: f64,
-    ) {
-        let actor = self.actor_id(actor_slot);
-        let _ = self.engine.update_actor(&actor, position);
-        self.play_ex(
-            reader,
-            family,
-            resource,
-            SoundOrigin::Actor {
-                actor: actor.clone(),
-            },
-            Some(actor),
-            Some((actor_slot, position)),
-            channel,
-            volume,
-            attenuation,
-            0.0,
-            None,
-        );
-    }
-
     /// Play a sound attached to an entity slot with explicit low-pass wall occlusion (`0.0..=1.0`).
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn play_entity_occluded(
         &mut self,
         reader: &CatalogSceneAssetReader,
@@ -1229,18 +1160,6 @@ impl LiveAudioHost {
             (GameFamily::Q3, _) => "sound/misc/menu2.wav",
             _ => "misc/menu1.wav",
         }
-    }
-
-    /// Play a UI menu sound (`enter`/`open`, `move`, `back`/`close`, `reject`/`buzz`).
-    #[allow(dead_code)]
-    pub fn play_ui_sound(
-        &mut self,
-        reader: &CatalogSceneAssetReader,
-        family: GameFamily,
-        event: &str,
-    ) {
-        let path = Self::ui_sound_path(family, event);
-        self.play_local(reader, family, path, 0.75);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,16 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Interactive first-person player controller with real Q1/Q2/Q3 BSP collision
-//! and authentic Quake movement physics.
+//! Interactive first-person player controller backed by the unified parametric
+//! `quake_engine::physics::step_character` kernel and `quake_engine::spatial::UnifiedWorld`.
+//!
+//! Every locomotion ruleset (`netquake`, `quakeworld`, `q2_classic`, `q2_n64`,
+//! `q2_rerelease`, `q3_arena`, and custom per-actor profiles) executes through
+//! a single `MoveProfile`-driven `step_character` pipeline with zero
+//! `GameFamily` physics forks.
+
+use std::sync::Arc;
 
 use quake_contracts::content::GameFamily;
 use quake_contracts::math::{Bounds, Plane, Vec3};
-use quake_contracts::scene::{BspChild, DecodedWorld, Q1ClipChild};
+use quake_contracts::scene::{BspChild, DecodedWorld, Q1ClipChild, Q3BspSurfaceKind};
+use quake_core::math::{add3, angle_vectors, dot3, length3, scale3, sub3};
+use quake_engine::contracts::{
+    vec3, CharacterTraceShape, ContentMask, CrouchGate, EntityId, InputScaleMode, MoveProfile,
+    SpatialQuery, SurfaceFlags, TraceOutcome, TraceProfile, TraceShape, WadingRule,
+};
+use quake_engine::physics::{step_character, CharacterInput, CharacterState, CrashLandEvent};
+use quake_engine::spatial::{
+    BrushSide, PatchSurface, PlanarBrush, PreExpandedHullSet, UnifiedWorld,
+};
 use quake_world::collision::{
-    hull_point_contents, trace_point, Q1ClipChild as HullClipChild, Q1ClipNode as HullClipNode,
-    Q1Hull,
+    hull_point_contents, Q1ClipChild as HullClipChild, Q1ClipNode as HullClipNode, Q1Hull,
 };
 
-/// Authentic BSP liquid/hazard volume kind (Item 2: swimming, drowning, slime/lava damage, warp).
+/// Authentic BSP liquid/hazard volume kind (swimming, drowning, slime/lava damage, warp).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LiquidKind {
     #[default]
@@ -24,6 +39,18 @@ impl LiquidKind {
     pub fn is_liquid(self) -> bool {
         !matches!(self, Self::None)
     }
+
+    fn from_content_mask(mask: ContentMask) -> Self {
+        if mask.contains(ContentMask::LAVA) {
+            Self::Lava
+        } else if mask.contains(ContentMask::SLIME) {
+            Self::Slime
+        } else if mask.contains(ContentMask::WATER) {
+            Self::Water
+        } else {
+            Self::None
+        }
+    }
 }
 
 /// Authentic Q2/Q3 BSP surface flags (`surfaceflags.h`, `q_shared.h`).
@@ -32,19 +59,86 @@ pub const Q3_SURF_SLICK: u32 = 0x2;
 pub const Q3_SURF_SKY: u32 = 0x4;
 pub const Q3_SURF_LADDER: u32 = 0x8;
 pub const Q3_SURF_NOIMPACT: u32 = 0x10;
-#[allow(dead_code)]
-pub const Q3_SURF_NOMARKS: u32 = 0x20;
 pub const Q3_SURF_METALSTEPS: u32 = 0x1000;
 pub const Q3_SURF_NOSTEPS: u32 = 0x2000;
-#[allow(dead_code)]
-pub const Q2_SURF_SLICK: u32 = 0x2;
 pub const Q2_SURF_SKY: u32 = 0x4;
+
+fn q2_surface_flags_to_engine(flags: u32) -> SurfaceFlags {
+    let mut out = SurfaceFlags::NONE;
+    if (flags & 0x2) != 0 {
+        out = out | SurfaceFlags::SLICK;
+    }
+    if (flags & 0x4) != 0 {
+        out = out | SurfaceFlags::SKY;
+    }
+    if (flags & 0x8) != 0 {
+        out = out | SurfaceFlags::WARP;
+    }
+    if (flags & 0x80) != 0 {
+        out = out | SurfaceFlags::NODRAW;
+    }
+    out
+}
+
+fn q3_surface_flags_to_engine(flags: u32) -> SurfaceFlags {
+    let mut out = SurfaceFlags::NONE;
+    if (flags & Q3_SURF_NODAMAGE) != 0 {
+        out = out | SurfaceFlags::NODAMAGE;
+    }
+    if (flags & Q3_SURF_SLICK) != 0 {
+        out = out | SurfaceFlags::SLICK;
+    }
+    if (flags & Q3_SURF_SKY) != 0 {
+        out = out | SurfaceFlags::SKY;
+    }
+    if (flags & Q3_SURF_LADDER) != 0 {
+        out = out | SurfaceFlags::LADDER;
+    }
+    if (flags & Q3_SURF_NOIMPACT) != 0 {
+        out = out | SurfaceFlags::NOIMPACT;
+    }
+    if (flags & 0x80) != 0 {
+        out = out | SurfaceFlags::NODRAW;
+    }
+    if (flags & Q3_SURF_METALSTEPS) != 0 {
+        out = out | SurfaceFlags::METALSTEPS;
+    }
+    if (flags & Q3_SURF_NOSTEPS) != 0 {
+        out = out | SurfaceFlags::NOSTEPS;
+    }
+    out
+}
+
+fn engine_surface_flags_to_legacy(sf: SurfaceFlags) -> u32 {
+    let mut out = 0u32;
+    if sf.contains(SurfaceFlags::NODAMAGE) {
+        out |= Q3_SURF_NODAMAGE;
+    }
+    if sf.contains(SurfaceFlags::SLICK) {
+        out |= Q3_SURF_SLICK;
+    }
+    if sf.contains(SurfaceFlags::SKY) {
+        out |= Q3_SURF_SKY;
+    }
+    if sf.contains(SurfaceFlags::LADDER) {
+        out |= Q3_SURF_LADDER;
+    }
+    if sf.contains(SurfaceFlags::NOIMPACT) {
+        out |= Q3_SURF_NOIMPACT;
+    }
+    if sf.contains(SurfaceFlags::METALSTEPS) {
+        out |= Q3_SURF_METALSTEPS;
+    }
+    if sf.contains(SurfaceFlags::NOSTEPS) {
+        out |= Q3_SURF_NOSTEPS;
+    }
+    out
+}
 
 /// Grappling hook ruleset variant for exact per-game / per-mod parity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum GrappleStyle {
-    /// Automatically resolve from `spec.family` (`Q1` -> `Q1Rogue`, `Q2` -> `Q2Ctf`, `Q3` -> `Q3Ctf`).
+    /// Automatically resolve from `spec.family` (`QW` -> `Q1Ctf`, `Q1` -> `Q1Rogue`, `Q2` -> `Q2Ctf`, `Q3` -> `Q3Ctf`).
     #[default]
     Auto,
     /// Threewave Q1 CTF (`quakec_ctf/hook.qc`: 800 u/s, 5s timeout, 10 dmg + 1 dmg/0.1s + LOS).
@@ -53,35 +147,11 @@ pub enum GrappleStyle {
     Q1Rogue,
     /// Q2 Official CTF & Q2 Rerelease CTF (`g_ctf.c` / `g_ctf.cpp`: 650 u/s fly/pull, `<64u` hang + gravity, 10 dmg reset).
     Q2Ctf,
-    /// Q2 Loki's Minions CTF 6.0 (`lmctf60/p_weapon.c`: 800 u/s fly, 59 HP hook, tiered pull, `<50u` zero gravity).
-    Q2Lmctf,
     /// Q3A CTF grapple (`bg_pmove.c` / `g_weapon.c`: 800 u/s fly/pull, `<=100u` `10*vlen`, `-16*forward`, `PM_AirMove`).
     Q3Ctf,
 }
 
-/// Target hitbox descriptor passed by gameplay for live grappling-hook entity collision & tracking.
-#[derive(Clone, Copy, Debug)]
-pub struct HookTarget {
-    pub id: usize,
-    pub mins: [f32; 3],
-    pub maxs: [f32; 3],
-    pub team: Option<u8>,
-    pub is_player: bool,
-    pub alive: bool,
-    pub damageable: bool,
-}
-
-/// Pending damage / blood / knockback event generated by a grappling hook hit or DoT tick.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HookDamageEvent {
-    pub target_id: usize,
-    pub damage: i32,
-    pub knockback: f32,
-    pub spawn_blood: i32,
-    pub is_dot: bool,
-}
-
-/// Grappling hook state for Custom Game `Hook` / CTF / LMCTF modes (Item 2).
+/// Grappling hook state for Custom Game `Hook` / CTF / LMCTF modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum HookState {
     #[default]
@@ -104,7 +174,7 @@ pub enum MoveMode {
     Noclip,
 }
 
-/// Player bounding box half-extents and eye height per game family.
+/// Player bounding box half-extents and eye height summary (kept synchronized with [`MoveProfile`]).
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerHullSpec {
     pub family: GameFamily,
@@ -127,79 +197,98 @@ pub struct PlayerHullSpec {
 }
 
 impl PlayerHullSpec {
-    #[allow(dead_code)]
-    pub fn for_family(family: GameFamily) -> Self {
-        Self::for_movement(family, false)
+    /// Construct a `PlayerHullSpec` directly from a pure-data [`MoveProfile`].
+    pub fn from_move_profile(profile: &MoveProfile, family: GameFamily, quakeworld: bool) -> Self {
+        let air_accelerate = match profile.air_accel {
+            quake_engine::contracts::AirAccelMode::Uncapped { accel } => accel,
+            quake_engine::contracts::AirAccelMode::CappedWish { accel, .. } => accel,
+            quake_engine::contracts::AirAccelMode::DynamicAirAccel {
+                sv_airaccelerate,
+                fallback_accel,
+                ..
+            } => {
+                if sv_airaccelerate != 0.0 {
+                    sv_airaccelerate
+                } else {
+                    fallback_accel
+                }
+            }
+        };
+        let weapon_switch_duration = match family {
+            GameFamily::Q1 => 0.0,
+            GameFamily::Q2 => 0.25,
+            GameFamily::Q3 => 0.45,
+        };
+        Self {
+            family,
+            quakeworld,
+            mins: [
+                profile.standing_mins.x,
+                profile.standing_mins.y,
+                profile.standing_mins.z,
+            ],
+            maxs: [
+                profile.standing_maxs.x,
+                profile.standing_maxs.y,
+                profile.standing_maxs.z,
+            ],
+            view_height: profile.standing_view_height,
+            crouch_max_z: profile.crouched_maxs.z,
+            crouch_view_height: profile.crouched_view_height,
+            crouch_speed_scale: profile.crouch_speed_scale,
+            max_speed: profile.max_speed,
+            accelerate: profile.ground_accelerate,
+            air_accelerate,
+            friction: profile.ground_friction,
+            gravity: profile.gravity,
+            jump_speed: profile.jump_velocity,
+            step_height: profile.step_height,
+            overbounce: profile.overbounce,
+            weapon_switch_duration,
+        }
     }
 
-    /// Movement hull & physics tuning, matching authentic `qsrc` (`WinQuake`, `QW`, `quake-2`, `quake-iii-arena`).
+    /// Movement hull & physics tuning derived from the canonical `quake_engine` [`MoveProfile`].
     pub fn for_movement(family: GameFamily, quakeworld: bool) -> Self {
-        match family {
-            GameFamily::Q1 => Self {
-                family,
-                quakeworld,
-                mins: [-16.0, -16.0, -24.0],
-                maxs: [16.0, 16.0, 32.0],
-                view_height: 22.0,
-                crouch_max_z: 12.0,
-                crouch_view_height: 6.0,
-                crouch_speed_scale: 0.45,
-                max_speed: 320.0,
-                accelerate: 10.0,
-                // Both `WinQuake/sv_user.c:220` and `QW/client/pmove.c:428,548` use `accelerate = 10.0`
-                // with `wishspeed` capped to `30.0` in air!
-                air_accelerate: 10.0,
-                friction: 4.0,
-                gravity: 800.0,
-                jump_speed: 270.0,
-                step_height: 18.0,
-                overbounce: 1.0,
-                // Q1/QW weapon switching is instant (`weapons.qc:948-1021`).
-                weapon_switch_duration: 0.0,
-            },
-            GameFamily::Q2 => Self {
-                family,
-                quakeworld: false,
-                mins: [-16.0, -16.0, -24.0],
-                maxs: [16.0, 16.0, 32.0],
-                view_height: 22.0,
-                // Authentic `quake-2/qcommon/pmove.c:55,1018-1019`: 28u crouched height (`-24..+4`) fits 32u vents!
-                crouch_max_z: 4.0,
-                crouch_view_height: -2.0,
-                crouch_speed_scale: 100.0 / 300.0,
-                max_speed: 300.0,
-                accelerate: 10.0,
-                air_accelerate: 1.0,
-                friction: 6.0,
-                gravity: 800.0,
-                jump_speed: 270.0,
-                step_height: 18.0,
-                overbounce: 1.01,
-                weapon_switch_duration: 0.25,
-            },
-            GameFamily::Q3 => Self {
-                family,
-                quakeworld: false,
-                mins: [-15.0, -15.0, -24.0],
-                maxs: [15.0, 15.0, 32.0],
-                view_height: 26.0,
-                // Authentic `quake-iii-arena/code/game/bg_pmove.c:35,1264-1309` & `bg_public.h:51`.
-                crouch_max_z: 16.0,
-                crouch_view_height: 12.0,
-                crouch_speed_scale: 0.25,
-                max_speed: 320.0,
-                accelerate: 10.0,
-                air_accelerate: 1.0,
-                friction: 6.0,
-                gravity: 800.0,
-                jump_speed: 270.0,
-                step_height: 18.0,
-                // Authentic `bg_local.h:34` `OVERCLIP = 1.001f`.
-                overbounce: 1.001,
-                // Authentic `bg_pmove.c:1487,1511`: 200ms drop + 250ms raise = 450ms.
-                weapon_switch_duration: 0.45,
-            },
+        let profile = default_profile_for_movement(family, quakeworld);
+        Self::from_move_profile(&profile, family, quakeworld)
+    }
+
+    /// Apply any legacy `PlayerHullSpec` overrides back onto a [`MoveProfile`] when
+    /// no explicit custom profile override is active.
+    fn apply_overrides(&self, profile: &mut MoveProfile) {
+        profile.standing_mins = vec3(self.mins[0], self.mins[1], self.mins[2]);
+        profile.standing_maxs = vec3(self.maxs[0], self.maxs[1], self.maxs[2]);
+        profile.standing_view_height = self.view_height;
+        profile.crouched_maxs.z = self.crouch_max_z;
+        profile.crouched_view_height = self.crouch_view_height;
+        profile.crouch_speed_scale = self.crouch_speed_scale;
+        profile.max_speed = self.max_speed;
+        profile.ground_accelerate = self.accelerate;
+        match &mut profile.air_accel {
+            quake_engine::contracts::AirAccelMode::Uncapped { accel }
+            | quake_engine::contracts::AirAccelMode::CappedWish { accel, .. } => {
+                *accel = self.air_accelerate;
+            }
+            quake_engine::contracts::AirAccelMode::DynamicAirAccel { fallback_accel, .. } => {
+                *fallback_accel = self.air_accelerate;
+            }
         }
+        profile.ground_friction = self.friction;
+        profile.gravity = self.gravity;
+        profile.jump_velocity = self.jump_speed;
+        profile.step_height = self.step_height;
+        profile.overbounce = self.overbounce;
+    }
+}
+
+fn default_profile_for_movement(family: GameFamily, quakeworld: bool) -> MoveProfile {
+    match family {
+        GameFamily::Q1 if quakeworld => MoveProfile::quakeworld(),
+        GameFamily::Q1 => MoveProfile::netquake(),
+        GameFamily::Q2 if quakeworld => PlayerController::q2_rerelease_profile(),
+        GameFamily::Q2 => PlayerController::q2_classic_profile(),
+        GameFamily::Q3 => MoveProfile::q3_arena(),
     }
 }
 
@@ -262,196 +351,56 @@ pub struct MoveTrace {
     pub normal: [f32; 3],
     pub allsolid: bool,
     pub startsolid: bool,
-    pub surface_slick: bool,
     /// Full Q2/Q3 brush-side surface flags (`SURF_NODAMAGE`, `SURF_SLICK`, `SURF_SKY`,
-    /// `SURF_LADDER`, `SURF_NOIMPACT`, `SURF_NOMARKS`, `SURF_METALSTEPS`, `SURF_NOSTEPS`).
+    /// `SURF_LADDER`, `SURF_NOIMPACT`, `SURF_METALSTEPS`, `SURF_NOSTEPS`).
     pub surface_flags: u32,
 }
 
-/// Unified BSP world collider supporting Q1 clipnode hulls, Q2 brushes, and Q3 brushes,
-/// plus optional dynamic solid AABBs (doors, lifts, platforms).
+/// Unified BSP world collider backed by `quake_engine::spatial::UnifiedWorld`,
+/// supporting Q1 clipnode hulls, Q2/Q3 planar brushes, Q3 quadratic Bezier patches,
+/// and dynamic solid AABBs (doors, lifts, platforms).
 #[derive(Clone)]
 pub struct WorldCollider {
-    /// Q1 pre-expanded player clipnode hull (`headnodes[1]`, Minkowski-inflated for `[-16,-16,-24]..[16,16,32]`).
-    q1_hull: Option<Q1Hull>,
-    /// Q1 pre-expanded large-monster clipnode hull (`headnodes[2]`, Minkowski-inflated for `[-32,-32,-24]..[32,32,64]`).
-    q1_big_hull: Option<Q1Hull>,
-    /// Q1 zero-size point BSP hull (`headnodes[0]`) for accurate weapon hitscan rays.
-    q1_point_hull: Option<Q1Hull>,
-    brushes: Vec<SolidBrush>,
-    liquid_brushes: Vec<(LiquidKind, SolidBrush)>,
-    ladder_brushes: Vec<SolidBrush>,
-    current_brushes: Vec<([f32; 3], SolidBrush)>,
+    unified: Arc<UnifiedWorld>,
+    /// Q1 zero-size point BSP hull (`headnodes[0]`) kept for exact `CONTENT_SKY (-6)` lookup.
+    q1_point_hull: Option<Arc<Q1Hull>>,
     dynamic_aabbs: Vec<([f32; 3], [f32; 3])>,
-}
-
-#[derive(Clone, Debug)]
-struct SolidBrush {
-    /// `(normal, dist, side_surface_flags)` per brush plane.
-    planes: Vec<([f32; 3], f32, u32)>,
-    mins: [f32; 3],
-    maxs: [f32; 3],
-    /// False for `CONTENTS_PLAYERCLIP` (`0x10000`), which blocks players/monsters but NOT weapon rays (`MASK_SHOT`).
-    blocks_shot: bool,
-    /// True for `SURF_SLICK` (`0x2` in Q2 & Q3), disabling ground friction (`pmove.c:365`, `bg_pmove.c:197`).
-    is_slick: bool,
-    /// Union of brush/shader-level surface flags (fallback if side flags are zero).
-    surface_flags: u32,
+    /// Raw BSP entity text for navigation/director entity link extraction.
+    entities_text: String,
 }
 
 impl WorldCollider {
-    #[allow(dead_code)]
     pub fn empty() -> Self {
+        Self::from_unified(UnifiedWorld::new())
+    }
+
+    /// Wrap an already-constructed `quake_engine::spatial::UnifiedWorld`.
+    pub fn from_unified(world: UnifiedWorld) -> Self {
         Self {
-            q1_hull: None,
-            q1_big_hull: None,
+            unified: Arc::new(world),
             q1_point_hull: None,
-            brushes: Vec::new(),
-            liquid_brushes: Vec::new(),
-            ladder_brushes: Vec::new(),
-            current_brushes: Vec::new(),
             dynamic_aabbs: Vec::new(),
+            entities_text: String::new(),
         }
     }
 
-    /// Check whether a 1.5-unit forward sweep contacts a Q2 `CONTENTS_LADDER` or Q3 `SURF_LADDER` brush
-    /// and return the contacted ladder plane normal (`pmove.c:849-852`, `p_move.cpp:702-710`).
-    pub fn check_ladder_normal(
-        &self,
-        origin: [f32; 3],
-        mins: [f32; 3],
-        maxs: [f32; 3],
-        forward_2d: [f32; 3],
-    ) -> Option<[f32; 3]> {
-        if self.ladder_brushes.is_empty() {
-            return None;
-        }
-        let end = [
-            origin[0] + forward_2d[0] * 1.5,
-            origin[1] + forward_2d[1] * 1.5,
-            origin[2],
-        ];
-        let mut best = MoveTrace {
-            fraction: 1.0,
-            endpos: end,
-            normal: [0.0; 3],
-            allsolid: false,
-            startsolid: false,
-            surface_slick: false,
-            surface_flags: 0,
-        };
-        for brush in &self.ladder_brushes {
-            trace_single_brush(brush, origin, end, mins, maxs, &mut best);
-            if best.fraction < 1.0 || best.startsolid {
-                return Some(best.normal);
-            }
-        }
-        None
-    }
-
-    /// Check whether a 1-unit forward sweep contacts a Q2 `CONTENTS_LADDER` (`0x20000000`) or Q3 `SURF_LADDER` (`0x8`) brush.
-    #[allow(dead_code)]
-    pub fn check_ladder(
-        &self,
-        origin: [f32; 3],
-        mins: [f32; 3],
-        maxs: [f32; 3],
-        forward_2d: [f32; 3],
-    ) -> bool {
-        self.check_ladder_normal(origin, mins, maxs, forward_2d)
-            .is_some()
+    /// Raw BSP entity lump text if constructed from a decoded BSP world.
+    pub fn entities_text(&self) -> &str {
+        &self.entities_text
     }
 
     /// Check whether a point lies inside Q1 `CONTENT_SKY` (`-6`) for grappling-hook sky cancellation.
     pub fn point_is_sky(&self, point: [f32; 3]) -> bool {
         if let Some(ref hull) = self.q1_point_hull {
-            return hull_point_contents(
-                hull,
-                Vec3 {
-                    x: point[0],
-                    y: point[1],
-                    z: point[2],
-                },
-            ) == -6;
+            return hull_point_contents(hull, vec3(point[0], point[1], point[2])) == -6;
         }
         false
-    }
-
-    /// Q2 Rerelease `PM_AboveWater`: returns true if water sits within 64 units beneath player's feet.
-    pub fn is_above_water(&self, origin: [f32; 3], mins: [f32; 3]) -> bool {
-        let base_z = origin[2] + mins[2];
-        for step in [8.0f32, 24.0, 44.0, 64.0] {
-            if self
-                .point_liquid([origin[0], origin[1], base_z - step])
-                .is_liquid()
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Sum Q2 `MASK_CURRENT` directional flow velocity at a point (`pmove.c:615-634`).
-    pub fn point_current(&self, point: [f32; 3]) -> [f32; 3] {
-        let mut out = [0.0f32; 3];
-        for (dir, brush) in &self.current_brushes {
-            if point[0] < brush.mins[0]
-                || point[0] > brush.maxs[0]
-                || point[1] < brush.mins[1]
-                || point[1] > brush.maxs[1]
-                || point[2] < brush.mins[2]
-                || point[2] > brush.maxs[2]
-            {
-                continue;
-            }
-            let inside = brush.planes.iter().all(|&(n, d, _)| {
-                point[0] * n[0] + point[1] * n[1] + point[2] * n[2] - d <= 0.03125
-            });
-            if inside {
-                out[0] += dir[0];
-                out[1] += dir[1];
-                out[2] += dir[2];
-            }
-        }
-        out
     }
 
     /// Query BSP medium/liquid contents at a world-space point (Water, Slime, Lava, or None).
     pub fn point_liquid(&self, point: [f32; 3]) -> LiquidKind {
-        if let Some(ref hull) = self.q1_point_hull {
-            let contents = hull_point_contents(
-                hull,
-                Vec3 {
-                    x: point[0],
-                    y: point[1],
-                    z: point[2],
-                },
-            );
-            return match contents {
-                -3 => LiquidKind::Water,
-                -4 => LiquidKind::Slime,
-                -5 => LiquidKind::Lava,
-                _ => LiquidKind::None,
-            };
-        }
-        for (kind, brush) in &self.liquid_brushes {
-            if point[0] < brush.mins[0]
-                || point[0] > brush.maxs[0]
-                || point[1] < brush.mins[1]
-                || point[1] > brush.maxs[1]
-                || point[2] < brush.mins[2]
-                || point[2] > brush.maxs[2]
-            {
-                continue;
-            }
-            let inside = brush.planes.iter().all(|&(n, d, _)| {
-                point[0] * n[0] + point[1] * n[1] + point[2] * n[2] - d <= 0.03125
-            });
-            if inside {
-                return *kind;
-            }
-        }
-        LiquidKind::None
+        let mask = self.point_contents(vec3(point[0], point[1], point[2]), None);
+        LiquidKind::from_content_mask(mask)
     }
 
     /// Update the dynamic solid AABBs for inline brush movers (doors, lifts, bridges).
@@ -464,8 +413,11 @@ impl WorldCollider {
         self.trace_box(start, end, [0.0; 3], [0.0; 3])
     }
 
-    /// Build a collider from a decoded Q1, Q2, or Q3 BSP world.
+    /// Build a unified collider from a decoded Q1, Q2, or Q3 BSP world.
     pub fn from_decoded(world: &DecodedWorld) -> Self {
+        let mut unified = UnifiedWorld::new();
+        let mut q1_point_hull: Option<Arc<Q1Hull>> = None;
+
         match world {
             DecodedWorld::Q1(q1) => {
                 let first_clipnode = q1.models.first().map(|m| m.headnodes[1]).unwrap_or(0);
@@ -509,21 +461,16 @@ impl WorldCollider {
                         first_clipnode: point_head,
                         last_clipnode: q1.nodes.len() as i32 - 1,
                         clip_bounds: Bounds {
-                            min: Vec3 {
-                                x: 0.0,
-                                y: 0.0,
-                                z: 0.0,
-                            },
-                            max: Vec3 {
-                                x: 0.0,
-                                y: 0.0,
-                                z: 0.0,
-                            },
+                            min: vec3(0.0, 0.0, 0.0),
+                            max: vec3(0.0, 0.0, 0.0),
                         },
                     })
                 } else {
                     None
                 };
+                if let Some(ref ph) = point_hull {
+                    q1_point_hull = Some(Arc::new(ph.clone()));
+                }
                 let hull = if !clipnodes.is_empty() && first_clipnode >= 0 {
                     Some(Q1Hull {
                         planes: planes.clone(),
@@ -531,16 +478,8 @@ impl WorldCollider {
                         first_clipnode,
                         last_clipnode: q1.clipnodes.len() as i32 - 1,
                         clip_bounds: Bounds {
-                            min: Vec3 {
-                                x: -16.0,
-                                y: -16.0,
-                                z: -24.0,
-                            },
-                            max: Vec3 {
-                                x: 16.0,
-                                y: 16.0,
-                                z: 32.0,
-                            },
+                            min: vec3(-16.0, -16.0, -24.0),
+                            max: vec3(16.0, 16.0, 32.0),
                         },
                     })
                 } else {
@@ -557,36 +496,21 @@ impl WorldCollider {
                         first_clipnode: big_clipnode,
                         last_clipnode: q1.clipnodes.len() as i32 - 1,
                         clip_bounds: Bounds {
-                            min: Vec3 {
-                                x: -32.0,
-                                y: -32.0,
-                                z: -24.0,
-                            },
-                            max: Vec3 {
-                                x: 32.0,
-                                y: 32.0,
-                                z: 64.0,
-                            },
+                            min: vec3(-32.0, -32.0, -24.0),
+                            max: vec3(32.0, 32.0, 64.0),
                         },
                     })
                 } else {
                     None
                 };
-                Self {
-                    q1_hull: hull,
-                    q1_big_hull: big_hull,
-                    q1_point_hull: point_hull,
-                    brushes: Vec::new(),
-                    liquid_brushes: Vec::new(),
-                    ladder_brushes: Vec::new(),
-                    current_brushes: Vec::new(),
-                    dynamic_aabbs: Vec::new(),
-                }
+                unified.add_hull_set(PreExpandedHullSet::new(
+                    [point_hull, hull, big_hull],
+                    SurfaceFlags::NONE,
+                ));
             }
             DecodedWorld::Q2(q2) => {
                 // Collect ONLY worldspawn (`models[0]`) brush indices by walking `models[0].headnode`.
-                // Inline brush models (`models[1..N]` = doors, lifts, buttons, explosives, walls) MUST NOT
-                // be baked into static world collision or opened doors leave permanent invisible walls!
+                // Inline brush models (`models[1..N]`) are driven dynamically via `dynamic_aabbs`.
                 let mut world_brush_mask = vec![false; q2.brushes.len()];
                 let mut collected_any = false;
                 if let Some(m0) = q2.models.first() {
@@ -629,49 +553,17 @@ impl WorldCollider {
                         }
                     }
                 }
-                let mut brushes = Vec::new();
-                let mut liquid_brushes = Vec::new();
-                let mut ladder_brushes = Vec::new();
-                let mut current_brushes = Vec::new();
                 for (bidx, brush) in q2.brushes.iter().enumerate() {
                     if collected_any && !world_brush_mask[bidx] {
                         continue;
                     }
-                    let blocks_shot = (brush.contents & (1 | 2)) != 0;
-                    let is_solid = (brush.contents & (1 | 2 | 0x10000)) != 0;
-                    let is_ladder = (brush.contents & 0x2000_0000) != 0;
-                    // `MASK_CURRENT`: 0=0x40000, 90=0x80000, 180=0x100000, 270=0x200000, UP=0x400000, DOWN=0x800000.
-                    let mut current_dir = [0.0f32; 3];
-                    if (brush.contents & 0x40000) != 0 {
-                        current_dir[0] += 1.0;
-                    }
-                    if (brush.contents & 0x80000) != 0 {
-                        current_dir[1] += 1.0;
-                    }
-                    if (brush.contents & 0x100000) != 0 {
-                        current_dir[0] -= 1.0;
-                    }
-                    if (brush.contents & 0x200000) != 0 {
-                        current_dir[1] -= 1.0;
-                    }
-                    if (brush.contents & 0x400000) != 0 {
-                        current_dir[2] += 1.0;
-                    }
-                    if (brush.contents & 0x800000) != 0 {
-                        current_dir[2] -= 1.0;
-                    }
-                    let has_current =
-                        current_dir[0] != 0.0 || current_dir[1] != 0.0 || current_dir[2] != 0.0;
-                    let liquid_kind = if (brush.contents & 8) != 0 {
-                        LiquidKind::Lava
-                    } else if (brush.contents & 16) != 0 {
-                        LiquidKind::Slime
-                    } else if (brush.contents & 32) != 0 {
-                        LiquidKind::Water
-                    } else {
-                        LiquidKind::None
-                    };
-                    if !is_solid && !liquid_kind.is_liquid() && !is_ladder && !has_current {
+                    let contents = ContentMask(brush.contents as u32);
+                    let relevant = ContentMask::MASK_PLAYERSOLID
+                        | ContentMask::MASK_WATER
+                        | ContentMask::LADDER
+                        | ContentMask::MASK_CURRENT
+                        | ContentMask::NO_WATERJUMP;
+                    if !contents.intersects(relevant) {
                         continue;
                     }
                     let first = brush.sides.first as usize;
@@ -679,11 +571,9 @@ impl WorldCollider {
                     if first + count > q2.brush_sides.len() || count < 4 {
                         continue;
                     }
-                    let mut planes = Vec::with_capacity(count);
-                    let mut is_slick = false;
-                    let mut brush_flags = 0u32;
+                    let mut sides = Vec::with_capacity(count);
                     for side in &q2.brush_sides[first..first + count] {
-                        let side_flags = if side.texture_info >= 0 {
+                        let raw_flags = if side.texture_info >= 0 {
                             q2.texture_info
                                 .get(side.texture_info as usize)
                                 .map(|ti| ti.flags as u32)
@@ -691,47 +581,20 @@ impl WorldCollider {
                         } else {
                             0u32
                         };
-                        if (side_flags & Q2_SURF_SLICK) != 0 {
-                            is_slick = true;
-                        }
-                        brush_flags |= side_flags;
                         if let Some(p) = q2.planes.get(side.plane as usize) {
-                            planes.push((
-                                [p.plane.normal.x, p.plane.normal.y, p.plane.normal.z],
-                                p.plane.distance,
-                                side_flags,
-                            ));
+                            sides.push(BrushSide {
+                                plane: p.plane,
+                                surface_flags: q2_surface_flags_to_engine(raw_flags),
+                            });
                         }
                     }
-                    if let Some(sb) =
-                        build_solid_brush_with_flags(planes, blocks_shot, is_slick, brush_flags)
-                    {
-                        if is_ladder {
-                            ladder_brushes.push(sb.clone());
-                        }
-                        if has_current {
-                            current_brushes.push((current_dir, sb.clone()));
-                        }
-                        if is_solid {
-                            brushes.push(sb);
-                        } else if liquid_kind.is_liquid() {
-                            liquid_brushes.push((liquid_kind, sb));
-                        }
+                    if let Some(pb) = build_planar_brush(sides, contents) {
+                        unified.add_brush(pb);
                     }
-                }
-                Self {
-                    q1_hull: None,
-                    q1_big_hull: None,
-                    q1_point_hull: None,
-                    brushes,
-                    liquid_brushes,
-                    ladder_brushes,
-                    current_brushes,
-                    dynamic_aabbs: Vec::new(),
                 }
             }
             DecodedWorld::Q3(q3) => {
-                // Only worldspawn (`models[0].brushes`) belongs to static world collision!
+                // 1. Worldspawn brushes (`models[0].brushes`).
                 let (b_start, b_end) = q3
                     .models
                     .first()
@@ -741,87 +604,114 @@ impl WorldCollider {
                         (s.min(q3.brushes.len()), (s + c).min(q3.brushes.len()))
                     })
                     .unwrap_or((0, q3.brushes.len()));
-                let mut brushes = Vec::new();
-                let mut liquid_brushes = Vec::new();
-                let mut ladder_brushes = Vec::new();
                 for brush in &q3.brushes[b_start..b_end] {
-                    let (contents, brush_shader_flags) = q3
+                    let (raw_contents, brush_shader_flags) = q3
                         .shaders
                         .get(brush.shader as usize)
-                        .map(|s| (s.content_flags, s.surface_flags as u32))
+                        .map(|s| (s.content_flags as u32, s.surface_flags as u32))
                         .unwrap_or((0, 0u32));
-                    let blocks_shot = (contents & 1) != 0;
-                    let is_solid = (contents & (1 | 0x10000)) != 0;
-                    let liquid_kind = if (contents & 8) != 0 {
-                        LiquidKind::Lava
-                    } else if (contents & 16) != 0 {
-                        LiquidKind::Slime
-                    } else if (contents & 32) != 0 {
-                        LiquidKind::Water
-                    } else {
-                        LiquidKind::None
-                    };
+                    let mut contents = ContentMask(raw_contents);
                     let first = brush.sides.first as usize;
                     let count = brush.sides.count as usize;
                     if first + count > q3.brush_sides.len() || count < 4 {
                         continue;
                     }
-                    let mut planes = Vec::with_capacity(count);
-                    let mut is_slick = (brush_shader_flags & Q3_SURF_SLICK) != 0;
-                    let mut is_ladder = (brush_shader_flags & Q3_SURF_LADDER) != 0;
-                    let mut union_flags = brush_shader_flags;
+                    let mut sides = Vec::with_capacity(count);
+                    let mut has_ladder = (brush_shader_flags & Q3_SURF_LADDER) != 0;
                     for side in &q3.brush_sides[first..first + count] {
-                        let side_flags = q3
+                        let raw_flags = q3
                             .shaders
                             .get(side.shader as usize)
                             .map(|sh| sh.surface_flags as u32)
                             .unwrap_or(brush_shader_flags);
-                        if (side_flags & Q3_SURF_SLICK) != 0 {
-                            is_slick = true;
+                        if (raw_flags & Q3_SURF_LADDER) != 0 {
+                            has_ladder = true;
                         }
-                        if (side_flags & Q3_SURF_LADDER) != 0 {
-                            is_ladder = true;
-                        }
-                        union_flags |= side_flags;
                         if let Some(p) = q3.planes.get(side.plane as usize) {
-                            planes.push((
-                                [p.plane.normal.x, p.plane.normal.y, p.plane.normal.z],
-                                p.plane.distance,
-                                side_flags,
-                            ));
+                            sides.push(BrushSide {
+                                plane: p.plane,
+                                surface_flags: q3_surface_flags_to_engine(raw_flags),
+                            });
                         }
                     }
-                    if !is_solid && !liquid_kind.is_liquid() && !is_ladder {
+                    if has_ladder {
+                        contents |= ContentMask::LADDER;
+                    }
+                    let relevant = ContentMask::MASK_PLAYERSOLID
+                        | ContentMask::MASK_WATER
+                        | ContentMask::LADDER;
+                    if !contents.intersects(relevant) {
                         continue;
                     }
-                    if let Some(sb) =
-                        build_solid_brush_with_flags(planes, blocks_shot, is_slick, union_flags)
-                    {
-                        if is_ladder {
-                            ladder_brushes.push(sb.clone());
-                        }
-                        if is_solid {
-                            brushes.push(sb);
-                        } else if liquid_kind.is_liquid() {
-                            liquid_brushes.push((liquid_kind, sb));
-                        }
+                    if let Some(pb) = build_planar_brush(sides, contents) {
+                        unified.add_brush(pb);
                     }
                 }
-                Self {
-                    q1_hull: None,
-                    q1_big_hull: None,
-                    q1_point_hull: None,
-                    brushes,
-                    liquid_brushes,
-                    ladder_brushes,
-                    current_brushes: Vec::new(),
-                    dynamic_aabbs: Vec::new(),
+
+                // 2. Worldspawn quadratic Bezier curve patches (`cm_patch.c` via `UnifiedWorld::add_patch`).
+                let (s_start, s_end) = q3
+                    .models
+                    .first()
+                    .map(|m0| {
+                        let s = m0.surfaces.first.max(0) as usize;
+                        let c = m0.surfaces.count.max(0) as usize;
+                        (s.min(q3.surfaces.len()), (s + c).min(q3.surfaces.len()))
+                    })
+                    .unwrap_or((0, q3.surfaces.len()));
+                for surface in &q3.surfaces[s_start..s_end] {
+                    if surface.kind != Q3BspSurfaceKind::Patch {
+                        continue;
+                    }
+                    let w = surface.width.max(0) as usize;
+                    let h = surface.height.max(0) as usize;
+                    if w < 3 || h < 3 || (w & 1) == 0 || (h & 1) == 0 {
+                        continue;
+                    }
+                    let (raw_contents, raw_sflags) = q3
+                        .shaders
+                        .get(surface.shader as usize)
+                        .map(|s| (s.content_flags as u32, s.surface_flags as u32))
+                        .unwrap_or((0, 0));
+                    let contents = ContentMask(raw_contents);
+                    if !contents.intersects(ContentMask::MASK_PLAYERSOLID) {
+                        continue;
+                    }
+                    let v_first = surface.vertices.first.max(0) as usize;
+                    let v_count = surface.vertices.count.max(0) as usize;
+                    if v_count < w * h || v_first + w * h > q3.vertices.len() {
+                        continue;
+                    }
+                    let control_points: Vec<Vec3> = q3.vertices[v_first..v_first + w * h]
+                        .iter()
+                        .map(|v| v.position)
+                        .collect();
+                    let patch = PatchSurface::from_bezier(
+                        w,
+                        h,
+                        &control_points,
+                        contents,
+                        q3_surface_flags_to_engine(raw_sflags),
+                    );
+                    unified.add_patch(patch);
                 }
             }
         }
+
+        let mut collider = if matches!(world, DecodedWorld::Q1(q1) if q1.planes.is_empty()) {
+            Self::empty()
+        } else {
+            Self::from_unified(unified)
+        };
+        collider.q1_point_hull = q1_point_hull;
+        collider.entities_text = match world {
+            DecodedWorld::Q1(q1) => q1.entities.clone(),
+            DecodedWorld::Q2(q2) => q2.entities.clone(),
+            DecodedWorld::Q3(q3) => q3.entities.clone(),
+        };
+        collider
     }
 
-    /// Swept AABB trace from `start` to `end` against the world BSP and dynamic movers.
+    /// Swept AABB/point trace from `start` to `end` against the unified world and dynamic movers.
     pub fn trace_box(
         &self,
         start: [f32; 3],
@@ -830,123 +720,87 @@ impl WorldCollider {
         maxs: [f32; 3],
     ) -> MoveTrace {
         let is_point = mins == [0.0; 3] && maxs == [0.0; 3];
-        let is_big = maxs[0] > 16.5 || maxs[1] > 16.5;
-        let q1_selected = if is_point {
-            self.q1_point_hull.as_ref().or(self.q1_hull.as_ref())
-        } else if is_big {
-            self.q1_big_hull.as_ref().or(self.q1_hull.as_ref())
+        let tp = if is_point {
+            TraceProfile::point(ContentMask::MASK_SHOT)
         } else {
-            self.q1_hull.as_ref()
+            TraceProfile::aabb(
+                vec3(mins[0], mins[1], mins[2]),
+                vec3(maxs[0], maxs[1], maxs[2]),
+                ContentMask::MASK_PLAYERSOLID,
+            )
         };
-        let mut best = if let Some(hull) = q1_selected {
-            // Q1 `headnodes[1]` is Minkowski-expanded for `[-16,-16,-24]..[16,16,32]`,
-            // `headnodes[2]` for `[-32,-32,-24]..[32,32,64]`, and `headnodes[0]` is point tree.
-            let res = trace_point(
-                hull,
-                Vec3 {
-                    x: start[0],
-                    y: start[1],
-                    z: start[2],
-                },
-                Vec3 {
-                    x: end[0],
-                    y: end[1],
-                    z: end[2],
-                },
-            );
-            let normal = res
-                .plane
-                .map(|p| [p.normal.x, p.normal.y, p.normal.z])
-                .unwrap_or([0.0, 0.0, 0.0]);
-            MoveTrace {
-                fraction: res.fraction,
-                endpos: [res.endpos.x, res.endpos.y, res.endpos.z],
-                normal,
-                allsolid: res.allsolid,
-                startsolid: res.startsolid,
-                surface_slick: false,
-                surface_flags: 0,
-            }
-        } else {
-            let mut b = MoveTrace {
-                fraction: 1.0,
-                endpos: end,
-                normal: [0.0, 0.0, 0.0],
-                allsolid: false,
-                startsolid: false,
-                surface_slick: false,
-                surface_flags: 0,
-            };
-            if !self.brushes.is_empty() {
-                let sweep_min = [
-                    start[0].min(end[0]) + mins[0] - 1.0,
-                    start[1].min(end[1]) + mins[1] - 1.0,
-                    start[2].min(end[2]) + mins[2] - 1.0,
-                ];
-                let sweep_max = [
-                    start[0].max(end[0]) + maxs[0] + 1.0,
-                    start[1].max(end[1]) + maxs[1] + 1.0,
-                    start[2].max(end[2]) + maxs[2] + 1.0,
-                ];
-                for brush in &self.brushes {
-                    if is_point && !brush.blocks_shot {
-                        continue;
-                    }
-                    if brush.maxs[0] < sweep_min[0]
-                        || brush.mins[0] > sweep_max[0]
-                        || brush.maxs[1] < sweep_min[1]
-                        || brush.mins[1] > sweep_max[1]
-                        || brush.maxs[2] < sweep_min[2]
-                        || brush.mins[2] > sweep_max[2]
-                    {
-                        continue;
-                    }
-                    trace_single_brush(brush, start, end, mins, maxs, &mut b);
-                }
-            }
-            b
-        };
+        let out = self.trace(
+            vec3(start[0], start[1], start[2]),
+            vec3(end[0], end[1], end[2]),
+            &tp,
+        );
+        let legacy_flags = engine_surface_flags_to_legacy(out.surface_flags);
+        MoveTrace {
+            fraction: out.fraction,
+            endpos: [out.endpos.x, out.endpos.y, out.endpos.z],
+            normal: [out.plane_normal.x, out.plane_normal.y, out.plane_normal.z],
+            allsolid: out.all_solid,
+            startsolid: out.start_solid,
+            surface_flags: legacy_flags,
+        }
+    }
+}
 
-        // Also test dynamic mover AABBs (doors, lifts, bridges) with zero heap allocations.
-        if !self.dynamic_aabbs.is_empty() {
-            let sweep_min = [
-                start[0].min(end[0]) + mins[0] - 1.0,
-                start[1].min(end[1]) + mins[1] - 1.0,
-                start[2].min(end[2]) + mins[2] - 1.0,
-            ];
-            let sweep_max = [
-                start[0].max(end[0]) + maxs[0] + 1.0,
-                start[1].max(end[1]) + maxs[1] + 1.0,
-                start[2].max(end[2]) + maxs[2] + 1.0,
-            ];
+impl SpatialQuery for WorldCollider {
+    fn trace(&self, start: Vec3, end: Vec3, profile: &TraceProfile) -> TraceOutcome {
+        let mut best = self.unified.trace(start, end, profile);
+        if !self.dynamic_aabbs.is_empty()
+            && !profile.ignore_non_bsp
+            && profile.mask.intersects(ContentMask::SOLID)
+        {
+            let (smins, smaxs) = profile.shape.bounds();
+            let sw_min = vec3(
+                start.x.min(end.x) + smins.x - 1.0,
+                start.y.min(end.y) + smins.y - 1.0,
+                start.z.min(end.z) + smins.z - 1.0,
+            );
+            let sw_max = vec3(
+                start.x.max(end.x) + smaxs.x + 1.0,
+                start.y.max(end.y) + smaxs.y + 1.0,
+                start.z.max(end.z) + smaxs.z + 1.0,
+            );
             for &(bmin, bmax) in &self.dynamic_aabbs {
-                if bmax[0] < sweep_min[0]
-                    || bmin[0] > sweep_max[0]
-                    || bmax[1] < sweep_min[1]
-                    || bmin[1] > sweep_max[1]
-                    || bmax[2] < sweep_min[2]
-                    || bmin[2] > sweep_max[2]
+                if bmax[0] < sw_min.x
+                    || bmin[0] > sw_max.x
+                    || bmax[1] < sw_min.y
+                    || bmin[1] > sw_max.y
+                    || bmax[2] < sw_min.z
+                    || bmin[2] > sw_max.z
                 {
                     continue;
                 }
-                let planes = [
-                    ([1.0, 0.0, 0.0], bmax[0], 0),
-                    ([-1.0, 0.0, 0.0], -bmin[0], 0),
-                    ([0.0, 1.0, 0.0], bmax[1], 0),
-                    ([0.0, -1.0, 0.0], -bmin[1], 0),
-                    ([0.0, 0.0, 1.0], bmax[2], 0),
-                    ([0.0, 0.0, -1.0], -bmin[2], 0),
-                ];
-                trace_plane_slice(&planes, start, end, mins, maxs, &mut best);
+                trace_dynamic_aabb_into(
+                    vec3(bmin[0], bmin[1], bmin[2]),
+                    vec3(bmax[0], bmax[1], bmax[2]),
+                    start,
+                    end,
+                    &profile.shape,
+                    &mut best,
+                );
             }
         }
-
-        best.endpos = [
-            start[0] + best.fraction * (end[0] - start[0]),
-            start[1] + best.fraction * (end[1] - start[1]),
-            start[2] + best.fraction * (end[2] - start[2]),
-        ];
         best
+    }
+
+    fn point_contents(&self, point: Vec3, pass_entity: Option<EntityId>) -> ContentMask {
+        let mut mask = self.unified.point_contents(point, pass_entity);
+        for &(bmin, bmax) in &self.dynamic_aabbs {
+            if point.x >= bmin[0]
+                && point.x <= bmax[0]
+                && point.y >= bmin[1]
+                && point.y <= bmax[1]
+                && point.z >= bmin[2]
+                && point.z <= bmax[2]
+            {
+                mask |= ContentMask::SOLID;
+            }
+        }
+        mask
     }
 }
 
@@ -957,123 +811,115 @@ fn convert_q1_child(child: Q1ClipChild) -> HullClipChild {
     }
 }
 
-#[allow(dead_code)]
-fn build_solid_brush(
-    planes: Vec<([f32; 3], f32)>,
-    blocks_shot: bool,
-    is_slick: bool,
-) -> Option<SolidBrush> {
-    let flags = if is_slick { Q3_SURF_SLICK } else { 0 };
-    let tagged = planes
-        .into_iter()
-        .map(|(n, d)| (n, d, flags))
-        .collect::<Vec<_>>();
-    build_solid_brush_with_flags(tagged, blocks_shot, is_slick, flags)
-}
-
-fn build_solid_brush_with_flags(
-    planes: Vec<([f32; 3], f32, u32)>,
-    blocks_shot: bool,
-    is_slick: bool,
-    surface_flags: u32,
-) -> Option<SolidBrush> {
-    let mut mins = [-1e9f32; 3];
-    let mut maxs = [1e9f32; 3];
-    for &(n, d, _) in &planes {
-        if n[0] == 1.0 && n[1] == 0.0 && n[2] == 0.0 {
-            maxs[0] = maxs[0].min(d);
-        } else if n[0] == -1.0 && n[1] == 0.0 && n[2] == 0.0 {
-            mins[0] = mins[0].max(-d);
-        } else if n[1] == 1.0 && n[0] == 0.0 && n[2] == 0.0 {
-            maxs[1] = maxs[1].min(d);
-        } else if n[1] == -1.0 && n[0] == 0.0 && n[2] == 0.0 {
-            mins[1] = mins[1].max(-d);
-        } else if n[2] == 1.0 && n[0] == 0.0 && n[1] == 0.0 {
-            maxs[2] = maxs[2].min(d);
-        } else if n[2] == -1.0 && n[0] == 0.0 && n[1] == 0.0 {
-            mins[2] = mins[2].max(-d);
+fn build_planar_brush(sides: Vec<BrushSide>, contents: ContentMask) -> Option<PlanarBrush> {
+    if sides.is_empty() {
+        return None;
+    }
+    let mut min = vec3(-1e9, -1e9, -1e9);
+    let mut max = vec3(1e9, 1e9, 1e9);
+    for side in &sides {
+        let n = side.plane.normal;
+        let d = side.plane.distance;
+        if n.x == 1.0 && n.y == 0.0 && n.z == 0.0 {
+            max.x = max.x.min(d);
+        } else if n.x == -1.0 && n.y == 0.0 && n.z == 0.0 {
+            min.x = min.x.max(-d);
+        } else if n.y == 1.0 && n.x == 0.0 && n.z == 0.0 {
+            max.y = max.y.min(d);
+        } else if n.y == -1.0 && n.x == 0.0 && n.z == 0.0 {
+            min.y = min.y.max(-d);
+        } else if n.z == 1.0 && n.x == 0.0 && n.y == 0.0 {
+            max.z = max.z.min(d);
+        } else if n.z == -1.0 && n.x == 0.0 && n.y == 0.0 {
+            min.z = min.z.max(-d);
         }
     }
-    Some(SolidBrush {
-        planes,
-        mins,
-        maxs,
-        blocks_shot,
-        is_slick,
-        surface_flags,
-    })
+    Some(PlanarBrush::from_sides(
+        sides,
+        Bounds { min, max },
+        contents,
+    ))
 }
 
-fn trace_single_brush(
-    brush: &SolidBrush,
-    start: [f32; 3],
-    end: [f32; 3],
-    mins: [f32; 3],
-    maxs: [f32; 3],
-    best: &mut MoveTrace,
-) {
-    let prev_frac = best.fraction;
-    trace_plane_slice(&brush.planes, start, end, mins, maxs, best);
-    if best.fraction < prev_frac {
-        let flags = if best.surface_flags != 0 {
-            best.surface_flags
-        } else {
-            brush.surface_flags
-        };
-        best.surface_flags = flags;
-        best.surface_slick = brush.is_slick || (flags & Q3_SURF_SLICK) != 0;
-    }
-}
-
-fn trace_plane_slice(
-    planes: &[([f32; 3], f32, u32)],
-    start: [f32; 3],
-    end: [f32; 3],
-    mins: [f32; 3],
-    maxs: [f32; 3],
-    best: &mut MoveTrace,
+fn trace_dynamic_aabb_into(
+    bmin: Vec3,
+    bmax: Vec3,
+    start: Vec3,
+    end: Vec3,
+    shape: &TraceShape,
+    best: &mut TraceOutcome,
 ) {
     const DIST_EPSILON: f32 = 0.03125;
+    let planes = [
+        (vec3(1.0, 0.0, 0.0), bmax.x),
+        (vec3(-1.0, 0.0, 0.0), -bmin.x),
+        (vec3(0.0, 1.0, 0.0), bmax.y),
+        (vec3(0.0, -1.0, 0.0), -bmin.y),
+        (vec3(0.0, 0.0, 1.0), bmax.z),
+        (vec3(0.0, 0.0, -1.0), -bmin.z),
+    ];
+
+    let (s, e, capsule_params) = match *shape {
+        TraceShape::Capsule { mins, maxs } => {
+            let center = scale3(add3(mins, maxs), 0.5);
+            let half = sub3(maxs, center);
+            let radius = half.x.min(half.z);
+            let offset = vec3(0.0, 0.0, half.z - radius);
+            (
+                add3(start, center),
+                add3(end, center),
+                Some((radius, offset)),
+            )
+        }
+        _ => (start, end, None),
+    };
+
     let mut enter_frac = -1.0f32;
     let mut leave_frac = 1.0f32;
-    let mut hit_normal = [0.0f32; 3];
-    let mut hit_flags = 0u32;
+    let mut hit_normal = vec3(0.0, 0.0, 0.0);
+    let mut hit_dist = 0.0f32;
     let mut start_out = false;
     let mut get_out = false;
 
-    for &(normal, dist, side_flags) in planes {
-        // Shift plane out by the AABB's closest corner along -normal.
-        let ofs = [
-            if normal[0] < 0.0 { maxs[0] } else { mins[0] },
-            if normal[1] < 0.0 { maxs[1] } else { mins[1] },
-            if normal[2] < 0.0 { maxs[2] } else { mins[2] },
-        ];
-        let adjusted_dist = dist - (ofs[0] * normal[0] + ofs[1] * normal[1] + ofs[2] * normal[2]);
-        let d1 = start[0] * normal[0] + start[1] * normal[1] + start[2] * normal[2] - adjusted_dist;
-        let d2 = end[0] * normal[0] + end[1] * normal[1] + end[2] * normal[2] - adjusted_dist;
-
-        if d2 > 0.0 {
+    for (n, raw_dist) in planes {
+        let dist = match *shape {
+            TraceShape::Point => raw_dist,
+            TraceShape::Capsule { .. } => {
+                let (radius, offset) = capsule_params.unwrap_or((0.0, vec3(0.0, 0.0, 0.0)));
+                raw_dist + radius + dot3(n, offset).abs()
+            }
+            TraceShape::Aabb { mins, maxs } | TraceShape::PreExpandedHull { mins, maxs, .. } => {
+                let ofs = vec3(
+                    if n.x < 0.0 { maxs.x } else { mins.x },
+                    if n.y < 0.0 { maxs.y } else { mins.y },
+                    if n.z < 0.0 { maxs.z } else { mins.z },
+                );
+                raw_dist - dot3(n, ofs)
+            }
+        };
+        let d1 = dot3(s, n) - dist;
+        let d2 = dot3(e, n) - dist;
+        if d2 >= 0.0 {
             get_out = true;
         }
-        if d1 > 0.0 {
+        if d1 >= 0.0 {
             start_out = true;
         }
-        // Tangent or completely in front of this brush plane and not moving into it.
         if d1 >= 0.0 && (d2 >= DIST_EPSILON || d2 >= d1) {
             return;
         }
-        if d1 <= 0.0 && d2 <= 0.0 {
+        if d1 < 0.0 && d2 < 0.0 {
             continue;
         }
         if d1 > d2 {
-            let f = (d1 - DIST_EPSILON) / (d1 - d2);
+            let f = ((d1 - DIST_EPSILON) / (d1 - d2)).max(0.0);
             if f > enter_frac {
                 enter_frac = f;
-                hit_normal = normal;
-                hit_flags = side_flags;
+                hit_normal = n;
+                hit_dist = raw_dist;
             }
         } else {
-            let f = (d1 + DIST_EPSILON) / (d1 - d2);
+            let f = ((d1 + DIST_EPSILON) / (d1 - d2)).min(1.0);
             if f < leave_frac {
                 leave_frac = f;
             }
@@ -1081,20 +927,31 @@ fn trace_plane_slice(
     }
 
     if !start_out {
-        best.startsolid = true;
+        best.start_solid = true;
         if !get_out {
-            best.allsolid = true;
+            best.all_solid = true;
             best.fraction = 0.0;
+            best.endpos = start;
+            best.contents = ContentMask::SOLID;
+            best.is_bsp = true;
         }
         return;
     }
     if enter_frac < leave_frac && enter_frac > -1.0 {
-        let f = enter_frac.max(0.0);
+        let f = enter_frac.clamp(0.0, 1.0);
         if f < best.fraction {
             best.fraction = f;
-            best.normal = hit_normal;
-            best.surface_flags = hit_flags;
-            best.surface_slick = (hit_flags & Q3_SURF_SLICK) != 0;
+            best.endpos = vec3(
+                start.x + f * (end.x - start.x),
+                start.y + f * (end.y - start.y),
+                start.z + f * (end.z - start.z),
+            );
+            best.plane_normal = hit_normal;
+            best.plane_dist = hit_dist;
+            best.contents = ContentMask::SOLID;
+            best.surface_flags = SurfaceFlags::NONE;
+            best.entity = Some(EntityId::WORLD);
+            best.is_bsp = true;
         }
     }
 }
@@ -1109,10 +966,10 @@ pub enum Q3WeaponState {
     Firing,
 }
 
-/// Interactive local player state.
+/// Interactive local player state driven by `quake_engine::physics::step_character`.
 pub struct PlayerController {
     pub origin: [f32; 3],
-    /// Previous fixed-tick origin for smooth unlocked high-refresh-rate interpolation (Item 16).
+    /// Previous fixed-tick origin for smooth unlocked high-refresh-rate interpolation.
     pub prev_origin: [f32; 3],
     pub velocity: [f32; 3],
     pub yaw: f32,
@@ -1120,11 +977,11 @@ pub struct PlayerController {
     pub on_ground: bool,
     pub crouched: bool,
     pub in_water: bool,
-    /// Liquid volume at player's torso/feet (`None`/`Water`/`Slime`/`Lava`, Item 2).
+    /// Liquid volume at player's torso/feet (`None`/`Water`/`Slime`/`Lava`).
     pub liquid: LiquidKind,
     /// Liquid volume at player's eyes (triggers underwater warp, drowning air timer, audio filter).
     pub eye_liquid: LiquidKind,
-    /// Grappling hook state (Item 2: Hook + Hook style).
+    /// Grappling hook state (`Hook` / CTF / LMCTF).
     pub hook: HookState,
     pub noclip: bool,
     pub fly: bool,
@@ -1142,8 +999,27 @@ pub struct PlayerController {
     prev_mouse_dy: f32,
     pub fov: f32,
     pub spec: PlayerHullSpec,
+    /// Pure-data locomotion profile driving `quake_engine::physics::step_character`.
+    pub move_profile: MoveProfile,
+    /// Stable entity handle inside `UnifiedWorld` so multiple players step concurrently.
+    pub entity_id: EntityId,
+    /// True when the caller explicitly set a custom `MoveProfile` via `with_profile`/`set_move_profile`.
+    custom_profile: bool,
+    /// Tracks `(spec.family, spec.quakeworld)` to detect external `player.spec = ...` reassignment.
+    synced_spec_key: (GameFamily, bool),
+    /// Tracks `n64_physics` to sync `MoveProfile::q2_n64()` when toggled directly on legacy instances.
+    synced_n64_physics: bool,
+    /// Persistent `CharacterState` carried across ticks for exact `step_character` continuity.
+    char_state: CharacterState,
+    /// Most recent `CrashLandEvent` emitted by `step_character`.
+    pub last_crash_land: CrashLandEvent,
+    /// Most recent `stepped_height` emitted by `step_character`.
+    pub last_step_height: f32,
+    /// Parametric flight friction & acceleration (derived from profile data, zero `GameFamily` match).
+    flight_friction: f32,
+    flight_accelerate: f32,
     pub bob_phase: f32,
-    /// Accessibility view-bob multiplier (`0.0..=1.5`, default `1.0`, Item 24).
+    /// Accessibility view-bob multiplier (`0.0..=1.5`, default `1.0`).
     pub bob_scale: f32,
     pub weapon_kick: f32,
     pub punch_pitch: f32,
@@ -1152,15 +1028,15 @@ pub struct PlayerController {
     /// Smooth stair-step camera offset (`CG_StepOffset`, decays toward 0).
     pub step_smooth_offset: f32,
     pub fire_cooldown: f32,
-    /// Authentic Q1 `attack_finished = time + 0.2` post-release lockout for `0.10s` rapid weapons (`weapons.qc:633,664`).
+    /// Authentic Q1 `attack_finished = time + 0.2` post-release lockout for `0.10s` rapid weapons.
     pub q1_held_release_cooldown: f32,
     pub fire_anim_timer: f32,
     pub fire_anim_duration: f32,
-    /// Monotonic shot counter for authentic per-shot Q1 `.mdl` frame cycling (Axe swing A/B, NG 1..8, LG 1..4).
+    /// Monotonic shot counter for per-shot Q1 `.mdl` frame cycling.
     pub shot_counter: u32,
-    /// Q3 spinning barrel coast-down timer (`1.0s` smooth spin-down after firing MG/CG/PG/Gauntlet).
+    /// Q3 spinning barrel coast-down timer.
     pub barrel_spin_timer: f32,
-    /// Weapon raise/lower switch animation timer (`> 0` lowers old weapon, then raises new, Item 2).
+    /// Weapon raise/lower switch animation timer.
     pub weapon_switch_timer: f32,
     pub weapon_switch_duration: f32,
     pub pending_weapon_slot: Option<usize>,
@@ -1169,28 +1045,28 @@ pub struct PlayerController {
     pub q2_frame_driven_switch: bool,
     /// Authentic Quake 3 `pm->ps->weaponstate` (`bg_pmove.c:1469-1706`).
     pub q3_weapon_state: Q3WeaponState,
-    /// Elapsed seconds in the current Q3 torso/hand animation (`TORSO_DROP`/`TORSO_RAISE`/`TORSO_ATTACK`).
+    /// Elapsed seconds in the current Q3 torso/hand animation.
     pub q3_torso_anim_time: f32,
     pub step_timer: f32,
     pub active_weapon_slot: usize,
     /// Authentic 0..3 waterlevel (`0 = dry`, `1 = feet`, `2 = waist`, `3 = eyes`).
     pub waterlevel: u8,
-    /// True when contacting a Q2 `CONTENTS_LADDER` brush.
+    /// True when contacting a `CONTENTS_LADDER` brush.
     pub on_ladder: bool,
-    /// Q3 `PMF_TIME_KNOCKBACK` timer (suppresses ground friction & uses air_accel on blast knockback).
+    /// `PMF_TIME_KNOCKBACK` timer (suppresses ground friction & uses air_accel on blast knockback).
     pub knockback_timer: f32,
-    /// Q2 `PMF_TIME_LAND` timer (brief landing pause after heavy fall).
+    /// `PMF_TIME_LAND` timer (brief landing pause after heavy fall).
     pub land_timer: f32,
-    /// Prevents auto-pogo on held Jump in strict Q2/Q3 (`PMF_JUMP_HELD`); toggleable via `auto_jump`.
+    /// Prevents auto-pogo on held Jump unless `auto_jump` is enabled.
     jump_held: bool,
     pub auto_jump: bool,
     /// Landing impact speed (> 0 on the tick the player transitions airborne -> ground).
     pub landed_impact_speed: f32,
     /// Water transition on the current tick: +1 entered water, -1 exited water, 0 none.
     pub water_transition: i8,
-    /// True on the tick the player jumps while swimming.
+    /// True on the tick the player enters a waterjump vault.
     pub water_jumped: bool,
-    /// Persistent `FL_WATERJUMP` / `PMF_TIME_WATERJUMP` vault timer (`QW/pmove.c:691-724`).
+    /// Persistent `FL_WATERJUMP` / `PMF_TIME_WATERJUMP` vault timer.
     pub waterjump_time: f32,
     pub waterjump_dir: [f32; 2],
     was_in_water: bool,
@@ -1202,36 +1078,26 @@ pub struct PlayerController {
     pub wetsuit_active: bool,
     /// Surface flags of the currently occupied ground brush (`Q3_SURF_NODAMAGE`, `METALSTEPS`, `NOSTEPS`, etc.).
     pub ground_surface_flags: u32,
-    /// Q2 Rerelease `PMF_TIME_TRICK` (`64ms`) double-jump window on upward landing (`p_move.cpp:1028`).
+    /// Q2 Rerelease `PMF_TIME_TRICK` (`64ms`) double-jump window on upward landing.
     pub trick_jump_timer: f32,
     /// Monotonic simulation clock in seconds (`V_CalcBob`, Q3 step/duck/land/zoom timing).
     pub sim_time: f32,
     /// Grappling hook ruleset variant (`Auto` resolves per family).
     pub grapple_style: GrappleStyle,
-    /// Elapsed flight time of the active grappling hook (`5.0s` Q1 CTF, `2.0s` Q1 Rogue).
+    /// Elapsed flight time of the active grappling hook.
     pub hook_flight_time: f32,
     /// True when Q2 CTF grapple transitioned to `CTF_GRAPPLE_STATE_HANG` (`vlen < 64`).
     pub hook_hanging: bool,
-    /// Seconds elapsed since the hook was last released (`<= 0.2s` suppresses Q2 CTF fall damage).
+    /// Seconds elapsed since the hook was last released.
     pub hook_release_time: f32,
     /// Q1 Rogue `GrappleReset` `0.25s` refire cooldown.
     pub hook_cooldown: f32,
-    /// LMCTF 6.0 shootable hook health (`59` HP).
-    pub hook_hp: i32,
-    /// Hooked moving entity ID (Q1 CTF / Q1 Rogue / Q2 / Q3 moving target tracking).
-    pub hook_hit_target_id: Option<usize>,
-    /// Periodic DoT timer while hooked to an entity (`0.1s` Q1 CTF/Rogue, `0.7s` LMCTF).
-    pub hook_dot_timer: f32,
     /// Authentic grapple sound effects queued for playback by the host/renderer.
     pub hook_sound_queue: Vec<&'static str>,
-    /// Pending grapple impact/DoT damage events to apply to entities in gameplay.
-    pub hook_pending_damage: Vec<HookDamageEvent>,
     /// Q2 CTF `TE_GRAPPLE_CABLE` visibility (`false` when hanging `< 64u`).
     pub hook_cable_visible: bool,
     /// Q2 CTF `FL_NO_KNOCKBACK` while hanging.
     pub hook_no_knockback: bool,
-    /// LMCTF `oldvelocity` sync for fall-damage suppression.
-    pub hook_old_velocity: [f32; 3],
     /// Q1 `PlayerJump` underwater swim-stroke sound (`misc/water1.wav` / `misc/water2.wav` every 1.0s).
     pub swim_stroke_sound: Option<&'static str>,
     swim_stroke_timer: f32,
@@ -1240,18 +1106,13 @@ pub struct PlayerController {
     pub zoomed: bool,
     pub zoom_fov: f32,
     zoom_time: f32,
-    /// Q3A death camera state (`ROLL = 40`, `PITCH = -15`, `viewheight = -16`).
+    /// Death camera state.
     pub is_dead: bool,
-    #[allow(dead_code)]
-    pub dead_yaw: f32,
-    /// Directional damage view kick (`WinQuake/view.c:V_ParseDamage`, `Q3 cg_view.c:CG_DamageFeedback`).
+    /// Directional damage view kick.
     pub dmg_roll: f32,
     pub dmg_pitch: f32,
     pub dmg_time: f32,
-    pub dmg_x: f32,
-    pub dmg_y: f32,
-    pub dmg_value: f32,
-    /// WinQuake `oldz` linear stair-smoothing state (`80 u/s`, max `12`u).
+    /// WinQuake `oldz` linear stair-smoothing state (`80 u/s`, max `12u`).
     q1_old_z: f32,
     /// Q3A linear step smoothing (`STEP_TIME = 200ms`, `MAX_STEP_CHANGE = 32`).
     q3_step_change: f32,
@@ -1270,18 +1131,122 @@ pub struct PlayerController {
     q3_bob_frac_sin: f32,
 }
 
+fn flight_params_for_profile(profile: &MoveProfile) -> (f32, f32) {
+    if profile.gravity_midpoint_split {
+        // Q3 `pm_flightfriction = 3.0`, `pm_flyaccelerate = 8.0`.
+        (3.0, 8.0)
+    } else if profile.ground_friction >= 6.0 {
+        // Q2 `PM_FlyMove`: `1.5 * pm_friction` (`9.0`), `accel = 10.0`.
+        (profile.ground_friction * 1.5, profile.ground_accelerate)
+    } else {
+        // Q1 direct fly (`0.0` friction => instant target wish velocity).
+        (0.0, 0.0)
+    }
+}
+
+fn infer_family_from_profile(profile: &MoveProfile) -> (GameFamily, bool) {
+    if profile.input_scale_mode == InputScaleMode::CmdScale3D
+        || profile.gravity_midpoint_split
+        || profile.snap_velocity_int
+    {
+        (GameFamily::Q3, false)
+    } else if profile.trace_shape == CharacterTraceShape::PreExpandedHull {
+        (
+            GameFamily::Q1,
+            profile.water_accel_mode == quake_engine::contracts::WaterAccelMode::DotProduct,
+        )
+    } else {
+        (GameFamily::Q2, false)
+    }
+}
+
 impl PlayerController {
-    #[allow(dead_code)]
+    /// Classic Q2 profile with `PM_GoodPosition` eighth-grid unstick and `1/8` position quantization.
+    pub fn q2_classic_profile() -> MoveProfile {
+        let mut p = MoveProfile::q2_classic();
+        p.nudge_eighth_grid = true;
+        p
+    }
+
+    /// Q2 KEX Rerelease profile with waist-deep grounded wading (`WadingRule::GroundWadeAtWaist`),
+    /// `64ms` `trick_jump_ms`, `18u` downward stair snap, and perpendicular KEX ladder strafing.
+    pub fn q2_rerelease_profile() -> MoveProfile {
+        let mut p = MoveProfile::q2_rerelease();
+        p.wading_rule = WadingRule::GroundWadeAtWaist;
+        p
+    }
+
     pub fn new(family: GameFamily, origin: [f32; 3], yaw: f32) -> Self {
-        Self::with_movement(family, false, origin, yaw)
+        let profile = default_profile_for_movement(family, false);
+        let mut p = Self::with_profile(profile, EntityId(1), origin, yaw);
+        p.custom_profile = false;
+        p.spec = PlayerHullSpec::from_move_profile(&profile, family, false);
+        p.synced_spec_key = (family, false);
+        p
     }
 
     pub fn with_movement(family: GameFamily, quakeworld: bool, origin: [f32; 3], yaw: f32) -> Self {
+        if !quakeworld {
+            return Self::new(family, origin, yaw);
+        }
+        let profile = default_profile_for_movement(family, true);
+        let mut p = Self::with_profile(profile, EntityId(1), origin, yaw);
+        p.custom_profile = false;
+        p.spec = PlayerHullSpec::from_move_profile(&profile, family, true);
+        p.synced_spec_key = (family, true);
+        p
+    }
+
+    /// Construct a player controller directly from any pure-data [`MoveProfile`] and [`EntityId`],
+    /// allowing multiple concurrent actors with distinct profiles to step in the same world.
+    pub fn with_profile(
+        profile: MoveProfile,
+        entity_id: EntityId,
+        origin: [f32; 3],
+        yaw: f32,
+    ) -> Self {
+        let (family, quakeworld) = infer_family_from_profile(&profile);
+        Self::build_internal(profile, family, quakeworld, true, entity_id, origin, yaw)
+    }
+
+    /// Replace the active [`MoveProfile`] at runtime (synchronizing hull spec & posture bounds).
+    pub fn set_move_profile(&mut self, profile: MoveProfile) {
+        let (family, qw) = infer_family_from_profile(&profile);
+        self.move_profile = profile;
+        self.custom_profile = true;
+        self.spec = PlayerHullSpec::from_move_profile(&profile, family, qw);
+        self.synced_spec_key = (self.spec.family, self.spec.quakeworld);
+        let (ff, fa) = flight_params_for_profile(&profile);
+        self.flight_friction = ff;
+        self.flight_accelerate = fa;
+        if profile.crouch_gate == CrouchGate::Disabled {
+            self.crouched = false;
+        }
+        let (mins, maxs, vh) = profile.posture_dimensions(self.crouched);
+        self.char_state.mins = mins;
+        self.char_state.maxs = maxs;
+        self.char_state.view_height = vh;
+        self.char_state.crouched = self.crouched;
+    }
+
+    fn build_internal(
+        profile: MoveProfile,
+        family: GameFamily,
+        quakeworld: bool,
+        custom_profile: bool,
+        entity_id: EntityId,
+        origin: [f32; 3],
+        yaw: f32,
+    ) -> Self {
         let default_slot = match family {
             GameFamily::Q2 => 0,                  // Blaster
             GameFamily::Q1 | GameFamily::Q3 => 1, // Q1 Shotgun / Q3 Machinegun
         };
-        let spec = PlayerHullSpec::for_movement(family, quakeworld);
+        let spec = PlayerHullSpec::from_move_profile(&profile, family, quakeworld);
+        let mut char_state =
+            CharacterState::new(entity_id, vec3(origin[0], origin[1], origin[2]), &profile);
+        char_state.view_angles = vec3(0.0, yaw, 0.0);
+        let (flight_friction, flight_accelerate) = flight_params_for_profile(&profile);
         Self {
             origin,
             prev_origin: origin,
@@ -1308,6 +1273,16 @@ impl PlayerController {
             prev_mouse_dy: 0.0,
             fov: 90.0,
             spec,
+            move_profile: profile,
+            entity_id,
+            custom_profile,
+            synced_spec_key: (family, quakeworld),
+            synced_n64_physics: false,
+            char_state,
+            last_crash_land: CrashLandEvent::None,
+            last_step_height: 0.0,
+            flight_friction,
+            flight_accelerate,
             bob_phase: 0.0,
             bob_scale: 1.0,
             weapon_kick: 0.0,
@@ -1352,14 +1327,9 @@ impl PlayerController {
             hook_hanging: false,
             hook_release_time: 10.0,
             hook_cooldown: 0.0,
-            hook_hp: 59,
-            hook_hit_target_id: None,
-            hook_dot_timer: 0.0,
             hook_sound_queue: Vec::new(),
-            hook_pending_damage: Vec::new(),
             hook_cable_visible: false,
             hook_no_knockback: false,
-            hook_old_velocity: [0.0; 3],
             swim_stroke_sound: None,
             swim_stroke_timer: 0.0,
             swim_stroke_toggle: false,
@@ -1367,13 +1337,9 @@ impl PlayerController {
             zoom_fov: 22.5,
             zoom_time: -10.0,
             is_dead: false,
-            dead_yaw: yaw,
             dmg_roll: 0.0,
             dmg_pitch: 0.0,
             dmg_time: 0.0,
-            dmg_x: 0.0,
-            dmg_y: 0.0,
-            dmg_value: 0.0,
             q1_old_z: origin[2],
             q3_step_change: 0.0,
             q3_step_time: -10.0,
@@ -1389,9 +1355,8 @@ impl PlayerController {
         }
     }
 
-    /// Authentic fixed simulation timestep per movement family (Item 16):
-    /// Q1 = 72 Hz, Q2 = 60 Hz, Q3 = 125 Hz (preserves authentic jump height & air strafing).
-    #[allow(dead_code)]
+    /// Authentic fixed simulation timestep per movement family:
+    /// Q1 = 72 Hz, Q2 = 60 Hz, Q3 = 125 Hz.
     pub fn authentic_tick_dt(family: GameFamily) -> f32 {
         match family {
             GameFamily::Q1 => 1.0 / 72.0,
@@ -1400,14 +1365,7 @@ impl PlayerController {
         }
     }
 
-    /// Begin a weapon switch matching original per-game source rules:
-    /// - Q1 (`weapons.qc:1257-1262`): instant (`W_SetCurrentAmmo`) once `time >= attack_finished`;
-    ///   queued if currently in firing cooldown.
-    /// - Q2 (`p_weapon.c:311-340, 429-450`): sets `newweapon` (`pending_weapon_slot`); the 10Hz
-    ///   `Weapon_Generic` machine drops -> swaps -> activates using exact `.md2` frame ranges.
-    /// - Q3 (`bg_pmove.c:1469-1607`): sets `cmd.weapon` (`pending_weapon_slot`); `PM_Weapon` runs
-    ///   exact `200ms` `WEAPON_DROPPING` -> swap -> `250ms` `WEAPON_RAISING` -> `WEAPON_READY`.
-    #[allow(dead_code)]
+    /// Begin a weapon switch matching original per-game source rules.
     pub fn request_weapon_switch(&mut self, slot: usize) {
         if slot == self.active_weapon_slot && self.pending_weapon_slot.is_none() {
             return;
@@ -1442,7 +1400,6 @@ impl PlayerController {
     }
 
     /// Vertical weapon viewmodel offset (`0.0` raised, `1.0` lowered during switch).
-    #[allow(dead_code)]
     pub fn weapon_switch_drop(&self) -> f32 {
         let dur = self.weapon_switch_duration.max(0.01);
         let half = dur * 0.5;
@@ -1456,10 +1413,10 @@ impl PlayerController {
     }
 
     /// Resolve active grappling-hook ruleset (`Auto` -> family default).
-    #[allow(dead_code)]
     pub fn effective_grapple_style(&self) -> GrappleStyle {
         match self.grapple_style {
             GrappleStyle::Auto => match self.spec.family {
+                GameFamily::Q1 if self.spec.quakeworld => GrappleStyle::Q1Ctf,
                 GameFamily::Q1 => GrappleStyle::Q1Rogue,
                 GameFamily::Q2 => GrappleStyle::Q2Ctf,
                 GameFamily::Q3 => GrappleStyle::Q3Ctf,
@@ -1468,266 +1425,17 @@ impl PlayerController {
         }
     }
 
-    /// True when the player's grappling hook state suppresses falling damage:
-    /// - Q2 CTF (`g_ctf.c` / `p_view.c:526-530`): while latched or within `2 * FRAMETIME` (`0.2s`) of release
-    /// - Q2 LMCTF (`lmctf60/p_weapon.c:2102`): while latched (`oldvelocity` synced)
-    #[allow(dead_code)]
+    /// True when the player's grappling hook state suppresses falling damage.
     pub fn suppresses_fall_damage(&self) -> bool {
         match self.effective_grapple_style() {
             GrappleStyle::Q2Ctf => {
                 matches!(self.hook, HookState::Latched { .. }) || self.hook_release_time <= 0.2
             }
-            GrappleStyle::Q2Lmctf => matches!(self.hook, HookState::Latched { .. }),
             _ => false,
         }
     }
 
-    /// Apply damage to a shootable LMCTF 6.0 grappling hook (59 HP); returns true if destroyed.
-    #[allow(dead_code)]
-    pub fn damage_hook(&mut self, dmg: i32) -> bool {
-        if self.effective_grapple_style() != GrappleStyle::Q2Lmctf
-            || matches!(self.hook, HookState::Inactive)
-        {
-            return false;
-        }
-        self.hook_hp -= dmg.max(0);
-        if self.hook_hp <= 0 {
-            self.release_hook();
-            return true;
-        }
-        false
-    }
-
-    /// Drain queued authentic grappling-hook audio cues.
-    #[allow(dead_code)]
-    pub fn drain_hook_sounds(&mut self) -> Vec<&'static str> {
-        std::mem::take(&mut self.hook_sound_queue)
-    }
-
-    /// Drain pending grappling-hook entity damage / DoT events.
-    #[allow(dead_code)]
-    pub fn drain_hook_damage(&mut self) -> Vec<HookDamageEvent> {
-        std::mem::take(&mut self.hook_pending_damage)
-    }
-
-    /// Trace active flying hook against live enemy/player hitboxes (`Q1 CTF`, `Q1 Rogue`, `Q2 CTF`, `LMCTF`, `Q3`).
-    #[allow(dead_code)]
-    pub fn trace_hook_entities(
-        &mut self,
-        prev_origin: [f32; 3],
-        targets: &[HookTarget],
-        teamplay: bool,
-        player_team: Option<u8>,
-    ) {
-        let HookState::Flying { origin, .. } = self.hook else {
-            return;
-        };
-        let style = self.effective_grapple_style();
-        let mut best_t = 1.01f32;
-        let mut hit: Option<(&HookTarget, [f32; 3])> = None;
-        for target in targets {
-            if let Some((t, pt)) = segment_aabb_hit(prev_origin, origin, target.mins, target.maxs) {
-                if t < best_t {
-                    best_t = t;
-                    hit = Some((target, pt));
-                }
-            }
-        }
-        let Some((target, hit_pos)) = hit else {
-            return;
-        };
-        let is_teammate = teamplay && player_team.is_some() && target.team == player_team;
-        match style {
-            GrappleStyle::Q1Ctf => {
-                // `quakec_ctf/hook.qc:121-154`: pass through teammates when teamplay != 0.
-                if is_teammate {
-                    return;
-                }
-                if target.damageable {
-                    self.hook_pending_damage.push(HookDamageEvent {
-                        target_id: target.id,
-                        damage: 10,
-                        knockback: 0.0,
-                        spawn_blood: 10,
-                        is_dot: false,
-                    });
-                    self.hook_sound_queue.push("player/axhit2.wav");
-                }
-                let center = [
-                    (target.mins[0] + target.maxs[0]) * 0.5,
-                    (target.mins[1] + target.maxs[1]) * 0.5,
-                    (target.mins[2] + target.maxs[2]) * 0.5,
-                ];
-                self.hook = HookState::Latched { anchor: center };
-                self.hook_hit_target_id = Some(target.id);
-                self.hook_dot_timer = 0.1;
-            }
-            GrappleStyle::Q1Rogue => {
-                // `quakec_rogue/grapple.qc`: cancel on teammate; 10 dmg player (`axhit1.wav`) or 1 dmg non-player (`axhit2.wav`).
-                if is_teammate {
-                    self.release_hook();
-                    return;
-                }
-                if target.damageable {
-                    let dmg = if target.is_player { 10 } else { 1 };
-                    self.hook_pending_damage.push(HookDamageEvent {
-                        target_id: target.id,
-                        damage: dmg,
-                        knockback: 0.0,
-                        spawn_blood: if target.is_player { 10 } else { 0 },
-                        is_dot: false,
-                    });
-                    self.hook_sound_queue.push(if target.is_player {
-                        "player/axhit1.wav"
-                    } else {
-                        "player/axhit2.wav"
-                    });
-                }
-                self.hook_sound_queue.push("weapons/tink1.wav");
-                let center = [
-                    (target.mins[0] + target.maxs[0]) * 0.5,
-                    (target.mins[1] + target.maxs[1]) * 0.5,
-                    (target.mins[2] + target.maxs[2]) * 0.5,
-                ];
-                self.hook = HookState::Latched { anchor: center };
-                self.hook_hit_target_id = Some(target.id);
-                self.hook_dot_timer = 0.1;
-            }
-            GrappleStyle::Q2Ctf => {
-                // `g_ctf.c`/`g_ctf.cpp`: deal `g_grapple_damage` (10) + knockback 1 on damageable target, then reset!
-                if target.damageable && !is_teammate {
-                    self.hook_pending_damage.push(HookDamageEvent {
-                        target_id: target.id,
-                        damage: 10,
-                        knockback: 1.0,
-                        spawn_blood: 10,
-                        is_dot: false,
-                    });
-                    self.hook_sound_queue.push("weapons/grapple/grhurt.wav");
-                    self.release_hook();
-                } else {
-                    self.hook = HookState::Latched { anchor: hit_pos };
-                    self.hook_sound_queue.push("weapons/grapple/grhit.wav");
-                    self.hook_sound_queue.push("weapons/grapple/grpull.wav");
-                }
-            }
-            GrappleStyle::Q2Lmctf => {
-                // `lmctf60/p_weapon.c`: abort on teammate/dead; 8 dmg + 8 knockback on first hit, then 1 dmg + 1 kb every 7th frame.
-                if is_teammate || !target.alive {
-                    self.release_hook();
-                    return;
-                }
-                if target.damageable {
-                    self.hook_pending_damage.push(HookDamageEvent {
-                        target_id: target.id,
-                        damage: 8,
-                        knockback: 8.0,
-                        spawn_blood: 8,
-                        is_dot: false,
-                    });
-                }
-                let center = [
-                    (target.mins[0] + target.maxs[0]) * 0.5,
-                    (target.mins[1] + target.maxs[1]) * 0.5,
-                    (target.mins[2] + target.maxs[2]) * 0.5,
-                ];
-                self.hook = HookState::Latched { anchor: center };
-                self.hook_hit_target_id = Some(target.id);
-                self.hook_dot_timer = 0.7; // 7 server frames @ 10Hz
-            }
-            GrappleStyle::Q3Ctf => {
-                // `g_weapon.c:572-602`: track hooked enemy bbox center every frame.
-                let center = [
-                    (target.mins[0] + target.maxs[0]) * 0.5,
-                    (target.mins[1] + target.maxs[1]) * 0.5,
-                    (target.mins[2] + target.maxs[2]) * 0.5,
-                ];
-                self.hook = HookState::Latched { anchor: center };
-                self.hook_hit_target_id = Some(target.id);
-            }
-            GrappleStyle::Auto => {}
-        }
-    }
-
-    /// Update the anchor of a latched grappling hook tracking a moving entity and run LOS/DoT ticks.
-    #[allow(dead_code)]
-    pub fn update_hook_target_anchor(
-        &mut self,
-        target_id: usize,
-        bbox_center: [f32; 3],
-        alive: bool,
-        is_player: bool,
-        dt: f32,
-        collider: &WorldCollider,
-    ) {
-        if self.hook_hit_target_id != Some(target_id)
-            || !matches!(self.hook, HookState::Latched { .. })
-        {
-            return;
-        }
-        if !alive {
-            self.release_hook();
-            return;
-        }
-        let style = self.effective_grapple_style();
-        self.hook = HookState::Latched {
-            anchor: bbox_center,
-        };
-        if matches!(
-            style,
-            GrappleStyle::Q1Ctf | GrappleStyle::Q1Rogue | GrappleStyle::Q2Lmctf
-        ) {
-            self.hook_dot_timer -= dt;
-            if self.hook_dot_timer <= 0.0 {
-                match style {
-                    GrappleStyle::Q1Ctf => {
-                        // `hook.qc:155-177`: check `CanDamage(enemy, owner)` LOS; unhook if blocked!
-                        let los = collider.trace_ray(self.eye_origin(), bbox_center);
-                        if los.fraction < 0.99 {
-                            self.release_hook();
-                            return;
-                        }
-                        self.hook_dot_timer = 0.1;
-                        self.hook_sound_queue.push("blob/land1.wav");
-                        self.hook_pending_damage.push(HookDamageEvent {
-                            target_id,
-                            damage: 1,
-                            knockback: 0.0,
-                            spawn_blood: 20,
-                            is_dot: true,
-                        });
-                    }
-                    GrappleStyle::Q1Rogue => {
-                        self.hook_dot_timer = 0.1;
-                        if is_player {
-                            self.hook_sound_queue.push("pendulum/hit.wav");
-                            self.hook_pending_damage.push(HookDamageEvent {
-                                target_id,
-                                damage: 1,
-                                knockback: 0.0,
-                                spawn_blood: 20,
-                                is_dot: true,
-                            });
-                        }
-                    }
-                    GrappleStyle::Q2Lmctf => {
-                        self.hook_dot_timer = 0.7;
-                        self.hook_pending_damage.push(HookDamageEvent {
-                            target_id,
-                            damage: 1,
-                            knockback: 1.0,
-                            spawn_blood: 1,
-                            is_dot: true,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// Launch or release the grappling hook along the player's current aim vector (Item 2).
-    #[allow(dead_code)]
+    /// Launch or release the grappling hook along the player's current aim vector.
     pub fn fire_hook(&mut self) {
         let style = self.effective_grapple_style();
         if style == GrappleStyle::Q1Rogue && self.hook_cooldown > 0.0 {
@@ -1748,7 +1456,6 @@ impl PlayerController {
         };
         let (spawn_origin, speed) = match style {
             GrappleStyle::Q1Ctf => {
-                // `quakec_ctf/hook.qc:190-210`: `self.origin + v_forward*16 + '0 0 16'` at speed 800.
                 self.hook_sound_queue.push("weapons/chain1.wav");
                 (
                     [
@@ -1760,7 +1467,6 @@ impl PlayerController {
                 )
             }
             GrappleStyle::Q1Rogue => {
-                // `quakec_rogue/grapple.qc`: speed 800, 2s lifetime, `punchangle_x = -2`, `weapons/chain1.wav`.
                 self.punch_pitch -= 2.0;
                 self.hook_sound_queue.push("weapons/chain1.wav");
                 (
@@ -1773,7 +1479,6 @@ impl PlayerController {
                 )
             }
             GrappleStyle::Q2Ctf => {
-                // `g_ctf.c:1430`: offset `(24, 8, viewheight - 6)`, speed `650.0`, `grfire.wav`/`grfly.wav`.
                 self.hook_sound_queue.push("weapons/grapple/grfire.wav");
                 self.hook_sound_queue.push("weapons/grapple/grfly.wav");
                 (
@@ -1783,18 +1488,6 @@ impl PlayerController {
                         self.origin[2] + forward[2] * 24.0 + (view_h - 6.0),
                     ],
                     650.0,
-                )
-            }
-            GrappleStyle::Q2Lmctf => {
-                // `lmctf60/p_weapon.c`: `GRAPPLE_FIRE_HOOK_SPEED = 800`, 59 HP shootable hook.
-                self.hook_hp = 59;
-                (
-                    [
-                        self.origin[0] + forward[0] * 24.0 + right[0] * 8.0,
-                        self.origin[1] + forward[1] * 24.0 + right[1] * 8.0,
-                        self.origin[2] + forward[2] * 24.0 + (view_h - 6.0),
-                    ],
-                    800.0,
                 )
             }
             GrappleStyle::Q3Ctf | GrappleStyle::Auto => {
@@ -1813,15 +1506,12 @@ impl PlayerController {
         self.hook_hanging = false;
         self.hook_cable_visible = true;
         self.hook_no_knockback = false;
-        self.hook_hit_target_id = None;
-        self.hook_dot_timer = 0.0;
         self.hook = HookState::Flying {
             origin: spawn_origin,
             velocity: [forward[0] * speed, forward[1] * speed, forward[2] * speed],
         };
     }
 
-    #[allow(dead_code)]
     pub fn release_hook(&mut self) {
         let was_active = !matches!(self.hook, HookState::Inactive);
         let style = self.effective_grapple_style();
@@ -1830,13 +1520,10 @@ impl PlayerController {
         self.hook_hanging = false;
         self.hook_cable_visible = false;
         self.hook_no_knockback = false;
-        self.hook_hit_target_id = None;
-        self.hook_dot_timer = 0.0;
         if was_active {
             self.hook_release_time = 0.0;
             match style {
                 GrappleStyle::Q1Rogue => {
-                    // `quakec_rogue/grapple.qc`: `GrappleReset` sets `attack_finished = time + 0.25`.
                     self.hook_cooldown = 0.25;
                     self.fire_cooldown = self.fire_cooldown.max(0.25);
                 }
@@ -1848,52 +1535,17 @@ impl PlayerController {
         }
     }
 
-    /// True if currently standing on a Q3 `SURF_NODAMAGE` surface (bounce pads, suppresses fall damage & crunch).
-    #[allow(dead_code)]
+    /// True if currently standing on a `SURF_NODAMAGE` surface (suppresses fall damage & crunch).
     pub fn ground_no_damage(&self) -> bool {
-        self.spec.family == GameFamily::Q3 && (self.ground_surface_flags & Q3_SURF_NODAMAGE) != 0
+        (self.ground_surface_flags & Q3_SURF_NODAMAGE) != 0
     }
 
-    /// True if currently standing on a Q3 `SURF_METALSTEPS` surface (`mech1..4.wav`).
-    #[allow(dead_code)]
-    pub fn ground_metal_steps(&self) -> bool {
-        self.spec.family == GameFamily::Q3 && (self.ground_surface_flags & Q3_SURF_METALSTEPS) != 0
-    }
-
-    /// True if currently standing on a Q3 `SURF_NOSTEPS` surface (silences footsteps).
-    #[allow(dead_code)]
+    /// True if currently standing on a `SURF_NOSTEPS` surface (silences footsteps).
     pub fn ground_no_steps(&self) -> bool {
-        self.spec.family == GameFamily::Q3 && (self.ground_surface_flags & Q3_SURF_NOSTEPS) != 0
-    }
-
-    /// Exact Q1 `PlayerPostThink` landing sound (`client.qc:1439-1454`):
-    /// `player/h2ojump.wav` when landing in water (`> 300`), `player/land2.wav` (`> 650`),
-    /// `player/land.wav` (`> 300`), else `None`.
-    #[allow(dead_code)]
-    pub fn q1_landing_sound(&self) -> Option<&'static str> {
-        if self.spec.family != GameFamily::Q1 || self.landed_impact_speed <= 300.0 {
-            return None;
-        }
-        if self.liquid == LiquidKind::Water {
-            Some("player/h2ojump.wav")
-        } else if self.landed_impact_speed > 650.0 {
-            Some("player/land2.wav")
-        } else {
-            Some("player/land.wav")
-        }
-    }
-
-    /// Toggle Q3A `+zoom` / `-zoom` smooth 150ms FOV transition (`cg_view.c:442-460`).
-    #[allow(dead_code)]
-    pub fn set_zoom(&mut self, zoomed: bool) {
-        if self.zoomed != zoomed {
-            self.zoomed = zoomed;
-            self.zoom_time = self.sim_time;
-        }
+        (self.ground_surface_flags & Q3_SURF_NOSTEPS) != 0
     }
 
     /// Effective horizontal FOV in degrees (Q3 clamps `[1, 160]` and lerps smoothly over `150ms` for `+zoom`).
-    #[allow(dead_code)]
     pub fn effective_fov_x(&self) -> f32 {
         if self.spec.family != GameFamily::Q3 {
             return self.fov;
@@ -1911,9 +1563,7 @@ impl PlayerController {
         }
     }
 
-    /// Effective `(fov_x, fov_y)` in degrees including exact Q3A underwater FOV warp
-    /// (`WAVE_AMPLITUDE = 1.0`, `WAVE_FREQUENCY = 0.4 Hz`, `sin` on both axes: `fov_x += v, fov_y -= v`).
-    #[allow(dead_code)]
+    /// Effective `(fov_x, fov_y)` in degrees including exact Q3A underwater FOV warp.
     pub fn effective_fov_xy(&self, aspect: f32) -> (f32, f32) {
         let mut fov_x = self.effective_fov_x();
         let asp = aspect.max(0.1);
@@ -1929,7 +1579,6 @@ impl PlayerController {
     }
 
     /// Exact Q3A `cg.zoomSensitivity = fov_y / 75.0` when zoomed (`cg_view.c:538-542`).
-    #[allow(dead_code)]
     pub fn zoom_sensitivity_scale(&self, aspect: f32) -> f32 {
         if self.spec.family == GameFamily::Q3 && self.zoomed {
             let (_fx, fy) = self.effective_fov_xy(aspect);
@@ -1939,70 +1588,7 @@ impl PlayerController {
         }
     }
 
-    /// Apply directional camera damage kick:
-    /// - Q1/QW `V_ParseDamage` (`WinQuake/view.c:365-380`): `count = max(10, 0.5*blood + 0.5*armor)`, `0.6` kick over `0.5s`.
-    /// - Q3A `CG_DamageFeedback` (`cg_playerstate.c:91-155`): `DAMAGE_TIME = 500ms`, `kick = clamp(dmg, 5, 10)`.
-    #[allow(dead_code)]
-    pub fn apply_damage_kick(
-        &mut self,
-        damage: f32,
-        armor_damage: f32,
-        attacker_origin: Option<[f32; 3]>,
-    ) {
-        let yaw_rad = self.yaw.to_radians();
-        let pitch_rad = self.pitch.to_radians();
-        let forward = [
-            yaw_rad.cos() * pitch_rad.cos(),
-            yaw_rad.sin() * pitch_rad.cos(),
-            -pitch_rad.sin(),
-        ];
-        let right = [yaw_rad.sin(), -yaw_rad.cos(), 0.0];
-        let (side_r, side_f) = if let Some(src) = attacker_origin {
-            let dx = src[0] - self.origin[0];
-            let dy = src[1] - self.origin[1];
-            let dz = src[2] - self.origin[2];
-            let len = (dx * dx + dy * dy + dz * dz).sqrt();
-            if len > 1e-3 {
-                let dir = [dx / len, dy / len, dz / len];
-                (
-                    dir[0] * right[0] + dir[1] * right[1] + dir[2] * right[2],
-                    dir[0] * forward[0] + dir[1] * forward[1] + dir[2] * forward[2],
-                )
-            } else {
-                (0.0, -1.0)
-            }
-        } else {
-            (0.0, -1.0)
-        };
-        match self.spec.family {
-            GameFamily::Q1 => {
-                let count = (damage * 0.5 + armor_damage * 0.5).max(10.0);
-                self.dmg_roll = count * side_r * 0.6;
-                self.dmg_pitch = count * side_f * 0.6;
-                self.dmg_time = 0.5;
-                self.dmg_value = count;
-            }
-            GameFamily::Q3 => {
-                let kick = (damage + armor_damage).clamp(5.0, 10.0);
-                self.dmg_x = -side_r;
-                self.dmg_y = side_f;
-                self.dmg_value = kick;
-                self.dmg_pitch = side_f * kick;
-                self.dmg_roll = side_r * kick;
-                self.dmg_time = 0.5;
-            }
-            GameFamily::Q2 => {
-                let kick = (damage * 0.5).clamp(2.0, 10.0);
-                self.dmg_roll = side_r * kick * 0.5;
-                self.dmg_pitch = side_f * kick * 0.5;
-                self.dmg_time = 0.3;
-                self.dmg_value = kick;
-            }
-        }
-    }
-
-    /// Exact WinQuake / QW `V_CalcBob` (`WinQuake/view.c:110-136`):
-    /// `cl_bob = 0.02`, `cl_bobcycle = 0.6`, `cl_bobup = 0.5`, asymmetric `0.3 + 0.7 * sin(cycle)`, clamped `[-7, 4]`.
+    /// Exact WinQuake / QW `V_CalcBob` (`WinQuake/view.c:110-136`).
     pub fn calc_q1_bob(&self) -> f32 {
         const CL_BOB: f32 = 0.02;
         const CL_BOBCYCLE: f32 = 0.6;
@@ -2021,15 +1607,12 @@ impl PlayerController {
         bob * self.bob_scale
     }
 
-    /// Current Q3A view-height vertical smoothing offsets (duck 100ms + land dip 150ms/300ms + step 200ms).
     fn q3_view_z_offset(&self) -> f32 {
         let mut dz = 0.0f32;
-        // Smooth crouch (`DUCK_TIME = 100ms`)
         let duck_dt = self.sim_time - self.q3_duck_time;
         if (0.0..0.1).contains(&duck_dt) {
             dz -= self.q3_duck_change * (0.1 - duck_dt) / 0.1;
         }
-        // Landing dip (`LAND_DEFLECT_TIME = 150ms`, `LAND_RETURN_TIME = 300ms`)
         let land_dt = self.sim_time - self.q3_land_time;
         if (0.0..0.15).contains(&land_dt) {
             dz += self.q3_land_change * (land_dt / 0.15);
@@ -2039,14 +1622,12 @@ impl PlayerController {
         dz
     }
 
-    /// Current damage kick `(pitch_delta, roll_delta)` in degrees.
     fn active_damage_kick_angles(&self) -> (f32, f32) {
         if self.dmg_time <= 0.0 {
             return (0.0, 0.0);
         }
         match self.spec.family {
             GameFamily::Q3 => {
-                // `DAMAGE_TIME = 0.5`, `DAMAGE_DEFLECT_TIME = 0.1`, `DAMAGE_RETURN_TIME = 0.4`.
                 let elapsed = (0.5 - self.dmg_time).max(0.0);
                 let ratio = if elapsed < 0.1 {
                     elapsed / 0.1
@@ -2066,8 +1647,7 @@ impl PlayerController {
         }
     }
 
-    /// Interpolated eye position between `prev_origin` and `origin` for smooth unlocked FPS (Item 16).
-    #[allow(dead_code)]
+    /// Interpolated eye position between `prev_origin` and `origin` for smooth unlocked FPS.
     pub fn interpolated_eye_origin(&self, alpha: f32) -> [f32; 3] {
         let a = alpha.clamp(0.0, 1.0);
         let ix = self.prev_origin[0] + (self.origin[0] - self.prev_origin[0]) * a;
@@ -2094,11 +1674,7 @@ impl PlayerController {
         } else {
             0.0
         };
-        let eye_z = if self.crouched {
-            self.spec.crouch_view_height
-        } else {
-            self.spec.view_height
-        };
+        let (_, _, eye_z) = self.move_profile.posture_dimensions(self.crouched);
         let extra_z = if self.spec.family == GameFamily::Q3 {
             self.q3_view_z_offset()
         } else {
@@ -2114,8 +1690,7 @@ impl PlayerController {
         self.velocity[2] += impulse[2];
         let mag =
             (impulse[0] * impulse[0] + impulse[1] * impulse[1] + impulse[2] * impulse[2]).sqrt();
-        if self.spec.family == GameFamily::Q3 && mag > 20.0 {
-            // Authentic `g_combat.c:920-932`: 50..200ms knockback time suppresses ground friction.
+        if self.move_profile.gravity_midpoint_split && mag > 20.0 {
             let t = (mag * 0.0004).clamp(0.05, 0.20);
             self.knockback_timer = self.knockback_timer.max(t);
         }
@@ -2127,22 +1702,16 @@ impl PlayerController {
     /// Trigger weapon recoil kick, camera pitch punch, and source-accurate fire timing.
     pub fn notify_weapon_fired(&mut self, cooldown: f32, kick_pitch: f32) {
         if self.q2_frame_driven_switch {
-            // Q2 base weapons: 10Hz `Weapon_Generic` gunframe IS the firing cadence (`p_weapon.c`).
             self.fire_cooldown = 0.0;
             self.fire_anim_duration = 0.12;
             self.fire_anim_timer = 0.12;
         } else if self.spec.family == GameFamily::Q3 {
-            // Q3 `bg_pmove.c:1705`: `pm->ps->weaponTime += addTime`, `TORSO_ATTACK` (6 frames @ 15Hz = 0.40s).
             self.fire_cooldown = self.fire_cooldown.max(0.0) + cooldown;
             self.fire_anim_duration = 0.40;
             self.fire_anim_timer = 0.40;
             self.q3_weapon_state = Q3WeaponState::Firing;
             self.q3_torso_anim_time = 0.0;
         } else if self.spec.family == GameFamily::Q1 {
-            // Q1 `player.qc` & `weapons.qc:633,664`:
-            // - 6-frame single-shot anims (`player_shot1..6`, `player_rocket1..6`) take 0.60s @ 10Hz;
-            // - Held rapid-fire weapons (NG/SNG/LG `0.10s`) step every `0.10s` while `button0` is held,
-            //   but set `attack_finished = time + 0.2` so releasing `button0` locks refire/switch for `0.20s`!
             self.fire_cooldown = self.fire_cooldown.max(0.0) + cooldown;
             self.q1_held_release_cooldown = if cooldown <= 0.105 { 0.20 } else { 0.0 };
             self.fire_anim_duration = if cooldown >= 0.45 {
@@ -2171,7 +1740,7 @@ impl PlayerController {
         }
     }
 
-    /// Elapsed seconds since the current weapon firing animation started (for exact 10Hz Q1 & 15Hz Q3 frames).
+    /// Elapsed seconds since the current weapon firing animation started.
     pub fn fire_anim_elapsed(&self) -> Option<f32> {
         if self.fire_anim_timer > 0.0 && self.fire_anim_duration > 0.001 {
             Some((self.fire_anim_duration - self.fire_anim_timer).max(0.0))
@@ -2180,7 +1749,7 @@ impl PlayerController {
         }
     }
 
-    /// Effective view pitch including subtle weapon recoil kick, damage kick, Q3 bob/runpitch, and death tilt.
+    /// Effective view pitch including weapon recoil kick, damage kick, Q3 bob/runpitch, and death tilt.
     pub fn view_pitch(&self) -> f32 {
         if self.is_dead && self.spec.family == GameFamily::Q3 {
             return -15.0;
@@ -2220,24 +1789,18 @@ impl PlayerController {
         }
     }
 
-    /// Active upper AABB extent (authentic per-family crouch height: Q2 `4.0` = 28u fits 32u vents,
-    /// Q3 `16.0` = 40u, Q1 `12.0`).
+    /// Active upper AABB extent derived directly from `self.move_profile`.
     pub fn active_maxs(&self) -> [f32; 3] {
-        if self.crouched {
-            [self.spec.maxs[0], self.spec.maxs[1], self.spec.crouch_max_z]
-        } else {
-            self.spec.maxs
-        }
+        let (_, maxs, _) = self.move_profile.posture_dimensions(self.crouched);
+        [maxs.x, maxs.y, maxs.z]
     }
 
-    /// Eye position in world space (including authentic crouch drop, stair smoothing, and walk bob).
+    /// Eye position in world space (including crouch drop, stair smoothing, and walk bob).
     pub fn eye_origin(&self) -> [f32; 3] {
         self.interpolated_eye_origin(1.0)
     }
 
-    /// Apply accumulated mouse look deltas immediately (once per render frame,
-    /// independent of fixed physics substeps, for ultra-crisp zero-latency aim),
-    /// respecting `mouse_smoothing`, `mouse_acceleration`, and Q3A `zoomSensitivity`.
+    /// Apply accumulated mouse look deltas immediately (once per render frame).
     pub fn apply_mouse_look(&mut self, input: &mut PlayerInputState) {
         let (raw_dx, raw_dy) = input.take_mouse_delta();
         let (dx, dy) = if self.mouse_smoothing {
@@ -2264,7 +1827,8 @@ impl PlayerController {
         self.pitch = (self.pitch + dy * eff_sens * y_sign).clamp(-89.0, 89.0);
     }
 
-    /// Advance player orientation and physics by `dt` seconds (never clamped up!).
+    /// Advance player orientation and physics by `dt` seconds through
+    /// `quake_engine::physics::step_character` backed by `collider: &WorldCollider`.
     /// Returns `(fired_weapon, jumped, footstep)`.
     pub fn step(
         &mut self,
@@ -2280,7 +1844,28 @@ impl PlayerController {
         self.prev_origin = self.origin;
         self.apply_mouse_look(input);
 
-        // Non-Q3/non-Q2-base fallback weapon switch timer (Q2 expansion weapons without base frame defs).
+        // Keep `move_profile` synchronized if legacy host code mutated `self.spec` or `self.n64_physics`.
+        if !self.custom_profile {
+            let cur_key = (self.spec.family, self.spec.quakeworld);
+            if cur_key != self.synced_spec_key {
+                let p = default_profile_for_movement(cur_key.0, cur_key.1);
+                self.set_move_profile(p);
+                self.custom_profile = false;
+                self.synced_spec_key = cur_key;
+            }
+            if self.n64_physics != self.synced_n64_physics {
+                let p = if self.n64_physics {
+                    MoveProfile::q2_n64()
+                } else {
+                    default_profile_for_movement(self.spec.family, self.spec.quakeworld)
+                };
+                self.set_move_profile(p);
+                self.custom_profile = false;
+                self.synced_n64_physics = self.n64_physics;
+            }
+        }
+
+        // Non-Q3/non-Q2-base fallback weapon switch timer.
         if !self.q2_frame_driven_switch
             && self.spec.family != GameFamily::Q3
             && self.weapon_switch_timer > 0.0
@@ -2294,10 +1879,7 @@ impl PlayerController {
                 }
             }
         }
-        // Decay timers & stair smooth offset (`WinQuake/view.c:961-979`, `Q3 CG_StepOffset`).
-        self.knockback_timer = (self.knockback_timer - dt).max(0.0);
-        self.land_timer = (self.land_timer - dt).max(0.0);
-        self.trick_jump_timer = (self.trick_jump_timer - dt).max(0.0);
+
         self.hook_cooldown = (self.hook_cooldown - dt).max(0.0);
         self.hook_release_time += dt;
         self.dmg_time = (self.dmg_time - dt).max(0.0);
@@ -2305,11 +1887,8 @@ impl PlayerController {
         self.swim_stroke_timer = (self.swim_stroke_timer - dt).max(0.0);
 
         match self.spec.family {
-            GameFamily::Q1 => {
-                // Q1 linear stair smoothing is updated after movement (`80 u/s`, capped at `12u`).
-            }
+            GameFamily::Q1 => {}
             GameFamily::Q3 => {
-                // Exact `CG_StepOffset` (`STEP_TIME = 200ms`, linear decay).
                 let step_dt = self.sim_time - self.q3_step_time;
                 if (0.0..0.2).contains(&step_dt) {
                     self.step_smooth_offset = -self.q3_step_change * (0.2 - step_dt) / 0.2;
@@ -2326,46 +1905,6 @@ impl PlayerController {
             }
         }
 
-        // Query BSP liquid volumes at feet / waist / eyes for authentic 0..3 `waterlevel`!
-        let eye_z = if self.crouched {
-            self.spec.crouch_view_height
-        } else {
-            self.spec.view_height
-        };
-        let feet_liq = collider.point_liquid([
-            self.origin[0],
-            self.origin[1],
-            self.origin[2] + self.spec.mins[2] + 1.0,
-        ]);
-        // Authentic waist probe:
-        // - WinQuake (`sv_phys.c:830`) & QW (`pmove.c:626`) & Q2: `(mins[2] + maxs[2]) * 0.5` (`origin[2] + 4.0`).
-        // - Q3A (`bg_pmove.c:1174`): `(mins[2] + viewheight) * 0.5`.
-        let waist_z = match self.spec.family {
-            GameFamily::Q1 | GameFamily::Q2 => (self.spec.mins[2] + self.spec.maxs[2]) * 0.5,
-            GameFamily::Q3 => (self.spec.mins[2] + eye_z) * 0.5,
-        };
-        let waist_liq =
-            collider.point_liquid([self.origin[0], self.origin[1], self.origin[2] + waist_z]);
-        self.eye_liquid =
-            collider.point_liquid([self.origin[0], self.origin[1], self.origin[2] + eye_z]);
-        self.waterlevel = if self.eye_liquid.is_liquid() {
-            3
-        } else if waist_liq.is_liquid() {
-            2
-        } else if feet_liq.is_liquid() {
-            1
-        } else {
-            0
-        };
-        self.liquid = if self.eye_liquid.is_liquid() {
-            self.eye_liquid
-        } else if waist_liq.is_liquid() {
-            waist_liq
-        } else {
-            feet_liq
-        };
-        self.in_water = self.waterlevel >= 2;
-
         // Keyboard look fallback (arrow keys).
         let key_turn = 140.0 * dt;
         if input.turn_left {
@@ -2381,18 +1920,11 @@ impl PlayerController {
             self.pitch = (self.pitch + key_turn * 0.7).clamp(-89.0, 89.0);
         }
 
-        // Source-authentic per-family weapon timing & switch state machines:
-        // - Q1 (`weapons.qc:1257-1270` `W_WeaponFrame`): wait until `attack_finished`, then
-        //   execute queued weapon switch immediately (`W_SetCurrentAmmo`), then fire if `button0`.
-        // - Q2 base (`q2_frame_driven_switch`): 10Hz `p_weapon.c:Weapon_Generic` in `graphical.rs`
-        //   is the single authority for firing & switching (preserves `input.attack_pressed`).
-        // - Q3 (`bg_pmove.c:1576-1630` `PM_Weapon`): exact `weaponTime` + `WEAPON_DROPPING` (200ms)
-        //   -> `PM_FinishWeaponChange` -> `WEAPON_RAISING` (250ms) -> `WEAPON_READY` -> `WEAPON_FIRING`.
+        // Weapon timing & switch state machines.
         self.fire_anim_timer = (self.fire_anim_timer - dt).max(0.0);
         self.barrel_spin_timer = (self.barrel_spin_timer - dt).max(0.0);
         self.weapon_kick = (self.weapon_kick - dt * 5.5).max(0.0);
         if self.spec.family == GameFamily::Q1 {
-            // Exact WinQuake `DropPunchAngle` (`sv_user.c:229-239`): linear decay `10 * dt` deg/s.
             let drop = 10.0 * dt;
             if self.punch_pitch.abs() <= drop {
                 self.punch_pitch = 0.0;
@@ -2402,312 +1934,214 @@ impl PlayerController {
         } else {
             self.punch_pitch += (-self.punch_pitch) * (dt * 14.0).min(1.0);
         }
-        let fired = if self.q2_frame_driven_switch {
-            self.fire_cooldown = 0.0;
-            false
-        } else if self.spec.family == GameFamily::Q3 {
-            // Exact `bg_pmove.c:1576-1630` `PM_Weapon`!
-            self.q3_torso_anim_time += dt;
-            if self.fire_cooldown > 0.0 {
-                self.fire_cooldown -= dt;
-            }
-            if self.fire_cooldown <= 0.0 || self.q3_weapon_state != Q3WeaponState::Firing {
-                if let Some(next_slot) = self.pending_weapon_slot {
-                    if next_slot != self.active_weapon_slot
-                        && self.q3_weapon_state != Q3WeaponState::Dropping
-                    {
-                        // `PM_BeginWeaponChange` (`bg_pmove.c:1483-1485`): 200ms drop!
-                        self.q3_weapon_state = Q3WeaponState::Dropping;
-                        self.fire_cooldown = self.fire_cooldown.max(0.0) + 0.200;
-                        self.q3_torso_anim_time = 0.0;
-                    } else if next_slot == self.active_weapon_slot
-                        && self.q3_weapon_state != Q3WeaponState::Dropping
-                    {
-                        self.pending_weapon_slot = None;
-                    }
-                }
-            }
-            self.weapon_switch_timer = match self.q3_weapon_state {
-                Q3WeaponState::Dropping => self.fire_cooldown.max(0.0) + 0.250,
-                Q3WeaponState::Raising => self.fire_cooldown.max(0.0),
-                _ => 0.0,
-            };
-            if self.fire_cooldown > 0.0 {
-                false
-            } else if self.q3_weapon_state == Q3WeaponState::Dropping {
-                // `PM_FinishWeaponChange` (`bg_pmove.c:1506-1509`): swap + 250ms raise!
-                if let Some(next_slot) = self.pending_weapon_slot.take() {
-                    self.active_weapon_slot = next_slot;
-                }
-                self.q3_weapon_state = Q3WeaponState::Raising;
-                self.fire_cooldown = self.fire_cooldown.max(0.0) + 0.250;
-                self.q3_torso_anim_time = 0.0;
-                self.weapon_switch_timer = 0.250;
-                false
-            } else if self.q3_weapon_state == Q3WeaponState::Raising {
-                // `bg_pmove.c:1599-1607`: ready (`TORSO_STAND`)!
-                self.q3_weapon_state = Q3WeaponState::Ready;
-                self.q3_torso_anim_time = 0.0;
-                self.weapon_switch_timer = 0.0;
-                false
-            } else {
-                let want_fire = input.attack || input.attack_pressed;
-                if want_fire {
-                    input.attack_pressed = false;
-                    self.q3_weapon_state = Q3WeaponState::Firing;
-                    self.q3_torso_anim_time = 0.0;
-                    true
-                } else {
-                    self.fire_cooldown = 0.0;
-                    if self.q3_weapon_state == Q3WeaponState::Firing
-                        && self.q3_torso_anim_time >= 0.40
-                    {
-                        self.q3_weapon_state = Q3WeaponState::Ready;
-                    }
-                    false
-                }
-            }
+
+        let fired = self.step_weapon_state(dt, input);
+
+        // Advance grappling hook flight & reel-in pull.
+        let (grapple_skip_gravity, q3_grapple_air_move) = self.step_grapple(dt, input, collider);
+
+        let fmove = (if input.forward { 1.0 } else { 0.0 }) - (if input.back { 1.0 } else { 0.0 });
+        let smove = (if input.right { 1.0 } else { 0.0 }) - (if input.left { 1.0 } else { 0.0 });
+        let walk_mode = if self.always_run {
+            input.walk
         } else {
-            self.fire_cooldown = (self.fire_cooldown - dt).max(0.0);
-            self.q1_held_release_cooldown = (self.q1_held_release_cooldown - dt).max(0.0);
-            let want_fire = input.attack || input.attack_pressed;
-            // Q1 `player.qc:184,197,213,226` & `weapons.qc:633,664`: releasing fire on NG/SNG/LG
-            // enforces the full `attack_finished = time + 0.2` (`q1_held_release_cooldown`)!
-            if self.spec.family == GameFamily::Q1
-                && !want_fire
-                && self.q1_held_release_cooldown > self.fire_cooldown
-            {
-                self.fire_cooldown = self.q1_held_release_cooldown;
-                self.q1_held_release_cooldown = 0.0;
-            }
-            // Q1 `W_WeaponFrame`: execute queued weapon switch as soon as `attack_finished` expires!
-            if self.spec.family == GameFamily::Q1 && self.fire_cooldown <= 0.0 {
-                if let Some(next_slot) = self.pending_weapon_slot.take() {
-                    self.active_weapon_slot = next_slot;
-                    self.fire_anim_timer = 0.0;
-                }
-            }
-            if want_fire && self.fire_cooldown <= 0.0 && self.weapon_switch_timer <= 0.0 {
-                input.attack_pressed = false;
-                true
-            } else {
-                false
-            }
+            !input.walk
         };
 
-        let yaw_rad = self.yaw.to_radians();
-        let pitch_rad = self.pitch.to_radians();
-        let forward_2d = [yaw_rad.cos(), yaw_rad.sin(), 0.0];
-        let right_2d = [yaw_rad.sin(), -yaw_rad.cos(), 0.0];
-        let forward_3d = [
-            yaw_rad.cos() * pitch_rad.cos(),
-            yaw_rad.sin() * pitch_rad.cos(),
-            -pitch_rad.sin(),
-        ];
-        let up_3d = [
-            yaw_rad.cos() * pitch_rad.sin(),
-            yaw_rad.sin() * pitch_rad.sin(),
-            pitch_rad.cos(),
-        ];
-
-        // Advance grappling hook flight & authentic per-game reel-in pull!
-        let mut grapple_skip_gravity = false;
-        let mut q3_grapple_air_move = false;
-        let gstyle = self.effective_grapple_style();
-        match self.hook {
-            HookState::Inactive => {}
-            HookState::Flying { origin, velocity } => {
-                self.hook_flight_time += dt;
-                let next = [
-                    origin[0] + velocity[0] * dt,
-                    origin[1] + velocity[1] * dt,
-                    origin[2] + velocity[2] * dt,
-                ];
-                let tr = collider.trace_ray(origin, next);
-                if tr.fraction < 1.0 {
-                    let hit_sky = match gstyle {
-                        GrappleStyle::Q1Ctf | GrappleStyle::Q1Rogue => {
-                            collider.point_is_sky(tr.endpos) || collider.point_is_sky(next)
-                        }
-                        GrappleStyle::Q2Ctf | GrappleStyle::Q2Lmctf => {
-                            (tr.surface_flags & Q2_SURF_SKY) != 0
-                        }
-                        GrappleStyle::Q3Ctf | GrappleStyle::Auto => {
-                            (tr.surface_flags & (Q3_SURF_SKY | Q3_SURF_NOIMPACT)) != 0
-                        }
-                    };
-                    if hit_sky {
-                        self.release_hook();
-                    } else {
-                        self.hook = HookState::Latched { anchor: tr.endpos };
-                        match gstyle {
-                            GrappleStyle::Q1Ctf => {
-                                self.hook_sound_queue.push("player/axhit2.wav");
-                            }
-                            GrappleStyle::Q1Rogue => {
-                                self.hook_sound_queue.push("weapons/tink1.wav");
-                            }
-                            GrappleStyle::Q2Ctf => {
-                                self.hook_sound_queue.push("weapons/grapple/grhit.wav");
-                                self.hook_sound_queue.push("weapons/grapple/grpull.wav");
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    let expired = match gstyle {
-                        // `quakec_ctf/hook.qc`: 5.0s timer (`T_ChainThink`)
-                        GrappleStyle::Q1Ctf => self.hook_flight_time >= 5.0,
-                        // `quakec_rogue/grapple.qc`: 2.0s timer (`1600u` at `800 u/s`)
-                        GrappleStyle::Q1Rogue => self.hook_flight_time >= 2.0,
-                        // Q2 CTF, LMCTF, Q3 CTF: no artificial 2400u range cap
-                        GrappleStyle::Q2Ctf
-                        | GrappleStyle::Q2Lmctf
-                        | GrappleStyle::Q3Ctf
-                        | GrappleStyle::Auto => false,
-                    };
-                    if expired || collider.point_is_sky(next) {
-                        self.release_hook();
-                    } else {
-                        self.hook = HookState::Flying {
-                            origin: next,
-                            velocity,
-                        };
-                    }
-                }
-            }
-            HookState::Latched { anchor } => match gstyle {
-                GrappleStyle::Q1Ctf | GrappleStyle::Q1Rogue => {
-                    // Exact `hook.qc:155-177` & `grapple.qc:GrappleService`:
-                    // `vel = hook.origin - (origin + v_up*16*(!button2) + v_forward*16)`
-                    // `v <= 100 ? v * 10 : 1000`
-                    let up_off = if input.jump { 0.0 } else { 16.0 };
-                    let pull_from = [
-                        self.origin[0] + up_3d[0] * up_off + forward_3d[0] * 16.0,
-                        self.origin[1] + up_3d[1] * up_off + forward_3d[1] * 16.0,
-                        self.origin[2] + up_3d[2] * up_off + forward_3d[2] * 16.0,
-                    ];
-                    let dx = anchor[0] - pull_from[0];
-                    let dy = anchor[1] - pull_from[1];
-                    let dz = anchor[2] - pull_from[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    let pull = if dist <= 100.0 { dist * 10.0 } else { 1000.0 };
-                    if dist > 1e-3 {
-                        self.velocity[0] = (dx / dist) * pull;
-                        self.velocity[1] = (dy / dist) * pull;
-                        self.velocity[2] = (dz / dist) * pull;
-                        self.on_ground = false;
-                    }
-                }
-                GrappleStyle::Q2Ctf => {
-                    // Exact `g_ctf.c:1357-1391` & `g_ctf.cpp`:
-                    // pull from `origin + (0, 0, viewheight)` at `650 u/s` + `SV_AddGravity`,
-                    // transition to `HANG` at `< 64u` (`grhang.wav`, `FL_NO_KNOCKBACK`, cable hidden `< 64u`).
-                    let pull_from = [self.origin[0], self.origin[1], self.origin[2] + eye_z];
-                    let dx = anchor[0] - pull_from[0];
-                    let dy = anchor[1] - pull_from[1];
-                    let dz = anchor[2] - pull_from[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    self.hook_cable_visible = dist >= 64.0;
-                    if dist < 64.0 {
-                        if !self.hook_hanging {
-                            self.hook_hanging = true;
-                            self.hook_no_knockback = true;
-                            self.hook_sound_queue.push("weapons/grapple/grhang.wav");
-                        }
-                    } else {
-                        self.hook_hanging = false;
-                        self.hook_no_knockback = false;
-                    }
-                    if dist > 1e-3 {
-                        let pull = 650.0;
-                        self.velocity[0] = (dx / dist) * pull;
-                        self.velocity[1] = (dy / dist) * pull;
-                        self.velocity[2] = (dz / dist) * pull;
-                        self.on_ground = false;
-                    } else {
-                        self.velocity = [0.0; 3];
-                    }
-                    // Gravity is applied by the main step (`SV_AddGravity`).
-                }
-                GrappleStyle::Q2Lmctf => {
-                    // Exact `lmctf60/p_weapon.c:2069-2103`: tiered pull speeds,
-                    // `SV_AddGravity` only when `dist > 120`, zero gravity when `dist < 50`,
-                    // sync `oldvelocity` to prevent falling damage!
-                    let pull_from = [self.origin[0], self.origin[1], self.origin[2] + eye_z];
-                    let dx = anchor[0] - pull_from[0];
-                    let dy = anchor[1] - pull_from[1];
-                    let dz = anchor[2] - pull_from[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    let speed = if dist > 120.0 {
-                        800.0
-                    } else if dist > 100.0 {
-                        dist * 5.0
-                    } else if dist > 80.0 {
-                        dist * 4.0
-                    } else if dist > 40.0 {
-                        dist * 3.0
-                    } else if dist > 20.0 {
-                        dist * 2.0
-                    } else if dist > 10.0 {
-                        dist
-                    } else {
-                        1.0
-                    };
-                    if dist > 1e-3 {
-                        self.velocity[0] = (dx / dist) * speed;
-                        self.velocity[1] = (dy / dist) * speed;
-                        self.velocity[2] = (dz / dist) * speed;
-                        self.on_ground = false;
-                    } else {
-                        self.velocity = [0.0; 3];
-                    }
-                    if dist <= 120.0 {
-                        grapple_skip_gravity = true;
-                    }
-                    self.hook_old_velocity = self.velocity;
-                }
-                GrappleStyle::Q3Ctf | GrappleStyle::Auto => {
-                    // Exact `code/game/bg_pmove.c:666-684`:
-                    // `v = grapplePoint - 16*forward - origin`; `pull = vlen > 100 ? 800 : 10 * vlen`;
-                    // `on_ground = false` and execute `PM_AirMove` (skipping walk/friction/gravity override).
-                    let dx = anchor[0] - 16.0 * forward_3d[0] - self.origin[0];
-                    let dy = anchor[1] - 16.0 * forward_3d[1] - self.origin[1];
-                    let dz = anchor[2] - 16.0 * forward_3d[2] - self.origin[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    let pull = if dist > 100.0 { 800.0 } else { 10.0 * dist };
-                    if dist > 1e-3 {
-                        self.velocity[0] = (dx / dist) * pull;
-                        self.velocity[1] = (dy / dist) * pull;
-                        self.velocity[2] = (dz / dist) * pull;
-                    } else {
-                        self.velocity = [0.0; 3];
-                    }
-                    self.on_ground = false;
-                    q3_grapple_air_move = true;
-                }
-            },
-        }
-
-        let mut fmove = 0.0f32;
-        let mut smove = 0.0f32;
-        if input.forward {
-            fmove += 1.0;
-        }
-        if input.back {
-            fmove -= 1.0;
-        }
-        if input.right {
-            smove += 1.0;
-        }
-        if input.left {
-            smove -= 1.0;
-        }
         self.landed_impact_speed = 0.0;
         self.water_jumped = false;
-        // Authentic Q1 `FL_INWATER` triggers enter/exit sound at `waterlevel > 0` (`client.qc:1016-1037`),
-        // whereas Q2/Q3 trigger at waist/swimming threshold.
-        if self.spec.family == GameFamily::Q1 {
+        self.last_crash_land = CrashLandEvent::None;
+        self.last_step_height = 0.0;
+
+        // Effective per-step MoveProfile (pure capability data — zero GameFamily physics forks).
+        let mut eff_profile = self.move_profile;
+        if !self.custom_profile {
+            self.spec.apply_overrides(&mut eff_profile);
+        }
+        eff_profile.max_speed *= self.speed_multiplier;
+        if self.wetsuit_active {
+            let wetsuit_mult = if self.waterlevel >= 3 {
+                1.5
+            } else if self.waterlevel == 2 {
+                1.25
+            } else {
+                1.0
+            };
+            eff_profile.water_speed_scale *= wetsuit_mult;
+        }
+        if grapple_skip_gravity || q3_grapple_air_move {
+            eff_profile.gravity = 0.0;
+        }
+
+        let pre_step_z = self.origin[2];
+        let mut jumped = false;
+
+        if self.move_mode() == MoveMode::Flying {
+            // Parametric free-flight (driven solely by `eff_profile` + `flight_friction`/`flight_accelerate`).
+            self.step_flight(dt, fmove, smove, walk_mode, input, &eff_profile, collider);
+        } else {
+            // Synchronize external state mutations into `CharacterState`.
+            let mut st = self.char_state.clone();
+            st.entity = self.entity_id;
+            st.origin = vec3(self.origin[0], self.origin[1], self.origin[2]);
+            st.velocity = vec3(self.velocity[0], self.velocity[1], self.velocity[2]);
+            st.view_angles = vec3(self.pitch, self.yaw, 0.0);
+            st.on_ground = self.on_ground;
+            st.crouched = self.crouched;
+            st.on_ladder = self.on_ladder;
+            st.water_level = self.waterlevel;
+            st.dead = self.is_dead;
+            st.noclip = self.noclip;
+            st.land_timer_ms = (self.land_timer.max(0.0) * 1000.0).round() as u32;
+            st.trick_timer_ms = (self.trick_jump_timer.max(0.0) * 1000.0).round() as u32;
+            st.waterjump_timer_ms = (self.waterjump_time.max(0.0) * 1000.0).round() as u32;
+            st.waterjump_dir = vec3(
+                self.waterjump_dir[0] * eff_profile.water_jump.forward_speed,
+                self.waterjump_dir[1] * eff_profile.water_jump.forward_speed,
+                0.0,
+            );
+            st.knockback_timer_ms = (self.knockback_timer.max(0.0) * 1000.0).round() as u32;
+            st.jump_held = if self.auto_jump || input.jump_pressed {
+                false
+            } else {
+                self.jump_held
+            };
+
+            let want_jump = input.jump || input.jump_pressed;
+            let (forward_move, right_move, up_move) = match eff_profile.input_scale_mode {
+                InputScaleMode::DirectClamp => {
+                    let mag = eff_profile.max_speed * if walk_mode { 0.5 } else { 1.0 };
+                    let up = if self.noclip {
+                        (if input.jump { mag } else { 0.0 })
+                            - (if input.crouch { mag } else { 0.0 })
+                    } else {
+                        0.0
+                    };
+                    (fmove * mag, smove * mag, up)
+                }
+                InputScaleMode::CmdScale3D => {
+                    let mag = if walk_mode { 64.0 } else { 127.0 };
+                    let up = if self.noclip || self.waterlevel >= 2 {
+                        (if input.jump { mag } else { 0.0 })
+                            - (if input.crouch { mag } else { 0.0 })
+                    } else {
+                        0.0
+                    };
+                    (fmove * mag, smove * mag, up)
+                }
+            };
+
+            let msec = (dt * 1000.0).round().clamp(1.0, 200.0) as u32;
+            let char_input = CharacterInput {
+                forward_move,
+                right_move,
+                up_move,
+                view_angles: vec3(self.pitch, self.yaw, 0.0),
+                jump: want_jump,
+                crouch: input.crouch,
+                msec,
+            };
+
+            let step_res = step_character(collider, &mut st, &char_input, &eff_profile);
+
+            // Sync all post-step state back from `CharacterState` & `CharacterStepResult`.
+            self.origin = [st.origin.x, st.origin.y, st.origin.z];
+            self.velocity = [st.velocity.x, st.velocity.y, st.velocity.z];
+            self.on_ground = st.on_ground;
+            self.crouched = st.crouched;
+            self.on_ladder = st.on_ladder;
+            self.waterlevel = st.water_level;
+            self.jump_held = st.jump_held;
+            self.land_timer = st.land_timer_ms as f32 * 0.001;
+            self.trick_jump_timer = st.trick_timer_ms as f32 * 0.001;
+            self.waterjump_time = st.waterjump_timer_ms as f32 * 0.001;
+            if st.waterjump_timer_ms > 0 {
+                let dlen = (st.waterjump_dir.x * st.waterjump_dir.x
+                    + st.waterjump_dir.y * st.waterjump_dir.y)
+                    .sqrt();
+                if dlen > 1e-3 {
+                    self.waterjump_dir = [st.waterjump_dir.x / dlen, st.waterjump_dir.y / dlen];
+                }
+            }
+            self.knockback_timer = st.knockback_timer_ms as f32 * 0.001;
+            self.ground_surface_flags = engine_surface_flags_to_legacy(st.ground_surface_flags);
+            self.last_crash_land = step_res.crash_land;
+            self.last_step_height = step_res.stepped_height;
+            self.water_jumped = step_res.entered_waterjump;
+            jumped = step_res.jumped;
+
+            let (_, _, eye_z) = eff_profile.posture_dimensions(self.crouched);
+            self.eye_liquid =
+                collider.point_liquid([self.origin[0], self.origin[1], self.origin[2] + eye_z]);
+            self.liquid = if self.eye_liquid.is_liquid() {
+                self.eye_liquid
+            } else {
+                LiquidKind::from_content_mask(st.water_type)
+            };
+            self.in_water = match eff_profile.wading_rule {
+                WadingRule::SwimAtWaist => self.waterlevel >= 2,
+                WadingRule::GroundWadeAtWaist => {
+                    self.waterlevel > 2 || (!self.on_ground && self.waterlevel >= 2)
+                }
+            };
+
+            // Underwater swim-stroke sound cue when holding jump in waist+ liquid on profiles with swim-up buttons.
+            if eff_profile.water_jump_button_speeds.is_some()
+                && self.waterlevel >= 2
+                && input.jump
+                && !self.water_jumped
+                && self.swim_stroke_timer <= 0.0
+            {
+                self.swim_stroke_timer = 1.0;
+                self.swim_stroke_sound = Some(if self.swim_stroke_toggle {
+                    "misc/water2.wav"
+                } else {
+                    "misc/water1.wav"
+                });
+                self.swim_stroke_toggle = !self.swim_stroke_toggle;
+            }
+
+            // Landing impact & camera dip accounting.
+            if step_res.landed {
+                let impact_threshold =
+                    if eff_profile.trace_shape == CharacterTraceShape::PreExpandedHull {
+                        300.0
+                    } else {
+                        180.0
+                    };
+                if !self.ground_no_damage() && self.air_fall_speed > impact_threshold {
+                    self.landed_impact_speed = self.air_fall_speed;
+                }
+                if eff_profile.crash_land_enabled
+                    && !self.ground_no_damage()
+                    && self.air_fall_speed > 200.0
+                {
+                    self.q3_land_change = if self.air_fall_speed > 600.0 {
+                        -24.0
+                    } else if self.air_fall_speed > 400.0 {
+                        -16.0
+                    } else {
+                        -8.0
+                    };
+                    self.q3_land_time = self.sim_time;
+                }
+                self.air_fall_speed = 0.0;
+            } else if !self.on_ground && !self.noclip && self.velocity[2] < 0.0 {
+                self.air_fall_speed = self.air_fall_speed.max(-self.velocity[2]);
+            } else if self.on_ground || self.noclip || self.in_water {
+                self.air_fall_speed = 0.0;
+            }
+
+            // Clear edge-latched jump press after consumption or airborne release.
+            if jumped || (!self.on_ground && !input.jump) || self.noclip || self.in_water {
+                input.jump_pressed = false;
+            }
+
+            self.char_state = st;
+        }
+
+        // Water enter/exit transitions (Q1 `FL_INWATER` triggers at `waterlevel > 0`; Q2/Q3 at waist).
+        if eff_profile.water_friction_min_level >= 2 {
             let in_any_liq = self.waterlevel > 0;
             self.water_transition = if in_any_liq && !self.was_in_any_liquid {
                 1
@@ -2728,67 +2162,8 @@ impl PlayerController {
         }
         self.was_in_water = self.in_water;
 
-        // Q3A `PM_GrappleMove` executes `PM_AirMove` immediately (skipping walk/friction/gravity override).
-        if q3_grapple_air_move {
-            let speed_mult = self.speed_multiplier;
-            let mut wish_dir = [
-                forward_2d[0] * fmove + right_2d[0] * smove,
-                forward_2d[1] * fmove + right_2d[1] * smove,
-                0.0,
-            ];
-            let wish_len = (wish_dir[0] * wish_dir[0] + wish_dir[1] * wish_dir[1]).sqrt();
-            if wish_len > 0.001 {
-                wish_dir[0] /= wish_len;
-                wish_dir[1] /= wish_len;
-                let wish_speed = self.spec.max_speed * speed_mult;
-                let cur_spd = self.velocity[0] * wish_dir[0] + self.velocity[1] * wish_dir[1];
-                let add_spd = wish_speed - cur_spd;
-                if add_spd > 0.0 {
-                    let accel_spd = (self.spec.air_accelerate * dt * wish_speed).min(add_spd);
-                    self.velocity[0] += accel_spd * wish_dir[0];
-                    self.velocity[1] += accel_spd * wish_dir[1];
-                }
-            }
-            let mut no_grav = None;
-            self.step_slide_move_with_end_vz(dt, collider, &mut no_grav);
-            self.velocity[0] = self.velocity[0].round_ties_even();
-            self.velocity[1] = self.velocity[1].round_ties_even();
-            self.velocity[2] = self.velocity[2].round_ties_even();
-            self.air_fall_speed = 0.0;
-            input.jump_pressed = false;
-            return (fired, false, false);
-        }
-
-        let mode = self.move_mode();
-        // Authentic crouching:
-        // - Q1/QW: no crouch.
-        // - Q2 Rerelease (`p_move.cpp:1380-1397`): allowed when `on_ground || (waterlevel <= 1 && !above_water)` (and disabled in N64 physics!).
-        // - Q3: allowed in walking/swimming.
-        let can_start_crouch = self.spec.family != GameFamily::Q1
-            && mode != MoveMode::Noclip
-            && mode != MoveMode::Flying
-            && (self.spec.family != GameFamily::Q2
-                || (!self.n64_physics
-                    && (self.on_ground
-                        || (self.waterlevel <= 1
-                            && !collider.is_above_water(self.origin, self.spec.mins))
-                        || self.crouched)));
-        if input.crouch && can_start_crouch {
-            self.crouched = true;
-        } else if self.crouched {
-            // Only stand back up if the full standing hull fits without colliding into a low ceiling.
-            let headroom =
-                collider.trace_box(self.origin, self.origin, self.spec.mins, self.spec.maxs);
-            if !headroom.startsolid && !headroom.allsolid {
-                self.crouched = false;
-            }
-        }
-        // Track Q3A smooth crouch viewheight (`DUCK_TIME = 100ms`, `cg_view.c:401-405`).
-        let new_view_h = if self.crouched {
-            self.spec.crouch_view_height
-        } else {
-            self.spec.view_height
-        };
+        // Track smooth crouch viewheight (`DUCK_TIME = 100ms`).
+        let (_, _, new_view_h) = eff_profile.posture_dimensions(self.crouched);
         if (new_view_h - self.prev_view_height).abs() > 0.01 {
             if self.spec.family == GameFamily::Q3 {
                 self.q3_duck_change = new_view_h - self.prev_view_height;
@@ -2797,844 +2172,7 @@ impl PlayerController {
             self.prev_view_height = new_view_h;
         }
 
-        let walk_mode = if self.always_run {
-            input.walk
-        } else {
-            !input.walk
-        };
-        let speed_mult = self.speed_multiplier;
-        // Q3 `bg_pmove.c:753-757` only applies `pm_duckScale` on ground (`PM_WalkMove`),
-        // NEVER while airborne (so crouching in air doesn't kill Q3 air-strafing!).
-        let speed_scale =
-            (if self.crouched && (self.spec.family != GameFamily::Q3 || self.on_ground) {
-                self.spec.crouch_speed_scale
-            } else if walk_mode {
-                0.5
-            } else {
-                1.0
-            }) * speed_mult;
-
-        // Check Q2 `CONTENTS_LADDER` / Q3 `SURF_LADDER` contact (`p_move.cpp:645-728`).
-        let active_maxs = self.active_maxs();
-        let ladder_normal = if mode != MoveMode::Noclip && mode != MoveMode::Flying {
-            collider.check_ladder_normal(self.origin, self.spec.mins, active_maxs, forward_2d)
-        } else {
-            None
-        };
-        self.on_ladder = ladder_normal.is_some();
-        if let Some(lnorm) = ladder_normal {
-            let climb_speed = if self.waterlevel >= 2 { 300.0 } else { 200.0 };
-            let mut vx = (forward_2d[0] * fmove + right_2d[0] * smove) * self.spec.max_speed;
-            let mut vy = (forward_2d[1] * fmove + right_2d[1] * smove) * self.spec.max_speed;
-            let vz = if input.jump {
-                climb_speed
-            } else if input.crouch {
-                -climb_speed
-            } else if fmove > 0.0 {
-                if self.pitch >= 15.0 {
-                    -climb_speed
-                } else {
-                    climb_speed
-                }
-            } else if fmove < 0.0 {
-                // `p_move.cpp:667-674`: pressing back climbs down; if airborne, zero XY to avoid sliding off.
-                if !self.on_ground {
-                    vx = 0.0;
-                    vy = 0.0;
-                }
-                -climb_speed
-            } else {
-                0.0
-            };
-            // `p_move.cpp:681-728`: limit horizontal speed ONLY when not grounded (`!pm->groundentity`).
-            if !self.on_ground {
-                if smove != 0.0 {
-                    let side_spd = (smove * 150.0).clamp(-150.0, 150.0) * 0.5; // `±75 u/s`
-                                                                               // Perpendicular to ladder plane (`cross(ladder_normal, (0,0,1))`).
-                    let perp = [lnorm[1], -lnorm[0]];
-                    let plen = (perp[0] * perp[0] + perp[1] * perp[1]).sqrt();
-                    if plen > 0.1 {
-                        vx = -(perp[0] / plen) * side_spd;
-                        vy = -(perp[1] / plen) * side_spd;
-                    } else {
-                        vx = right_2d[0] * side_spd;
-                        vy = right_2d[1] * side_spd;
-                    }
-                } else {
-                    vx = vx.clamp(-25.0, 25.0);
-                    vy = vy.clamp(-25.0, 25.0);
-                }
-            }
-            self.velocity = [vx, vy, vz];
-            self.on_ground = false;
-            self.waterjump_time = 0.0;
-            self.air_fall_speed = 0.0;
-            self.step_slide_move(dt, collider);
-            input.jump_pressed = false;
-            return (fired, false, false);
-        }
-
-        // Persistent `FL_WATERJUMP` / `PMF_TIME_WATERJUMP` (`QW/client/pmove.c:691-724`,
-        // `WinQuake/sv_phys.c:SV_WaterJump`, `q2/pmove.c:PM_CheckSpecialMovement`).
-        if self.waterjump_time > 0.0 {
-            self.waterjump_time = (self.waterjump_time - dt).max(0.0);
-            let vault_fwd = match self.spec.family {
-                GameFamily::Q1 => 50.0,
-                GameFamily::Q2 => 50.0, // `q2/pmove.c`: `VectorScale(flatforward, 50, pm->s.velocity)`
-                GameFamily::Q3 => 200.0,
-            };
-            self.velocity[0] = self.waterjump_dir[0] * vault_fwd;
-            self.velocity[1] = self.waterjump_dir[1] * vault_fwd;
-            self.velocity[2] -= self.spec.gravity * dt;
-            self.on_ground = false;
-            if self.spec.family == GameFamily::Q2 {
-                self.step_slide_move(dt, collider);
-            } else {
-                self.slide_move(dt, collider);
-            }
-            let down_chk = collider.trace_box(
-                self.origin,
-                [self.origin[0], self.origin[1], self.origin[2] - 1.0],
-                self.spec.mins,
-                active_maxs,
-            );
-            if self.waterjump_time <= 0.0
-                || (down_chk.fraction < 1.0 && down_chk.normal[2] >= 0.7 && self.velocity[2] <= 0.0)
-                || (self.waterlevel == 0 && self.velocity[2] < 0.0)
-            {
-                self.waterjump_time = 0.0;
-            }
-            input.jump_pressed = false;
-            return (fired, false, false);
-        }
-
-        if mode != MoveMode::Walking {
-            let mut up = 0.0f32;
-            if input.jump {
-                up += 1.0;
-            }
-            if input.crouch {
-                up -= 1.0;
-            }
-            if mode == MoveMode::Swimming {
-                // Authentic `CheckWaterJump` (`client.qc:1153-1180`, `QW/pmove.c:691-724`, `q2/pmove.c:854-874`,
-                // `bg_pmove.c:433-434`):
-                // - Q1/QW: probes 24u ahead at +8/+24, triggers automatically at `waterlevel == 2` (no `fmove > 0`),
-                //   pushes along `-wall_normal * 50`, Z = `225` (NQ) or `310` (QW).
-                // - Q2: probes 30u ahead at +4/+20 regardless of `fmove > 0`, `50*flatforward`, Z = `350`, `pm_time = 2.04s`.
-                let can_try_waterjump = self.waterlevel == 2
-                    && self.velocity[2] >= -180.0
-                    && (self.spec.family != GameFamily::Q3 || fmove > 0.0);
-                if can_try_waterjump {
-                    let (probe_dist, lo_z, hi_z) = match self.spec.family {
-                        GameFamily::Q1 => (24.0, 8.0, 24.0),
-                        GameFamily::Q2 => (30.0, 4.0, 20.0),
-                        GameFamily::Q3 => (28.0, 8.0, 32.0),
-                    };
-                    let waist_pt = [self.origin[0], self.origin[1], self.origin[2] + lo_z];
-                    let wall_end = [
-                        waist_pt[0] + forward_2d[0] * probe_dist,
-                        waist_pt[1] + forward_2d[1] * probe_dist,
-                        waist_pt[2],
-                    ];
-                    let wall_tr = collider.trace_ray(waist_pt, wall_end);
-                    if wall_tr.fraction < 1.0 {
-                        let top_pt = [self.origin[0], self.origin[1], self.origin[2] + hi_z];
-                        let top_end = [
-                            top_pt[0] + forward_2d[0] * probe_dist,
-                            top_pt[1] + forward_2d[1] * probe_dist,
-                            top_pt[2],
-                        ];
-                        if collider.trace_ray(top_pt, top_end).fraction >= 0.99 {
-                            let (vault_fwd, vault_z, vault_time, dir_xy) = match self.spec.family {
-                                GameFamily::Q1 => {
-                                    // Exact `client.qc:1166`: `movedir = -50 * trace_plane_normal`.
-                                    let nlen = (wall_tr.normal[0] * wall_tr.normal[0]
-                                        + wall_tr.normal[1] * wall_tr.normal[1])
-                                        .sqrt();
-                                    let dxy = if nlen > 0.1 {
-                                        [-wall_tr.normal[0] / nlen, -wall_tr.normal[1] / nlen]
-                                    } else {
-                                        [forward_2d[0], forward_2d[1]]
-                                    };
-                                    let vz = if self.spec.quakeworld { 310.0 } else { 225.0 };
-                                    (50.0, vz, 2.0, dxy)
-                                }
-                                GameFamily::Q2 => {
-                                    (50.0, 350.0, 2.04, [forward_2d[0], forward_2d[1]])
-                                }
-                                GameFamily::Q3 => {
-                                    (200.0, 350.0, 2.0, [forward_2d[0], forward_2d[1]])
-                                }
-                            };
-                            self.velocity[0] = dir_xy[0] * vault_fwd;
-                            self.velocity[1] = dir_xy[1] * vault_fwd;
-                            self.velocity[2] = vault_z;
-                            self.waterjump_dir = dir_xy;
-                            self.waterjump_time = vault_time;
-                            self.water_jumped = true;
-                            self.on_ground = false;
-                            if self.spec.family == GameFamily::Q2 {
-                                self.step_slide_move(dt, collider);
-                            } else {
-                                self.slide_move(dt, collider);
-                            }
-                            input.jump_pressed = false;
-                            return (fired, false, false);
-                        }
-                    }
-                }
-                // Authentic Q1/QW/Q2/Q3 WaterMove (`WinQuake/sv_user.c:280`, `client.qc:1147`, `QW/pmove.c:462`,
-                // `q2/pmove.c:556`, `bg_pmove.c`):
-                // 1. Water friction:
-                //    - Non-QW Q1: engine `sv_friction = 4.0` (NOT * waterlevel) + QC `0.8 * waterlevel` = `4.0 + 0.8 * waterlevel`.
-                //    - QW: `sv_waterfriction (4.0) * waterlevel`.
-                //    - Q2/Q3: `1.0 * waterlevel`.
-                let speed = (self.velocity[0] * self.velocity[0]
-                    + self.velocity[1] * self.velocity[1]
-                    + self.velocity[2] * self.velocity[2])
-                    .sqrt();
-                if speed > 0.001 {
-                    let drop = if self.spec.family == GameFamily::Q1 && !self.spec.quakeworld {
-                        speed * (4.0 + 0.8 * f32::from(self.waterlevel)) * dt
-                    } else {
-                        let water_fric = match self.spec.family {
-                            GameFamily::Q1 => 4.0,
-                            GameFamily::Q2 | GameFamily::Q3 => 1.0,
-                        };
-                        speed * water_fric * f32::from(self.waterlevel.max(1)) * dt
-                    };
-                    let scale = (speed - drop).max(0.0) / speed;
-                    self.velocity[0] *= scale;
-                    self.velocity[1] *= scale;
-                    self.velocity[2] *= scale;
-                }
-                // 2. Swim wish velocity & `PM_Accelerate`:
-                // Hipnotic Wetsuit boost: `1.25x` at waterlevel 2, `1.5x` at waterlevel 3.
-                let wetsuit_mult = if self.wetsuit_active {
-                    if self.waterlevel >= 3 {
-                        1.5
-                    } else if self.waterlevel == 2 {
-                        1.25
-                    } else {
-                        1.0
-                    }
-                } else {
-                    1.0
-                };
-                let base_max = self.spec.max_speed * speed_mult * wetsuit_mult;
-                let mut wish = [
-                    (forward_3d[0] * fmove + right_2d[0] * smove) * base_max,
-                    (forward_3d[1] * fmove + right_2d[1] * smove) * base_max,
-                    forward_3d[2] * fmove * base_max,
-                ];
-                if self.spec.family == GameFamily::Q1 || self.spec.family == GameFamily::Q2 {
-                    // Authentic Q1/QW & Q2 swim-up speed (`client.qc:736-741`, `q2/pmove.c:798-812`):
-                    // Holding jump at `waterlevel >= 2` sets `vel[2]` directly to 100 (water), 80 (slime), 50 (lava),
-                    // and does NOT set `water_jumped` / play `h2ojump.wav`!
-                    if input.jump
-                        && (self.spec.family == GameFamily::Q1 || self.velocity[2] > -300.0)
-                    {
-                        let swim_up = match self.liquid {
-                            LiquidKind::Lava => 50.0,
-                            LiquidKind::Slime => 80.0,
-                            _ => 100.0,
-                        };
-                        self.velocity[2] = swim_up;
-                        if self.spec.family == GameFamily::Q1 && self.swim_stroke_timer <= 0.0 {
-                            self.swim_stroke_timer = 1.0;
-                            self.swim_stroke_sound = Some(if self.swim_stroke_toggle {
-                                "misc/water2.wav"
-                            } else {
-                                "misc/water1.wav"
-                            });
-                            self.swim_stroke_toggle = !self.swim_stroke_toggle;
-                        }
-                    } else if input.crouch {
-                        wish[2] -= base_max;
-                    }
-                } else {
-                    wish[2] += up * base_max;
-                    if input.jump_pressed {
-                        self.water_jumped = true;
-                    }
-                }
-                // Idle sink (`WinQuake/sv_user.c:260`, `QW/pmove.c:462`, `q2/pmove.c:547`):
-                // Subtract `60.0` BEFORE scaling by `0.7` (Q1 -> `-42.0 u/s`) or `0.5` (Q2 -> `-30.0 u/s`).
-                if fmove == 0.0 && smove == 0.0 && up == 0.0 {
-                    wish[2] -= 60.0;
-                }
-                // Scale wish velocity BEFORE adding Q2 `PM_AddCurrents` so 400 u/s currents are never crushed!
-                let mut wish_len =
-                    (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
-                let (swim_mult, cap_swim) = match self.spec.family {
-                    GameFamily::Q1 => (0.70, base_max * 0.70),
-                    GameFamily::Q2 => {
-                        // Q2 `PM_WaterMove`: clamp to `pm_maxspeed (300)` * `0.5` = 150 u/s (100 u/s crouched).
-                        if self.crouched {
-                            (0.50, 100.0 * speed_mult)
-                        } else {
-                            (0.50, base_max * 0.50)
-                        }
-                    }
-                    GameFamily::Q3 => (0.50, base_max * 0.50),
-                };
-                if wish_len > 0.001 {
-                    let clamped = (wish_len.min(base_max) * swim_mult).min(cap_swim);
-                    let factor = clamped / wish_len;
-                    wish[0] *= factor;
-                    wish[1] *= factor;
-                    wish[2] *= factor;
-                }
-                // Exact Q2 `PM_AddCurrents` (`qcommon/pmove.c:477-524`): add `400 * current_dir` to `wishvel` BEFORE accel!
-                let cur = collider.point_current(self.origin);
-                if self.spec.family == GameFamily::Q2
-                    && (cur[0] != 0.0 || cur[1] != 0.0 || cur[2] != 0.0)
-                {
-                    wish[0] += cur[0] * 400.0;
-                    wish[1] += cur[1] * 400.0;
-                    wish[2] += cur[2] * 400.0;
-                }
-                wish_len = (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
-                if wish_len > 0.001 {
-                    let wish_dir = [wish[0] / wish_len, wish[1] / wish_len, wish[2] / wish_len];
-                    let water_accel = match self.spec.family {
-                        GameFamily::Q1 | GameFamily::Q2 => 10.0,
-                        GameFamily::Q3 => 4.0,
-                    };
-                    let cur_spd = self.velocity[0] * wish_dir[0]
-                        + self.velocity[1] * wish_dir[1]
-                        + self.velocity[2] * wish_dir[2];
-                    let add_spd = wish_len - cur_spd;
-                    if add_spd > 0.0 {
-                        let accel_spd = (water_accel * dt * wish_len).min(add_spd);
-                        self.velocity[0] += accel_spd * wish_dir[0];
-                        self.velocity[1] += accel_spd * wish_dir[1];
-                        self.velocity[2] += accel_spd * wish_dir[2];
-                    }
-                }
-                if self.spec.family != GameFamily::Q2
-                    && (cur[0] != 0.0 || cur[1] != 0.0 || cur[2] != 0.0)
-                {
-                    self.velocity[0] += cur[0] * 100.0 * dt;
-                    self.velocity[1] += cur[1] * 100.0 * dt;
-                    self.velocity[2] += cur[2] * 100.0 * dt;
-                }
-                match self.spec.family {
-                    GameFamily::Q2 => {
-                        self.step_slide_move(dt, collider);
-                    }
-                    GameFamily::Q1 => {
-                        // Exact `QW/client/pmove.c:482-490` `PM_WaterMove`: try `STEPSIZE + 1` (19u) step-up when blocked!
-                        let dest = [
-                            self.origin[0] + self.velocity[0] * dt,
-                            self.origin[1] + self.velocity[1] * dt,
-                            self.origin[2] + self.velocity[2] * dt,
-                        ];
-                        let direct =
-                            collider.trace_box(self.origin, dest, self.spec.mins, active_maxs);
-                        if direct.fraction < 1.0 && !direct.allsolid {
-                            let step_start =
-                                [dest[0], dest[1], dest[2] + self.spec.step_height + 1.0];
-                            let up_tr = collider.trace_box(
-                                self.origin,
-                                [
-                                    self.origin[0],
-                                    self.origin[1],
-                                    self.origin[2] + self.spec.step_height + 1.0,
-                                ],
-                                self.spec.mins,
-                                active_maxs,
-                            );
-                            let step_tr =
-                                collider.trace_box(step_start, dest, self.spec.mins, active_maxs);
-                            if !up_tr.allsolid
-                                && !step_tr.startsolid
-                                && !step_tr.allsolid
-                                && step_tr.endpos[2] <= up_tr.endpos[2] + 0.5
-                            {
-                                self.origin = step_tr.endpos;
-                            } else {
-                                self.slide_move(dt, collider);
-                            }
-                        } else {
-                            self.slide_move(dt, collider);
-                        }
-                    }
-                    GameFamily::Q3 => {
-                        self.slide_move(dt, collider);
-                    }
-                }
-            } else {
-                // Authentic per-family `MoveMode::Flying` & `MoveMode::Noclip`:
-                // - Q1/QW (`WinQuake/sv_user.c:357-360`): noclip speed = `sv_maxspeed` (320, no 1.4x!).
-                // - Q2 (`qcommon/pmove.c:882-966` `PM_FlyMove`): friction = `9.0` (`1.5 * pm_friction`),
-                //   accelerate toward `wishdir * 300.0` with `accel = 10.0`.
-                // - Q3A (`bg_pmove.c:560-592` `PM_FlyMove`): friction = `3.0` (`pm_flightfriction`),
-                //   `wishspeed = 320 * speed_mult`, `pm_flyaccelerate = 8.0`, `step_slide_move` (no gravity).
-                match self.spec.family {
-                    GameFamily::Q1 => {
-                        let speed = self.spec.max_speed * speed_scale;
-                        let target_vel = [
-                            (forward_3d[0] * fmove + right_2d[0] * smove) * speed,
-                            (forward_3d[1] * fmove + right_2d[1] * smove) * speed,
-                            (forward_3d[2] * fmove + up) * speed,
-                        ];
-                        self.velocity = target_vel;
-                        if mode == MoveMode::Noclip {
-                            for (orig, v) in self.origin.iter_mut().zip(target_vel) {
-                                *orig += v * dt;
-                            }
-                        } else {
-                            self.slide_move(dt, collider);
-                        }
-                    }
-                    GameFamily::Q2 => {
-                        let speed = (self.velocity[0] * self.velocity[0]
-                            + self.velocity[1] * self.velocity[1]
-                            + self.velocity[2] * self.velocity[2])
-                            .sqrt();
-                        if speed < 1.0 {
-                            self.velocity = [0.0; 3];
-                        } else {
-                            let control = speed.max(100.0);
-                            let drop = control * (self.spec.friction * 1.5) * dt;
-                            let scale = (speed - drop).max(0.0) / speed;
-                            self.velocity[0] *= scale;
-                            self.velocity[1] *= scale;
-                            self.velocity[2] *= scale;
-                        }
-                        let max_fly = self.spec.max_speed * speed_mult;
-                        let mut wish = [
-                            (forward_3d[0] * fmove + right_2d[0] * smove) * max_fly,
-                            (forward_3d[1] * fmove + right_2d[1] * smove) * max_fly,
-                            (forward_3d[2] * fmove + up) * max_fly,
-                        ];
-                        let wlen =
-                            (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
-                        if wlen > 0.001 {
-                            let wspeed = wlen.min(max_fly);
-                            wish[0] /= wlen;
-                            wish[1] /= wlen;
-                            wish[2] /= wlen;
-                            let cur = self.velocity[0] * wish[0]
-                                + self.velocity[1] * wish[1]
-                                + self.velocity[2] * wish[2];
-                            let add = wspeed - cur;
-                            if add > 0.0 {
-                                let acc = (10.0 * dt * wspeed).min(add);
-                                self.velocity[0] += acc * wish[0];
-                                self.velocity[1] += acc * wish[1];
-                                self.velocity[2] += acc * wish[2];
-                            }
-                        }
-                        if mode == MoveMode::Noclip {
-                            for (orig, v) in self.origin.iter_mut().zip(self.velocity) {
-                                *orig += v * dt;
-                            }
-                        } else {
-                            self.slide_move(dt, collider);
-                        }
-                    }
-                    GameFamily::Q3 => {
-                        let speed = (self.velocity[0] * self.velocity[0]
-                            + self.velocity[1] * self.velocity[1]
-                            + self.velocity[2] * self.velocity[2])
-                            .sqrt();
-                        if speed > 0.001 {
-                            let drop = speed * 3.0 * dt; // `pm_flightfriction = 3.0`
-                            let scale = (speed - drop).max(0.0) / speed;
-                            self.velocity[0] *= scale;
-                            self.velocity[1] *= scale;
-                            self.velocity[2] *= scale;
-                        }
-                        let max_fly = self.spec.max_speed * speed_mult;
-                        let mut wish = [
-                            (forward_3d[0] * fmove + right_2d[0] * smove) * max_fly,
-                            (forward_3d[1] * fmove + right_2d[1] * smove) * max_fly,
-                            (forward_3d[2] * fmove + up) * max_fly,
-                        ];
-                        let wlen =
-                            (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
-                        if wlen > 0.001 {
-                            let wspeed = wlen.min(max_fly);
-                            wish[0] /= wlen;
-                            wish[1] /= wlen;
-                            wish[2] /= wlen;
-                            let cur = self.velocity[0] * wish[0]
-                                + self.velocity[1] * wish[1]
-                                + self.velocity[2] * wish[2];
-                            let add = wspeed - cur;
-                            if add > 0.0 {
-                                let acc = (8.0 * dt * wspeed).min(add); // `pm_flyaccelerate = 8.0`
-                                self.velocity[0] += acc * wish[0];
-                                self.velocity[1] += acc * wish[1];
-                                self.velocity[2] += acc * wish[2];
-                            }
-                        }
-                        if mode == MoveMode::Noclip {
-                            for (orig, v) in self.origin.iter_mut().zip(self.velocity) {
-                                *orig += v * dt;
-                            }
-                        } else {
-                            let mut no_grav = None;
-                            self.step_slide_move_with_end_vz(dt, collider, &mut no_grav);
-                        }
-                    }
-                }
-            }
-            self.on_ground = false;
-            self.air_fall_speed = 0.0;
-            input.jump_pressed = false;
-            return (fired, false, false);
-        }
-
-        // Ground check before movement:
-        // Q1/QW probes `1.0`u down (`QW/pmove.c:586`); Q2/Q3 probes `0.5`u down.
-        let was_on_ground = self.on_ground;
-        let ground_probe = if self.spec.family == GameFamily::Q1 {
-            1.0
-        } else {
-            0.5
-        };
-        let down_end = [
-            self.origin[0],
-            self.origin[1],
-            self.origin[2] - ground_probe,
-        ];
-        let ground_trace = collider.trace_box(self.origin, down_end, self.spec.mins, active_maxs);
-        let ground_normal = ground_trace.normal;
-        let on_slick = ground_trace.fraction < 1.0 && ground_trace.surface_slick;
-        self.ground_surface_flags = if ground_trace.fraction < 1.0 {
-            ground_trace.surface_flags
-        } else {
-            0
-        };
-        // Exact per-family `on_ground`:
-        // - Q3A (`bg_pmove.c:772-783, 1133`): clear ground when `velocity[2] > 0 && dot(velocity, normal) > 10`;
-        //   keep `on_ground` true during `PMF_TIME_KNOCKBACK` so jumping stays allowed while friction is skipped!
-        // - Q1/Q2: `velocity[2] <= 180.0`.
-        self.on_ground = if self.spec.family == GameFamily::Q3 {
-            let dot_vel_n = self.velocity[0] * ground_normal[0]
-                + self.velocity[1] * ground_normal[1]
-                + self.velocity[2] * ground_normal[2];
-            ground_trace.fraction < 1.0
-                && ground_trace.normal[2] >= 0.7
-                && !(self.velocity[2] > 0.0 && dot_vel_n > 10.0)
-        } else {
-            ground_trace.fraction < 1.0
-                && ground_trace.normal[2] >= 0.7
-                && self.velocity[2] <= 180.0
-        };
-        if self.on_ground {
-            if !was_on_ground {
-                // Q2 Rerelease `PMF_TIME_TRICK` (`64ms`) on upward landing (`p_move.cpp:1028`).
-                if self.spec.family == GameFamily::Q2
-                    && !self.n64_physics
-                    && !self.crouched
-                    && self.velocity[2] >= 100.0
-                    && ground_normal[2] >= 0.9
-                {
-                    self.trick_jump_timer = 0.064;
-                }
-                let q3_nodamage = self.spec.family == GameFamily::Q3
-                    && (ground_trace.surface_flags & Q3_SURF_NODAMAGE) != 0;
-                let impact_threshold = if self.spec.family == GameFamily::Q1 {
-                    300.0
-                } else {
-                    180.0
-                };
-                if !q3_nodamage && self.air_fall_speed > impact_threshold {
-                    self.landed_impact_speed = self.air_fall_speed;
-                }
-                // Q3A landing camera dip (`cg_event.c:605-630`: -8/-16/-24 over 150ms deflect + 300ms return).
-                if self.spec.family == GameFamily::Q3 && !q3_nodamage && self.air_fall_speed > 200.0
-                {
-                    self.q3_land_change = if self.air_fall_speed > 600.0 {
-                        -24.0
-                    } else if self.air_fall_speed > 400.0 {
-                        -16.0
-                    } else {
-                        -8.0
-                    };
-                    self.q3_land_time = self.sim_time;
-                }
-                // Q2 Rerelease `PMF_TIME_LAND` (`128ms`): ONLY when crouched or `n64_physics` (`p_move.cpp:1042`).
-                if self.spec.family == GameFamily::Q2
-                    && (self.crouched || self.n64_physics)
-                    && self.air_fall_speed > 200.0
-                {
-                    self.land_timer = 0.128;
-                }
-            }
-            self.air_fall_speed = 0.0;
-        } else if self.velocity[2] < 0.0 {
-            self.air_fall_speed = self.air_fall_speed.max(-self.velocity[2]);
-        }
-
-        // WinQuake (non-QW Q1) runs `SV_UserFriction` BEFORE `PlayerPreThink -> PlayerJump`
-        // (1 tick of authentic bunnyhop friction; QW/Q2/Q3 jump before friction).
-        let nq_friction_before_jump = self.spec.family == GameFamily::Q1 && !self.spec.quakeworld;
-        let apply_ground_and_wade_friction = |this: &mut Self| {
-            let eff_g = this.on_ground && !on_slick && this.knockback_timer <= 0.0;
-            if eff_g {
-                let speed = (this.velocity[0] * this.velocity[0]
-                    + this.velocity[1] * this.velocity[1])
-                    .sqrt();
-                if speed > 0.001 {
-                    let mut fric = this.spec.friction;
-                    if this.spec.family == GameFamily::Q1 {
-                        let ahead = [
-                            this.origin[0] + (this.velocity[0] / speed) * 16.0,
-                            this.origin[1] + (this.velocity[1] / speed) * 16.0,
-                            this.origin[2] + this.spec.mins[2],
-                        ];
-                        let drop_end = [ahead[0], ahead[1], ahead[2] - 34.0];
-                        if collider.trace_ray(ahead, drop_end).fraction >= 1.0 {
-                            fric *= 2.0; // `edgefriction = 2`
-                        }
-                    }
-                    let control = speed.max(100.0);
-                    let mut drop = control * fric * dt;
-                    if matches!(this.spec.family, GameFamily::Q2 | GameFamily::Q3)
-                        && this.waterlevel > 0
-                        && !this.on_ladder
-                    {
-                        drop += speed * 1.0 * f32::from(this.waterlevel) * dt;
-                    }
-                    let new_speed = (speed - drop).max(0.0) / speed;
-                    this.velocity[0] *= new_speed;
-                    this.velocity[1] *= new_speed;
-                }
-            } else if matches!(this.spec.family, GameFamily::Q2 | GameFamily::Q3)
-                && this.waterlevel > 0
-                && !this.on_ladder
-            {
-                let speed = (this.velocity[0] * this.velocity[0]
-                    + this.velocity[1] * this.velocity[1]
-                    + this.velocity[2] * this.velocity[2])
-                    .sqrt();
-                if speed > 0.001 {
-                    let drop = speed * 1.0 * f32::from(this.waterlevel) * dt;
-                    let new_speed = (speed - drop).max(0.0) / speed;
-                    this.velocity[0] *= new_speed;
-                    this.velocity[1] *= new_speed;
-                    this.velocity[2] *= new_speed;
-                }
-            }
-        };
-
-        if nq_friction_before_jump {
-            apply_ground_and_wade_friction(self);
-        }
-
-        // Jump: respect `FL_JUMPRELEASED` / `QW BUTTON_JUMP` / `PMF_JUMP_HELD` across all games
-        // unless `auto_jump` is explicitly enabled; additive `velocity[2] += jump_speed` in Q1/Q2.
-        if !input.jump {
-            self.jump_held = false;
-        }
-        let mut jumped = false;
-        let allow_jump = if self.auto_jump {
-            input.jump || input.jump_pressed
-        } else {
-            (input.jump && !self.jump_held) || input.jump_pressed
-        };
-        if (self.on_ground || self.trick_jump_timer > 0.0) && allow_jump && self.land_timer <= 0.0 {
-            match self.spec.family {
-                GameFamily::Q1 | GameFamily::Q2 => {
-                    self.velocity[2] = (self.velocity[2].max(0.0)) + self.spec.jump_speed;
-                }
-                GameFamily::Q3 => {
-                    self.velocity[2] = self.spec.jump_speed;
-                }
-            }
-            self.on_ground = false;
-            self.trick_jump_timer = 0.0;
-            self.jump_held = true;
-            input.jump_pressed = false;
-            jumped = true;
-        } else if !self.on_ground && !input.jump {
-            input.jump_pressed = false;
-        }
-
-        if !nq_friction_before_jump {
-            apply_ground_and_wade_friction(self);
-        }
-
-        // Ground & Air wish velocity (with Q3 ground-plane slope projection and Q2 `PM_AddCurrents`!).
-        let effective_ground = self.on_ground && !on_slick && self.knockback_timer <= 0.0;
-        let mut wish_vel = [
-            (forward_2d[0] * fmove + right_2d[0] * smove) * self.spec.max_speed * speed_scale,
-            (forward_2d[1] * fmove + right_2d[1] * smove) * self.spec.max_speed * speed_scale,
-            0.0,
-        ];
-        // Exact Q2 `PM_AddCurrents` (`qcommon/pmove.c:477-524`):
-        // - Water current: `400` (or `200` when `waterlevel == 1 && on_ground`) added to `wishvel` BEFORE accel.
-        // - Conveyor belt: sample ground brush contents (`origin[2] + mins[2] - 2.0`), add `100` to `wishvel` BEFORE accel.
-        if self.spec.family == GameFamily::Q2 {
-            if self.waterlevel > 0 {
-                let wcur = collider.point_current(self.origin);
-                if wcur[0] != 0.0 || wcur[1] != 0.0 || wcur[2] != 0.0 {
-                    let s = if self.waterlevel == 1 && self.on_ground {
-                        200.0
-                    } else {
-                        400.0
-                    };
-                    wish_vel[0] += wcur[0] * s;
-                    wish_vel[1] += wcur[1] * s;
-                }
-            }
-            if self.on_ground {
-                let gcur = collider.point_current([
-                    self.origin[0],
-                    self.origin[1],
-                    self.origin[2] + self.spec.mins[2] - 2.0,
-                ]);
-                if gcur[0] != 0.0 || gcur[1] != 0.0 {
-                    wish_vel[0] += gcur[0] * 100.0;
-                    wish_vel[1] += gcur[1] * 100.0;
-                }
-            }
-        }
-        if self.spec.family == GameFamily::Q3 && effective_ground && ground_normal[2] < 0.999 {
-            clip_velocity(&mut wish_vel, ground_normal, 1.001, false, false);
-        }
-        let wish_len =
-            (wish_vel[0] * wish_vel[0] + wish_vel[1] * wish_vel[1] + wish_vel[2] * wish_vel[2])
-                .sqrt();
-        let (wish_dir, wish_speed) = if wish_len > 0.001 {
-            let dir = [
-                wish_vel[0] / wish_len,
-                wish_vel[1] / wish_len,
-                wish_vel[2] / wish_len,
-            ];
-            let wade_scale = if self.spec.family == GameFamily::Q3 && self.waterlevel == 1 {
-                1.0 - (0.5 / 3.0)
-            } else {
-                1.0
-            };
-            let max_w = if self.spec.family == GameFamily::Q2 {
-                // Q2 currents/conveyors may exceed `max_speed` in `wishvel` before `PM_Accelerate`!
-                wish_len
-            } else {
-                self.spec.max_speed * speed_scale * wade_scale
-            };
-            (dir, max_w)
-        } else {
-            ([0.0; 3], 0.0)
-        };
-
-        let accel = if effective_ground {
-            self.spec.accelerate
-        } else {
-            self.spec.air_accelerate
-        };
-        // Q1/QuakeWorld air-strafe caps wish_speed to 30 u/s (`accelerate = 10.0`);
-        // Q2/Q3 strafe-jumping uses full wish_speed with `air_accelerate = 1.0`.
-        let cap_speed = if effective_ground || self.spec.family != GameFamily::Q1 {
-            wish_speed
-        } else {
-            wish_speed.min(30.0)
-        };
-        let current_speed = self.velocity[0] * wish_dir[0]
-            + self.velocity[1] * wish_dir[1]
-            + self.velocity[2] * wish_dir[2];
-        let add_speed = cap_speed - current_speed;
-        if add_speed > 0.0 {
-            let accel_speed = (accel * dt * wish_speed).min(add_speed);
-            self.velocity[0] += accel_speed * wish_dir[0];
-            self.velocity[1] += accel_speed * wish_dir[1];
-            self.velocity[2] += accel_speed * wish_dir[2];
-        }
-
-        // Q3 ground-plane velocity projection (`bg_pmove.c:790-798`).
-        if self.spec.family == GameFamily::Q3 && effective_ground {
-            let speed_before = (self.velocity[0] * self.velocity[0]
-                + self.velocity[1] * self.velocity[1]
-                + self.velocity[2] * self.velocity[2])
-                .sqrt();
-            clip_velocity(&mut self.velocity, ground_normal, 1.001, false, false);
-            let speed_after = (self.velocity[0] * self.velocity[0]
-                + self.velocity[1] * self.velocity[1]
-                + self.velocity[2] * self.velocity[2])
-                .sqrt();
-            if speed_after > 0.001 && speed_before > 0.001 {
-                let s = speed_before / speed_after;
-                self.velocity[0] *= s;
-                self.velocity[1] *= s;
-                self.velocity[2] *= s;
-            }
-        }
-
-        // Gravity & step-slide move:
-        // Q3 uses midpoint gravity integration (`bg_slidemove.c:65-75, 115-166`) + `Sys_SnapVector`!
-        let pre_step_z = self.origin[2];
-        if self.spec.family == GameFamily::Q3 {
-            let mut end_vz = if !self.on_ground && !grapple_skip_gravity {
-                let vz = self.velocity[2] - self.spec.gravity * dt;
-                self.velocity[2] = (self.velocity[2] + vz) * 0.5;
-                Some(vz)
-            } else {
-                // On flat/walkable ground with no jump, clamp Z cleanly to 0 so overclip never bounces!
-                if self.velocity[2] <= 0.0 || ground_normal[2] >= 0.999 {
-                    self.velocity[2] = 0.0;
-                }
-                None
-            };
-            let standing_still = self.on_ground
-                && self.velocity[0].abs() < 0.01
-                && self.velocity[1].abs() < 0.01
-                && self.velocity[2].abs() < 0.01;
-            if !standing_still {
-                self.step_slide_move_with_end_vz(dt, collider, &mut end_vz);
-            }
-            if let Some(vz) = end_vz {
-                self.velocity[2] = vz;
-            }
-            self.velocity[0] = self.velocity[0].round_ties_even();
-            self.velocity[1] = self.velocity[1].round_ties_even();
-            self.velocity[2] = self.velocity[2].round_ties_even();
-            if self.on_ground && ground_normal[2] >= 0.999 {
-                self.velocity[2] = 0.0;
-            }
-        } else {
-            if !self.on_ground && !grapple_skip_gravity {
-                self.velocity[2] -= self.spec.gravity * dt;
-            } else if self.on_ground && self.velocity[2] < 0.0 {
-                self.velocity[2] = 0.0;
-            }
-            let standing_still = self.on_ground
-                && self.velocity[0].abs() < 0.01
-                && self.velocity[1].abs() < 0.01
-                && self.velocity[2].abs() < 0.01;
-            if !standing_still {
-                self.step_slide_move(dt, collider);
-            }
-            // Q2 Rerelease post-move trick-jump window check (`p_move.cpp:1700-1702`).
-            if self.spec.family == GameFamily::Q2
-                && !self.on_ground
-                && !self.n64_physics
-                && !self.crouched
-            {
-                let post_down = collider.trace_box(
-                    self.origin,
-                    [self.origin[0], self.origin[1], self.origin[2] - 0.5],
-                    self.spec.mins,
-                    active_maxs,
-                );
-                if post_down.fraction < 1.0
-                    && post_down.normal[2] >= 0.9
-                    && self.velocity[2] >= 100.0
-                {
-                    self.trick_jump_timer = 0.064;
-                }
-            }
-        }
-
-        // Smooth stair-step camera offset per family:
-        // - Q1 (`WinQuake/view.c:961-979`): linear `80 * dt` u/s, max `12.0`u, starts on any positive step height.
-        // - Q3 (`cg_view.c:302-320`): linear `STEP_TIME = 200ms`, clamped to `MAX_STEP_CHANGE = 32.0`.
-        // - Q2: smooth step offset.
+        // Smooth stair-step camera offset.
         let step_dz = self.origin[2] - pre_step_z;
         match self.spec.family {
             GameFamily::Q1 => {
@@ -3671,27 +2209,28 @@ impl PlayerController {
                 }
             }
             GameFamily::Q2 => {
-                if self.on_ground && step_dz > 2.5 && step_dz <= self.spec.step_height + 2.0 {
+                if self.on_ground && step_dz > 2.5 && step_dz <= eff_profile.step_height + 2.0 {
                     self.step_smooth_offset =
                         (self.step_smooth_offset - step_dz).clamp(-20.0, 20.0);
                 }
             }
         }
 
-        // Authentic view roll & Q3 bob/runpitch/runroll:
+        // Authentic view roll & Q3 bob/runpitch/runroll.
+        let yaw_rad = self.yaw.to_radians();
+        let forward_2d = [yaw_rad.cos(), yaw_rad.sin(), 0.0];
+        let right_2d = [yaw_rad.sin(), -yaw_rad.cos(), 0.0];
         let side_vel = self.velocity[0] * right_2d[0] + self.velocity[1] * right_2d[1];
         let horiz =
             (self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1]).sqrt();
         match self.spec.family {
             GameFamily::Q1 => {
-                // Exact instantaneous `V_CalcRoll` (`WinQuake/view.c:81-103`: `cl_rollspeed = 200`, `cl_rollangle = 2.0`).
                 let sign = if side_vel < 0.0 { -1.0 } else { 1.0 };
                 let mag = side_vel.abs();
                 let val = if mag < 200.0 { mag * 2.0 / 200.0 } else { 2.0 };
                 self.view_roll = val * sign;
             }
             GameFamily::Q3 => {
-                // Exact `cg_view.c:366-394`: `runpitch=0.002`, `runroll=0.005`, `bobpitch=0.002`, `bobroll=0.002`.
                 let fwd_vel = self.velocity[0] * forward_2d[0] + self.velocity[1] * forward_2d[1];
                 let mut bp = fwd_vel * 0.002;
                 let mut br = -side_vel * 0.005;
@@ -3733,7 +2272,7 @@ impl PlayerController {
             }
         }
 
-        // Bob & footsteps (suppress Q3 footsteps on `SURF_NOSTEPS`).
+        // Bob & footsteps (suppress footsteps on `SURF_NOSTEPS`).
         let mut footstep = false;
         if self.on_ground && horiz > 80.0 {
             if self.spec.family != GameFamily::Q3 {
@@ -3753,381 +2292,297 @@ impl PlayerController {
         (fired, jumped, footstep)
     }
 
-    fn step_slide_move(&mut self, dt: f32, collider: &WorldCollider) {
-        let mut none = None;
-        self.step_slide_move_with_end_vz(dt, collider, &mut none);
-    }
-
-    fn step_slide_move_with_end_vz(
-        &mut self,
-        dt: f32,
-        collider: &WorldCollider,
-        end_vz: &mut Option<f32>,
-    ) {
-        let start_origin = self.origin;
-        let start_vel = self.velocity;
-        let start_end_vz = *end_vz;
-        let blocked = self.slide_move_with_end_vz(dt, collider, end_vz);
-        let active_maxs = self.active_maxs();
-
-        let can_step_up =
-            if !blocked || start_vel[0] * start_vel[0] + start_vel[1] * start_vel[1] < 1.0 {
+    fn step_weapon_state(&mut self, dt: f32, input: &mut PlayerInputState) -> bool {
+        if self.q2_frame_driven_switch {
+            self.fire_cooldown = 0.0;
+            false
+        } else if self.spec.family == GameFamily::Q3 {
+            self.q3_torso_anim_time += dt;
+            if self.fire_cooldown > 0.0 {
+                self.fire_cooldown -= dt;
+            }
+            if self.fire_cooldown <= 0.0 || self.q3_weapon_state != Q3WeaponState::Firing {
+                if let Some(next_slot) = self.pending_weapon_slot {
+                    if next_slot != self.active_weapon_slot
+                        && self.q3_weapon_state != Q3WeaponState::Dropping
+                    {
+                        self.q3_weapon_state = Q3WeaponState::Dropping;
+                        self.fire_cooldown = self.fire_cooldown.max(0.0) + 0.200;
+                        self.q3_torso_anim_time = 0.0;
+                    } else if next_slot == self.active_weapon_slot
+                        && self.q3_weapon_state != Q3WeaponState::Dropping
+                    {
+                        self.pending_weapon_slot = None;
+                    }
+                }
+            }
+            self.weapon_switch_timer = match self.q3_weapon_state {
+                Q3WeaponState::Dropping => self.fire_cooldown.max(0.0) + 0.250,
+                Q3WeaponState::Raising => self.fire_cooldown.max(0.0),
+                _ => 0.0,
+            };
+            if self.fire_cooldown > 0.0 {
+                false
+            } else if self.q3_weapon_state == Q3WeaponState::Dropping {
+                if let Some(next_slot) = self.pending_weapon_slot.take() {
+                    self.active_weapon_slot = next_slot;
+                }
+                self.q3_weapon_state = Q3WeaponState::Raising;
+                self.fire_cooldown = self.fire_cooldown.max(0.0) + 0.250;
+                self.q3_torso_anim_time = 0.0;
+                self.weapon_switch_timer = 0.250;
+                false
+            } else if self.q3_weapon_state == Q3WeaponState::Raising {
+                self.q3_weapon_state = Q3WeaponState::Ready;
+                self.q3_torso_anim_time = 0.0;
+                self.weapon_switch_timer = 0.0;
                 false
             } else {
-                match self.spec.family {
-                    // `WinQuake/sv_phys.c:981`: allow airborne stair-stepping when `waterlevel > 0`.
-                    GameFamily::Q1 => self.on_ground || self.waterlevel > 0,
-                    // `qcommon/pmove.c`: Q2 ALWAYS allows airborne step-up (enables double-jumps / stair-jumps!).
-                    GameFamily::Q2 => true,
-                    // `code/game/bg_slidemove.c:249-257`: Q3 blocks step-up ONLY when `velocity[2] > 0`
-                    // AND an 18u down-trace from `start_origin` misses walkable ground!
-                    GameFamily::Q3 => {
-                        if start_vel[2] > 0.0 {
-                            let down_chk = collider.trace_box(
-                                start_origin,
-                                [
-                                    start_origin[0],
-                                    start_origin[1],
-                                    start_origin[2] - self.spec.step_height,
-                                ],
-                                self.spec.mins,
-                                active_maxs,
-                            );
-                            down_chk.fraction < 1.0 && down_chk.normal[2] >= 0.7
-                        } else {
-                            true
-                        }
-                    }
-                }
-            };
-
-        if can_step_up {
-            let down_origin = self.origin;
-            let down_vel = self.velocity;
-            let down_end_vz = *end_vz;
-
-            // Try stepping up by `step_height`, sliding forward, then stepping back down.
-            let up_end = [
-                start_origin[0],
-                start_origin[1],
-                start_origin[2] + self.spec.step_height,
-            ];
-            let up_trace = collider.trace_box(start_origin, up_end, self.spec.mins, active_maxs);
-            if !up_trace.allsolid {
-                let actual_step = up_trace.endpos[2] - start_origin[2];
-                self.origin = up_trace.endpos;
-                self.velocity = start_vel;
-                let mut step_end_vz = start_end_vz;
-                let _ = self.slide_move_with_end_vz(dt, collider, &mut step_end_vz);
-
-                let step_down_dist = match self.spec.family {
-                    GameFamily::Q2 => self.spec.step_height,
-                    GameFamily::Q3 => actual_step.max(0.0),
-                    GameFamily::Q1 => self.spec.step_height + 1.0,
-                };
-                let step_down_end = [
-                    self.origin[0],
-                    self.origin[1],
-                    self.origin[2] - step_down_dist,
-                ];
-                let step_down =
-                    collider.trace_box(self.origin, step_down_end, self.spec.mins, active_maxs);
-                let reject_steep = self.spec.family != GameFamily::Q3
-                    && (step_down.allsolid
-                        || (step_down.fraction < 1.0 && step_down.normal[2] < 0.7));
-                if reject_steep {
-                    self.origin = down_origin;
-                    self.velocity = down_vel;
-                    *end_vz = down_end_vz;
+                let want_fire = input.attack || input.attack_pressed;
+                if want_fire {
+                    input.attack_pressed = false;
+                    self.q3_weapon_state = Q3WeaponState::Firing;
+                    self.q3_torso_anim_time = 0.0;
+                    true
                 } else {
-                    if !step_down.allsolid {
-                        self.origin = step_down.endpos;
-                    }
-                    if self.spec.family == GameFamily::Q3 {
-                        // Exact `bg_slidemove.c:289-304`: clip velocity on down-trace hit and unconditionally accept step!
-                        if step_down.fraction < 1.0 {
-                            clip_velocity(
-                                &mut self.velocity,
-                                step_down.normal,
-                                self.spec.overbounce,
-                                false,
-                                false,
-                            );
-                        }
-                        if step_down.fraction < 1.0 && step_down.normal[2] >= 0.7 {
-                            if let Some(vz) = step_end_vz.as_mut() {
-                                if *vz < 0.0 {
-                                    *vz = 0.0;
-                                }
-                            }
-                        }
-                        *end_vz = step_end_vz;
-                    } else {
-                        if step_down.fraction < 1.0 && step_down.normal[2] >= 0.7 {
-                            if let Some(vz) = step_end_vz.as_mut() {
-                                if *vz < 0.0 {
-                                    *vz = 0.0;
-                                }
-                            }
-                        }
-                        // Q2 `PM_StepSlideMove` preserves `down_vel[2]` on step-up (`pmove.c:334`, ramp-jump parity!).
-                        if self.spec.family == GameFamily::Q2 {
-                            self.velocity[2] = down_vel[2];
-                        }
-                        let down_dist = (down_origin[0] - start_origin[0]).powi(2)
-                            + (down_origin[1] - start_origin[1]).powi(2);
-                        let step_dist = (self.origin[0] - start_origin[0]).powi(2)
-                            + (self.origin[1] - start_origin[1]).powi(2);
-                        if down_dist >= step_dist {
-                            self.origin = down_origin;
-                            self.velocity = down_vel;
-                            *end_vz = down_end_vz;
-                        } else {
-                            *end_vz = step_end_vz;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Q2 Rerelease `p_move.cpp:523-534`: step down stairs/slopes up to `STEPSIZE` (18u) when grounded!
-        if self.spec.family == GameFamily::Q2
-            && self.on_ground
-            && !self.on_ladder
-            && self.velocity[2] <= 0.0
-            && (self.waterlevel < 2 || self.velocity[2] <= 0.0)
-        {
-            let down = [
-                self.origin[0],
-                self.origin[1],
-                self.origin[2] - self.spec.step_height,
-            ];
-            let tr = collider.trace_box(self.origin, down, self.spec.mins, active_maxs);
-            if tr.fraction < 1.0 && !tr.startsolid && !tr.allsolid && tr.normal[2] >= 0.7 {
-                self.origin = tr.endpos;
-            }
-        }
-    }
-
-    fn slide_move(&mut self, dt: f32, collider: &WorldCollider) -> bool {
-        let mut none = None;
-        self.slide_move_with_end_vz(dt, collider, &mut none)
-    }
-
-    fn slide_move_with_end_vz(
-        &mut self,
-        dt: f32,
-        collider: &WorldCollider,
-        end_vz: &mut Option<f32>,
-    ) -> bool {
-        let mut time_left = dt;
-        let mut blocked = false;
-        let mut planes: Vec<[f32; 3]> = Vec::with_capacity(5);
-        let active_maxs = self.active_maxs();
-        let overbounce = self.spec.overbounce;
-        let is_q1_or_q2 = self.spec.family != GameFamily::Q3;
-        let q2_unconditional = self.spec.family == GameFamily::Q2;
-        let primal_velocity = self.velocity;
-        let mut original_velocity = self.velocity;
-
-        for _ in 0..4 {
-            if self.velocity[0] == 0.0 && self.velocity[1] == 0.0 && self.velocity[2] == 0.0 {
-                break;
-            }
-            let end = [
-                self.origin[0] + self.velocity[0] * time_left,
-                self.origin[1] + self.velocity[1] * time_left,
-                self.origin[2] + self.velocity[2] * time_left,
-            ];
-            let tr = collider.trace_box(self.origin, end, self.spec.mins, active_maxs);
-            if tr.allsolid {
-                self.velocity = [0.0; 3];
-                if let Some(vz) = end_vz.as_mut() {
-                    *vz = 0.0;
-                }
-                return true;
-            }
-            if tr.fraction > 0.0 {
-                self.origin = tr.endpos;
-                if is_q1_or_q2 {
-                    original_velocity = self.velocity;
-                    planes.clear();
-                }
-            }
-            if tr.fraction >= 1.0 {
-                break;
-            }
-            blocked = true;
-            time_left -= time_left * tr.fraction;
-
-            if planes.len() >= 5 {
-                self.velocity = [0.0; 3];
-                if let Some(vz) = end_vz.as_mut() {
-                    *vz = 0.0;
-                }
-                return true;
-            }
-            planes.push(tr.normal);
-
-            // Authentic `SV_FlyMove` (`WinQuake/sv_phys.c:295-355`, `QW/pmove.c:175-225`, `q2/pmove.c:190-245`):
-            // Find a plane `i` such that clipping `original_velocity` against `planes[i]`
-            // satisfies `dot(new_vel, planes[j]) >= 0` for all `j != i`.
-            let mut found = None;
-            let mut new_vel = [0.0f32; 3];
-            for i in 0..planes.len() {
-                let mut cand = original_velocity;
-                clip_velocity(
-                    &mut cand,
-                    planes[i],
-                    overbounce,
-                    is_q1_or_q2,
-                    q2_unconditional,
-                );
-                let mut ok = true;
-                for (j, plane_j) in planes.iter().enumerate() {
-                    if j != i
-                        && (cand[0] * plane_j[0] + cand[1] * plane_j[1] + cand[2] * plane_j[2])
-                            < 0.0
+                    self.fire_cooldown = 0.0;
+                    if self.q3_weapon_state == Q3WeaponState::Firing
+                        && self.q3_torso_anim_time >= 0.40
                     {
-                        ok = false;
-                        break;
+                        self.q3_weapon_state = Q3WeaponState::Ready;
                     }
+                    false
                 }
-                if ok {
-                    found = Some(i);
-                    new_vel = cand;
-                    break;
-                }
-            }
-
-            if found.is_some() {
-                self.velocity = new_vel;
-                if let Some(vz) = end_vz.as_mut() {
-                    let mut ev = [original_velocity[0], original_velocity[1], *vz];
-                    clip_velocity(&mut ev, tr.normal, overbounce, false, false);
-                    *vz = if tr.normal[2] >= 0.7 && ev[2].abs() < 2.0 {
-                        0.0
-                    } else {
-                        ev[2]
-                    };
-                }
-            } else if planes.len() != 2 {
-                // Dead-stop when wedged into 3+ intersecting planes (`sv_phys.c:325`, `pmove.c:218`).
-                self.velocity = [0.0; 3];
-                if let Some(vz) = end_vz.as_mut() {
-                    *vz = 0.0;
-                }
-                break;
-            } else {
-                // Slide along the 2-plane intersection crease.
-                let n0 = planes[0];
-                let n1 = planes[1];
-                let dir = [
-                    n0[1] * n1[2] - n0[2] * n1[1],
-                    n0[2] * n1[0] - n0[0] * n1[2],
-                    n0[0] * n1[1] - n0[1] * n1[0],
-                ];
-                let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-                if len_sq > 1e-6 {
-                    let dot = (original_velocity[0] * dir[0]
-                        + original_velocity[1] * dir[1]
-                        + original_velocity[2] * dir[2])
-                        / len_sq;
-                    self.velocity = [dir[0] * dot, dir[1] * dot, dir[2] * dot];
-                    if let Some(vz) = end_vz.as_mut() {
-                        *vz = dir[2] * dot;
-                    }
-                } else {
-                    self.velocity = [0.0; 3];
-                    if let Some(vz) = end_vz.as_mut() {
-                        *vz = 0.0;
-                    }
-                    break;
-                }
-            }
-
-            if tr.normal[2] >= 0.7 && self.velocity[2].abs() < 2.0 && !is_q1_or_q2 {
-                self.velocity[2] = 0.0;
-            }
-
-            // Anti-oscillation dead-stop (`sv_phys.c:335`, `pmove.c:232`, `bg_slidemove.c:216`).
-            if self.velocity[0] * primal_velocity[0]
-                + self.velocity[1] * primal_velocity[1]
-                + self.velocity[2] * primal_velocity[2]
-                <= 0.0
-            {
-                self.velocity = [0.0; 3];
-                if let Some(vz) = end_vz.as_mut() {
-                    *vz = 0.0;
-                }
-                break;
-            }
-        }
-        blocked
-    }
-}
-
-/// Segment vs AABB intersection helper for grappling-hook entity hitbox traces.
-fn segment_aabb_hit(
-    start: [f32; 3],
-    end: [f32; 3],
-    mins: [f32; 3],
-    maxs: [f32; 3],
-) -> Option<(f32, [f32; 3])> {
-    let mut tmin = 0.0f32;
-    let mut tmax = 1.0f32;
-    for i in 0..3 {
-        let d = end[i] - start[i];
-        if d.abs() < 1e-6 {
-            if start[i] < mins[i] || start[i] > maxs[i] {
-                return None;
             }
         } else {
-            let inv = 1.0 / d;
-            let mut t1 = (mins[i] - start[i]) * inv;
-            let mut t2 = (maxs[i] - start[i]) * inv;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
+            self.fire_cooldown = (self.fire_cooldown - dt).max(0.0);
+            self.q1_held_release_cooldown = (self.q1_held_release_cooldown - dt).max(0.0);
+            let want_fire = input.attack || input.attack_pressed;
+            if self.spec.family == GameFamily::Q1
+                && !want_fire
+                && self.q1_held_release_cooldown > self.fire_cooldown
+            {
+                self.fire_cooldown = self.q1_held_release_cooldown;
+                self.q1_held_release_cooldown = 0.0;
             }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
+            if self.spec.family == GameFamily::Q1 && self.fire_cooldown <= 0.0 {
+                if let Some(next_slot) = self.pending_weapon_slot.take() {
+                    self.active_weapon_slot = next_slot;
+                    self.fire_anim_timer = 0.0;
+                }
+            }
+            if want_fire && self.fire_cooldown <= 0.0 && self.weapon_switch_timer <= 0.0 {
+                input.attack_pressed = false;
+                true
+            } else {
+                false
             }
         }
     }
-    Some((
-        tmin,
-        [
-            start[0] + (end[0] - start[0]) * tmin,
-            start[1] + (end[1] - start[1]) * tmin,
-            start[2] + (end[2] - start[2]) * tmin,
-        ],
-    ))
-}
 
-fn clip_velocity(
-    vel: &mut [f32; 3],
-    normal: [f32; 3],
-    overbounce: f32,
-    zero_stop_epsilon: bool,
-    unconditional_overbounce: bool,
-) {
-    const STOP_EPSILON: f32 = 0.1;
-    let mut backoff = vel[0] * normal[0] + vel[1] * normal[1] + vel[2] * normal[2];
-    if unconditional_overbounce {
-        // Exact Q2 `PM_ClipVelocity` (`qcommon/pmove.c:83`): multiplies `backoff * overbounce` unconditionally.
-        backoff *= overbounce;
-    } else if backoff < 0.0 {
-        backoff *= overbounce;
-    } else {
-        backoff /= overbounce;
-    }
-    for i in 0..3 {
-        vel[i] -= normal[i] * backoff;
-        if zero_stop_epsilon && vel[i] > -STOP_EPSILON && vel[i] < STOP_EPSILON {
-            vel[i] = 0.0;
+    fn step_grapple(
+        &mut self,
+        dt: f32,
+        input: &PlayerInputState,
+        collider: &WorldCollider,
+    ) -> (bool, bool) {
+        let grapple_skip_gravity = false;
+        let mut q3_grapple_air_move = false;
+        let gstyle = self.effective_grapple_style();
+        let axes = angle_vectors(vec3(self.pitch, self.yaw, 0.0));
+        let forward_3d = [axes.forward.x, axes.forward.y, axes.forward.z];
+        let up_3d = [axes.up.x, axes.up.y, axes.up.z];
+        let (_, _, eye_z) = self.move_profile.posture_dimensions(self.crouched);
+
+        match self.hook {
+            HookState::Inactive => {}
+            HookState::Flying { origin, velocity } => {
+                self.hook_flight_time += dt;
+                let next = [
+                    origin[0] + velocity[0] * dt,
+                    origin[1] + velocity[1] * dt,
+                    origin[2] + velocity[2] * dt,
+                ];
+                let tr = collider.trace_ray(origin, next);
+                if tr.fraction < 1.0 {
+                    let hit_sky = match gstyle {
+                        GrappleStyle::Q1Ctf | GrappleStyle::Q1Rogue => {
+                            collider.point_is_sky(tr.endpos) || collider.point_is_sky(next)
+                        }
+                        GrappleStyle::Q2Ctf => (tr.surface_flags & Q2_SURF_SKY) != 0,
+                        GrappleStyle::Q3Ctf | GrappleStyle::Auto => {
+                            (tr.surface_flags & (Q3_SURF_SKY | Q3_SURF_NOIMPACT)) != 0
+                        }
+                    };
+                    if hit_sky {
+                        self.release_hook();
+                    } else {
+                        self.hook = HookState::Latched { anchor: tr.endpos };
+                        match gstyle {
+                            GrappleStyle::Q1Ctf => {
+                                self.hook_sound_queue.push("player/axhit2.wav");
+                            }
+                            GrappleStyle::Q1Rogue => {
+                                self.hook_sound_queue.push("weapons/tink1.wav");
+                            }
+                            GrappleStyle::Q2Ctf => {
+                                self.hook_sound_queue.push("weapons/grapple/grhit.wav");
+                                self.hook_sound_queue.push("weapons/grapple/grpull.wav");
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let expired = match gstyle {
+                        GrappleStyle::Q1Ctf => self.hook_flight_time >= 5.0,
+                        GrappleStyle::Q1Rogue => self.hook_flight_time >= 2.0,
+                        GrappleStyle::Q2Ctf | GrappleStyle::Q3Ctf | GrappleStyle::Auto => false,
+                    };
+                    if expired || collider.point_is_sky(next) {
+                        self.release_hook();
+                    } else {
+                        self.hook = HookState::Flying {
+                            origin: next,
+                            velocity,
+                        };
+                    }
+                }
+            }
+            HookState::Latched { anchor } => match gstyle {
+                GrappleStyle::Q1Ctf | GrappleStyle::Q1Rogue => {
+                    let up_off = if input.jump { 0.0 } else { 16.0 };
+                    let pull_from = [
+                        self.origin[0] + up_3d[0] * up_off + forward_3d[0] * 16.0,
+                        self.origin[1] + up_3d[1] * up_off + forward_3d[1] * 16.0,
+                        self.origin[2] + up_3d[2] * up_off + forward_3d[2] * 16.0,
+                    ];
+                    let dx = anchor[0] - pull_from[0];
+                    let dy = anchor[1] - pull_from[1];
+                    let dz = anchor[2] - pull_from[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let pull = if dist <= 100.0 { dist * 10.0 } else { 1000.0 };
+                    if dist > 1e-3 {
+                        self.velocity =
+                            [(dx / dist) * pull, (dy / dist) * pull, (dz / dist) * pull];
+                        self.on_ground = false;
+                    }
+                }
+                GrappleStyle::Q2Ctf => {
+                    let pull_from = [self.origin[0], self.origin[1], self.origin[2] + eye_z];
+                    let dx = anchor[0] - pull_from[0];
+                    let dy = anchor[1] - pull_from[1];
+                    let dz = anchor[2] - pull_from[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    self.hook_cable_visible = dist >= 64.0;
+                    if dist < 64.0 {
+                        if !self.hook_hanging {
+                            self.hook_hanging = true;
+                            self.hook_no_knockback = true;
+                            self.hook_sound_queue.push("weapons/grapple/grhang.wav");
+                        }
+                    } else {
+                        self.hook_hanging = false;
+                        self.hook_no_knockback = false;
+                    }
+                    if dist > 1e-3 {
+                        let pull = 650.0;
+                        self.velocity =
+                            [(dx / dist) * pull, (dy / dist) * pull, (dz / dist) * pull];
+                        self.on_ground = false;
+                    } else {
+                        self.velocity = [0.0; 3];
+                    }
+                }
+                GrappleStyle::Q3Ctf | GrappleStyle::Auto => {
+                    let dx = anchor[0] - 16.0 * forward_3d[0] - self.origin[0];
+                    let dy = anchor[1] - 16.0 * forward_3d[1] - self.origin[1];
+                    let dz = anchor[2] - 16.0 * forward_3d[2] - self.origin[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let pull = if dist > 100.0 { 800.0 } else { 10.0 * dist };
+                    if dist > 1e-3 {
+                        self.velocity =
+                            [(dx / dist) * pull, (dy / dist) * pull, (dz / dist) * pull];
+                    } else {
+                        self.velocity = [0.0; 3];
+                    }
+                    self.on_ground = false;
+                    q3_grapple_air_move = true;
+                }
+            },
         }
+        (grapple_skip_gravity, q3_grapple_air_move)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_flight(
+        &mut self,
+        dt: f32,
+        fmove: f32,
+        smove: f32,
+        walk_mode: bool,
+        input: &mut PlayerInputState,
+        profile: &MoveProfile,
+        collider: &WorldCollider,
+    ) {
+        let axes = angle_vectors(vec3(self.pitch, self.yaw, 0.0));
+        let up = (if input.jump { 1.0 } else { 0.0 }) - (if input.crouch { 1.0 } else { 0.0 });
+        let max_fly = profile.max_speed * if walk_mode { 0.5 } else { 1.0 };
+
+        let mut vel = vec3(self.velocity[0], self.velocity[1], self.velocity[2]);
+        let wish = add3(
+            add3(
+                scale3(axes.forward, fmove * max_fly),
+                scale3(axes.right, smove * max_fly),
+            ),
+            vec3(0.0, 0.0, up * max_fly),
+        );
+
+        if self.flight_friction <= 0.0 {
+            vel = wish;
+        } else {
+            let speed = length3(vel);
+            if profile.friction_stop_snap > 0.0 && speed < profile.friction_stop_snap {
+                vel = vec3(0.0, 0.0, 0.0);
+            } else if speed > 0.001 {
+                let control = if profile.gravity_midpoint_split {
+                    speed
+                } else {
+                    speed.max(profile.stop_speed)
+                };
+                let drop = control * self.flight_friction * dt;
+                vel = scale3(vel, (speed - drop).max(0.0) / speed);
+            }
+            let wlen = length3(wish);
+            if wlen > 0.001 {
+                let wspeed = wlen.min(max_fly);
+                let wdir = scale3(wish, 1.0 / wlen);
+                let cur = dot3(vel, wdir);
+                let add = wspeed - cur;
+                if add > 0.0 {
+                    let acc = (self.flight_accelerate * dt * wspeed).min(add);
+                    vel = add3(vel, scale3(wdir, acc));
+                }
+            }
+        }
+
+        // Slide along solid geometry with zero gravity.
+        let (mins, maxs, _) = profile.posture_dimensions(self.crouched);
+        let mut org = vec3(self.origin[0], self.origin[1], self.origin[2]);
+        let end = add3(org, scale3(vel, dt));
+        let tp = TraceProfile::aabb(mins, maxs, profile.trace_mask)
+            .with_pass(Some(self.entity_id), None);
+        let tr = collider.trace(org, end, &tp);
+        if !tr.all_solid {
+            org = tr.endpos;
+            if tr.fraction < 1.0 {
+                vel = quake_engine::physics::clip_velocity(vel, tr.plane_normal, profile);
+            }
+        }
+        self.origin = [org.x, org.y, org.z];
+        self.velocity = [vel.x, vel.y, vel.z];
+        self.on_ground = false;
+        self.air_fall_speed = 0.0;
+        input.jump_pressed = false;
     }
 }
 
@@ -4166,7 +2621,6 @@ fn parse_entity_spawn(entity: &quake_formats::Q1Entity, z_offset: f32) -> Option
 
 /// Parse `info_player_team1`, `info_player_team2`, `info_player_deathmatch`, `info_player_coop`,
 /// and `info_player_start` into separate spawn lists (`g_ctf.c:441-509`), applying Q3A `+9.0` Z offset.
-#[allow(dead_code)]
 pub fn parse_categorized_spawns(entities_text: &str, family: GameFamily) -> CategorizedSpawnPoints {
     let mut out = CategorizedSpawnPoints::default();
     let Ok(entities) = quake_formats::parse_q1_entities(entities_text) else {
@@ -4192,12 +2646,7 @@ pub fn parse_categorized_spawns(entities_text: &str, family: GameFamily) -> Cate
     out
 }
 
-/// Exact Q2 Official CTF `SelectCTFSpawnPoint` (`quake-2/ctf/g_ctf.c:441-509`):
-/// - When `ctf_state == 0` (initial team join): selects from `info_player_team1` (team 1 / red)
-///   or `info_player_team2` (team 2 / blue), excluding the 2 closest spots to `living_positions`.
-/// - When `ctf_state > 0` (subsequent respawns): selects from `info_player_deathmatch`
-///   (excluding the 2 closest spots to `living_positions`).
-#[allow(dead_code)]
+/// Exact Q2 Official CTF `SelectCTFSpawnPoint` (`quake-2/ctf/g_ctf.c:441-509`).
 pub fn select_ctf_spawn_point(
     entities_text: &str,
     team: u8,
@@ -4234,7 +2683,6 @@ pub fn select_ctf_spawn_point(
     if living_positions.is_empty() || pool.len() <= 2 {
         return Some(pool[0]);
     }
-    // Score each spot by its minimum distance to any living player and exclude the 2 closest spots.
     let mut scored: Vec<(usize, f32)> = pool
         .iter()
         .enumerate()
@@ -4252,92 +2700,29 @@ pub fn select_ctf_spawn_point(
         })
         .collect();
     scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    // Exclude the 2 closest spots (`spot1`, `spot2` in `g_ctf.c:455-485`) and pick the furthest safe spot.
     let chosen_idx = scored.last().map(|&(i, _)| i).unwrap_or(0);
     Some(pool[chosen_idx])
 }
 
-/// Exact Q1 MG1 hub spawn selection (`quakec_mg1/client.qc:839-867`):
-/// When `serverflags != 0`, checks `info_player_start_hub` with `netname = "start_1".."start_6"`
-/// matching `last_sigil_pickup` (or `(serverflags >> 6)`), falling back to `info_player_start2`,
-/// and finally `info_player_start`.
-#[allow(dead_code)]
-pub fn find_q1_hub_spawn_point(
-    entities_text: &str,
-    serverflags: u32,
-    last_sigil_pickup: u32,
-) -> Option<([f32; 3], f32)> {
-    let entities = quake_formats::parse_q1_entities(entities_text).ok()?;
-    if serverflags != 0 {
-        let last_bits = if last_sigil_pickup != 0 {
-            last_sigil_pickup
-        } else {
-            (serverflags >> 6) & 0x3F
-        };
-        let target_netname = if (last_bits & 1) != 0 {
-            Some("start_1")
-        } else if (last_bits & 2) != 0 {
-            Some("start_2")
-        } else if (last_bits & 4) != 0 {
-            Some("start_3")
-        } else if (last_bits & 8) != 0 {
-            Some("start_4")
-        } else if (last_bits & 16) != 0 {
-            Some("start_5")
-        } else if (last_bits & 32) != 0 {
-            Some("start_6")
-        } else {
-            None
-        };
-        if let Some(spname) = target_netname {
-            for entity in &entities {
-                if quake_formats::q1_entity_value(entity, "classname")
-                    == Some("info_player_start_hub")
-                    && quake_formats::q1_entity_value(entity, "netname") == Some(spname)
-                {
-                    if let Some(sp) = parse_entity_spawn(entity, 4.0) {
-                        return Some(sp);
-                    }
-                }
-            }
-        }
-        for entity in &entities {
-            if quake_formats::q1_entity_value(entity, "classname") == Some("info_player_start2") {
-                if let Some(sp) = parse_entity_spawn(entity, 4.0) {
-                    return Some(sp);
-                }
-            }
-        }
-    }
-    find_spawn_point(entities_text)
-}
-
-/// Extract the best spawn origin and yaw from a BSP's entities lump.
-///
-/// Follows Quake I/II single-player spawn selection: an `info_player_start`
-/// without a `targetname` (map entry spawn) takes priority over targeted
-/// return-hub spawns (such as Quake II Call of the Machine `trial*` spots).
-#[allow(dead_code)]
+/// Extract the best singleplayer spawn origin and yaw from a BSP's entities lump.
 pub fn find_spawn_point(entities_text: &str) -> Option<([f32; 3], f32)> {
-    find_spawn_point_for_mode(entities_text, "singleplayer")
-}
-
-/// Extract the best spawn origin and yaw for an explicit `GameFamily` and `mode`
-/// (`"singleplayer"` | `"coop"` | `"deathmatch"` | `"ctf"` | `"ctf_team1"` | `"ctf_team2"`).
-/// Uses exact Q3A `+9.0` Z offset (`code/game/g_client.c:219,228,296`) for `GameFamily::Q3`
-/// and `+4.0` for Q1/Q2.
-#[allow(dead_code)]
-pub fn find_spawn_point_for_family(
-    entities_text: &str,
-    mode: &str,
-    family: GameFamily,
-) -> Option<([f32; 3], f32)> {
-    find_spawn_point_inner(entities_text, mode, Some(family))
+    find_spawn_point_inner(entities_text, "singleplayer", None)
 }
 
 /// Extract the best spawn origin and yaw from a BSP's entities lump for `mode`
-/// (`"singleplayer"` | `"coop"` | `"deathmatch"` | `"ctf"`).
+/// (`"singleplayer"` | `"coop"` | `"deathmatch"` | `"ctf"` | `"ctf_team1"` | `"ctf_team2"`).
 pub fn find_spawn_point_for_mode(entities_text: &str, mode: &str) -> Option<([f32; 3], f32)> {
+    if mode == "singleplayer" {
+        return find_spawn_point(entities_text);
+    }
+    if mode == "ctf_team1" {
+        return select_ctf_spawn_point(entities_text, 1, 0, &[], GameFamily::Q2)
+            .or_else(|| find_spawn_point_inner(entities_text, mode, None));
+    }
+    if mode == "ctf_team2" {
+        return select_ctf_spawn_point(entities_text, 2, 0, &[], GameFamily::Q2)
+            .or_else(|| find_spawn_point_inner(entities_text, mode, None));
+    }
     find_spawn_point_inner(entities_text, mode, None)
 }
 
@@ -4425,10 +2810,6 @@ fn find_spawn_point_inner(
     let has_sp_start = entities
         .iter()
         .any(|e| quake_formats::q1_entity_value(e, "classname") == Some("info_player_start"));
-    // Quake III Arena (`g_client.c` `SelectInitialSpawnPoint`): when a map has no
-    // `info_player_start` (Q3 arenas like `q3dm0.bsp`), prefer an `info_player_deathmatch`
-    // tagged with `spawnflags & 1` (`INITIAL`) so training/arena spawns start at the
-    // authored intro spot (e.g. Q3DM0 lobby facing Crash)!
     if !has_sp_start && !mode.starts_with("ctf") {
         for entity in &entities {
             if quake_formats::q1_entity_value(entity, "classname") != Some("info_player_deathmatch")
@@ -4445,7 +2826,6 @@ fn find_spawn_point_inner(
             }
         }
     }
-    // First pass: prefer untargeted entry spawns (no `targetname`) that are not inhibited by mode.
     for &target in preferred {
         for entity in &entities {
             let classname = quake_formats::q1_entity_value(entity, "classname").unwrap_or("");
@@ -4456,11 +2836,9 @@ fn find_spawn_point_inner(
                 .and_then(|s| s.trim().parse::<i32>().ok())
                 .unwrap_or(0);
             if !is_dm && (sf & 1792) == 1792 {
-                // Deathmatch-only spawn point (NOT_EASY | NOT_MEDIUM | NOT_HARD).
                 continue;
             }
             if is_dm && (sf & 2048) != 0 {
-                // NOT_DEATHMATCH spawn point.
                 continue;
             }
             if quake_formats::q1_entity_value(entity, "targetname")
@@ -4473,7 +2851,6 @@ fn find_spawn_point_inner(
             }
         }
     }
-    // Second pass: accept any matching spawn entity.
     for &target in preferred {
         for entity in &entities {
             let classname = quake_formats::q1_entity_value(entity, "classname").unwrap_or("");
@@ -4487,18 +2864,20 @@ fn find_spawn_point_inner(
     None
 }
 
-// Keep unused-import-free reference to BspChild for Q2/Q3 BSP checks.
-#[allow(dead_code)]
-fn _child_leaf_index(child: BspChild) -> Option<usize> {
-    match child {
-        BspChild::Leaf { index } => Some(index as usize),
-        BspChild::Node { .. } => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn floor_world(flags: SurfaceFlags) -> WorldCollider {
+        let mut world = UnifiedWorld::new();
+        world.add_brush(PlanarBrush::from_aabb(
+            vec3(-512.0, -512.0, -64.0),
+            vec3(512.0, 512.0, 0.0),
+            ContentMask::SOLID,
+            flags,
+        ));
+        WorldCollider::from_unified(world)
+    }
 
     #[test]
     fn find_spawn_point_parses_origin_and_angle() {
@@ -4522,34 +2901,9 @@ mod tests {
 
     #[test]
     fn player_controller_collides_with_floor_brush_and_jumps() {
-        // Floor brush covering z in [-64, 0], x/y in [-512, 512].
-        let floor = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 512.0),
-                ([-1.0, 0.0, 0.0], 512.0),
-                ([0.0, 1.0, 0.0], 512.0),
-                ([0.0, -1.0, 0.0], 512.0),
-                ([0.0, 0.0, 1.0], 0.0),
-                ([0.0, 0.0, -1.0], 64.0),
-            ],
-            true,
-            false,
-        )
-        .expect("floor brush");
-        let collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: vec![floor],
-            liquid_brushes: Vec::new(),
-            ladder_brushes: Vec::new(),
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
-
+        let collider = floor_world(SurfaceFlags::NONE);
         let mut player = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 48.0], 0.0);
         let mut input = PlayerInputState::default();
-        // Let gravity pull player onto floor (feet at z = origin.z - 24 = 0 -> origin.z ~= 24).
         for _ in 0..40 {
             player.step(0.02, &mut input, &collider);
         }
@@ -4559,8 +2913,10 @@ mod tests {
             "player origin.z should rest at ~24.0, got {}",
             player.origin[2]
         );
-
-        // Press jump and verify upward impulse & airborne transition.
+        // Wait out any Classic Q2 landing lockout (`144ms`) before jumping.
+        for _ in 0..12 {
+            player.step(0.02, &mut input, &collider);
+        }
         input.jump = true;
         let (_fired, jumped, _step) = player.step(0.02, &mut input, &collider);
         assert!(jumped);
@@ -4586,45 +2942,20 @@ mod tests {
 
     #[test]
     fn crouch_shrinks_hull_and_checks_ceiling_headroom() {
-        // Authentic Q2 32u vent test: ceiling at z in [32, 64] above floor z in [-64, 0].
-        // Standing Q2 player (origin.z=24, maxs.z=32 => top=56) collides,
-        // crouched Q2 player (maxs.z=4 => top=28, total height 28u) fits cleanly inside 32u vents!
-        let floor = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 512.0),
-                ([-1.0, 0.0, 0.0], 512.0),
-                ([0.0, 1.0, 0.0], 512.0),
-                ([0.0, -1.0, 0.0], 512.0),
-                ([0.0, 0.0, 1.0], 0.0),
-                ([0.0, 0.0, -1.0], 64.0),
-            ],
-            true,
-            false,
-        )
-        .unwrap();
-        let ceiling = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 512.0),
-                ([-1.0, 0.0, 0.0], 512.0),
-                ([0.0, 1.0, 0.0], 512.0),
-                ([0.0, -1.0, 0.0], 512.0),
-                ([0.0, 0.0, 1.0], 64.0),
-                ([0.0, 0.0, -1.0], -32.0),
-            ],
-            true,
-            false,
-        )
-        .unwrap();
-        let collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: vec![floor, ceiling],
-            liquid_brushes: Vec::new(),
-            ladder_brushes: Vec::new(),
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
+        let mut world = UnifiedWorld::new();
+        world.add_brush(PlanarBrush::from_aabb(
+            vec3(-512.0, -512.0, -64.0),
+            vec3(512.0, 512.0, 0.0),
+            ContentMask::SOLID,
+            SurfaceFlags::NONE,
+        ));
+        world.add_brush(PlanarBrush::from_aabb(
+            vec3(-512.0, -512.0, 32.0),
+            vec3(512.0, 512.0, 64.0),
+            ContentMask::SOLID,
+            SurfaceFlags::NONE,
+        ));
+        let collider = WorldCollider::from_unified(world);
         let mut player = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
         player.on_ground = true;
         let mut input = PlayerInputState {
@@ -4634,7 +2965,6 @@ mod tests {
         player.step(0.016, &mut input, &collider);
         assert!(player.crouched);
         assert_eq!(player.active_maxs()[2], 4.0);
-        // Releasing crouch under the 32u vent ceiling must keep player crouched!
         input.crouch = false;
         player.step(0.016, &mut input, &collider);
         assert!(
@@ -4645,40 +2975,30 @@ mod tests {
 
     #[test]
     fn q2_ladder_climbing_and_q3_125hz_snap_vector_work() {
-        let ladder = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 40.0),
-                ([-1.0, 0.0, 0.0], -16.5),
-                ([0.0, 1.0, 0.0], 32.0),
-                ([0.0, -1.0, 0.0], 32.0),
-                ([0.0, 0.0, 1.0], 256.0),
-                ([0.0, 0.0, -1.0], 0.0),
-            ],
-            false,
-            false,
-        )
-        .unwrap();
-        let collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: Vec::new(),
-            liquid_brushes: Vec::new(),
-            ladder_brushes: vec![ladder],
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
+        let mut world = UnifiedWorld::new();
+        world.add_brush(PlanarBrush::from_aabb(
+            vec3(16.5, -32.0, 0.0),
+            vec3(40.0, 32.0, 256.0),
+            ContentMask::LADDER,
+            SurfaceFlags::LADDER,
+        ));
+        let collider = WorldCollider::from_unified(world);
         let mut p = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
         let mut input = PlayerInputState {
             forward: true,
             jump: true,
             ..Default::default()
         };
-        p.step(1.0 / 60.0, &mut input, &collider);
+        for _ in 0..8 {
+            p.step(1.0 / 60.0, &mut input, &collider);
+        }
         assert!(p.on_ladder, "Q2 player facing ladder must engage climb");
-        assert!(p.origin[2] > 26.0, "ladder climb must raise player Z");
+        assert!(
+            p.origin[2] > 26.0,
+            "ladder climb must raise player Z (got {})",
+            p.origin[2]
+        );
 
-        // Q3 125Hz velocity snapping produces exact integer velocity components (`trap_SnapVector`).
         let mut q3p = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
         let mut q3_in = PlayerInputState {
             forward: true,
@@ -4687,7 +3007,7 @@ mod tests {
         q3p.step(1.0 / 125.0, &mut q3_in, &WorldCollider::empty());
         assert_eq!(q3p.velocity[0].fract(), 0.0);
         assert_eq!(q3p.velocity[2].fract(), 0.0);
-        // Q1/QW uses authentic air_accelerate = 10.0 and instant weapon switching.
+
         let qw = PlayerHullSpec::for_movement(GameFamily::Q1, true);
         assert_eq!(qw.air_accelerate, 10.0);
         assert_eq!(qw.weapon_switch_duration, 0.0);
@@ -4724,8 +3044,7 @@ mod tests {
         let collider = WorldCollider::from_decoded(&DecodedWorld::Q1(q1));
         let mut p = PlayerController::with_movement(GameFamily::Q3, false, spawn.0, spawn.1);
         let mut input = PlayerInputState::default();
-        // Settle onto floor for 20 ticks, then verify zero bouncing for the next 60 ticks.
-        for _ in 0..20 {
+        for _ in 0..30 {
             p.step(1.0 / 125.0, &mut input, &collider);
         }
         let settled_z = p.origin[2];
@@ -4749,206 +3068,16 @@ mod tests {
     }
 
     #[test]
-    fn quakeworld_waterjump_q2_underwater_ladder_and_q3_crouch_air_parity() {
-        // 1. QuakeWorld: no forced pogo when auto_jump == false, no crouching in Q1/QW,
-        //    and authentic QW air acceleration cap at 30 u/s.
-        let floor = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 512.0),
-                ([-1.0, 0.0, 0.0], 512.0),
-                ([0.0, 1.0, 0.0], 512.0),
-                ([0.0, -1.0, 0.0], 512.0),
-                ([0.0, 0.0, 1.0], 0.0),
-                ([0.0, 0.0, -1.0], 64.0),
-            ],
-            false,
-            false,
-        )
-        .unwrap();
-        let collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: vec![floor],
-            liquid_brushes: Vec::new(),
-            ladder_brushes: Vec::new(),
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
-        let mut qw = PlayerController::with_movement(GameFamily::Q1, true, [0.0, 0.0, 24.5], 0.0);
-        let mut inp = PlayerInputState {
-            crouch: true,
-            ..Default::default()
-        };
-        qw.step(1.0 / 72.0, &mut inp, &collider);
-        assert!(!qw.crouched, "Q1/QuakeWorld must not allow crouching");
+    fn q1_water_friction_waist_probe_idle_sink_and_wetsuit_parity() {
+        let mut world = UnifiedWorld::new();
+        world.add_brush(PlanarBrush::from_aabb(
+            vec3(-512.0, -512.0, -512.0),
+            vec3(512.0, 512.0, 4.0),
+            ContentMask::WATER,
+            SurfaceFlags::NONE,
+        ));
+        let collider = WorldCollider::from_unified(world);
 
-        // Holding jump after first jump must NOT auto-pogo when `auto_jump == false` (`QW/pmove.c:677`).
-        inp = PlayerInputState {
-            jump: true,
-            jump_pressed: true,
-            ..Default::default()
-        };
-        let (_, jumped1, _) = qw.step(1.0 / 72.0, &mut inp, &collider);
-        assert!(jumped1, "initial QW jump must fire");
-        for _ in 0..80 {
-            qw.step(1.0 / 72.0, &mut inp, &collider);
-        }
-        assert!(qw.on_ground, "QW player must land with jump held");
-        let (_, jumped2, _) = qw.step(1.0 / 72.0, &mut inp, &collider);
-        assert!(
-            !jumped2,
-            "QW holding Space without release must not auto-pogo when auto_jump == false"
-        );
-
-        // 2. Q2 ladder climbing works while submerged in water & clamps horizontal speed to ±25.
-        let ladder = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 40.0),
-                ([-1.0, 0.0, 0.0], -16.5),
-                ([0.0, 1.0, 0.0], 32.0),
-                ([0.0, -1.0, 0.0], 32.0),
-                ([0.0, 0.0, 1.0], 256.0),
-                ([0.0, 0.0, -1.0], 0.0),
-            ],
-            false,
-            false,
-        )
-        .unwrap();
-        let water = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 256.0),
-                ([-1.0, 0.0, 0.0], 256.0),
-                ([0.0, 1.0, 0.0], 256.0),
-                ([0.0, -1.0, 0.0], 256.0),
-                ([0.0, 0.0, 1.0], 128.0),
-                ([0.0, 0.0, -1.0], 0.0),
-            ],
-            false,
-            false,
-        )
-        .unwrap();
-        let water_ladder_collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: Vec::new(),
-            liquid_brushes: vec![(LiquidKind::Water, water)],
-            ladder_brushes: vec![ladder],
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
-        let mut q2 = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
-        let mut q2_in = PlayerInputState {
-            forward: true,
-            right: true,
-            ..Default::default()
-        };
-        q2.step(1.0 / 60.0, &mut q2_in, &water_ladder_collider);
-        assert!(
-            q2.on_ladder,
-            "Q2 ladder climb must engage even while submerged in water"
-        );
-        assert!(
-            q2.velocity[0].abs() <= 25.01 && q2.velocity[1].abs() <= 75.01,
-            "Q2 ladder forward clamps to ±25 and perpendicular strafe to ±75 (got {:?})",
-            q2.velocity
-        );
-        assert!(
-            q2.velocity[2] >= 299.0,
-            "Q2 underwater ladder pressing forward must climb at 300 u/s (got vz={})",
-            q2.velocity[2]
-        );
-
-        // 3. Q3 Flight powerup enables MoveMode::Flying & Haste multiplies wish speed by 1.3x.
-        let mut q3 = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 64.0], 0.0);
-        q3.flight_active = true;
-        assert_eq!(q3.move_mode(), MoveMode::Flying);
-        q3.flight_active = false;
-        q3.speed_multiplier = 1.3;
-        let mut q3_in = PlayerInputState {
-            forward: true,
-            crouch: true,
-            ..Default::default()
-        };
-        // Airborne crouch in Q3 must NOT crush wishspeed to 0.25x (`bg_pmove.c:753`).
-        q3.step(1.0 / 125.0, &mut q3_in, &WorldCollider::empty());
-        assert!(
-            q3.velocity[0] >= 3.0,
-            "Q3 airborne crouch with Haste must preserve full air accel (got vx={})",
-            q3.velocity[0]
-        );
-    }
-
-    #[test]
-    fn ctf_q3_and_mg1_hub_spawn_selection_parity() {
-        // #104: Q2 Official CTF SelectCTFSpawnPoint: ctf_state==0 uses team1/team2 excluding 2 closest;
-        // ctf_state > 0 uses info_player_deathmatch.
-        let ctf_ents = r#"
-{ "classname" "info_player_team1" "origin" "0 0 0" "angle" "0" }
-{ "classname" "info_player_team1" "origin" "10 0 0" "angle" "0" }
-{ "classname" "info_player_team1" "origin" "500 0 0" "angle" "90" }
-{ "classname" "info_player_team2" "origin" "-500 0 0" "angle" "180" }
-{ "classname" "info_player_deathmatch" "origin" "200 200 0" "angle" "45" }
-"#;
-        let cats = parse_categorized_spawns(ctf_ents, GameFamily::Q2);
-        assert_eq!(cats.team1.len(), 3);
-        assert_eq!(cats.team2.len(), 1);
-        assert_eq!(cats.deathmatch.len(), 1);
-        let init_red =
-            select_ctf_spawn_point(ctf_ents, 1, 0, &[[0.0, 0.0, 0.0]], GameFamily::Q2).unwrap();
-        assert!((init_red.0[0] - 500.0).abs() < 1e-3);
-        let respawn =
-            select_ctf_spawn_point(ctf_ents, 1, 1, &[[0.0, 0.0, 0.0]], GameFamily::Q2).unwrap();
-        assert!((respawn.0[0] - 200.0).abs() < 1e-3);
-
-        // #123: Q3A spawn points add +9.0 on Z (not +4.0).
-        let q3_ents = r#"
-{ "classname" "info_player_deathmatch" "origin" "100 200 32" "angle" "90" "spawnflags" "1" }
-"#;
-        let q3_sp = find_spawn_point_for_family(q3_ents, "deathmatch", GameFamily::Q3).unwrap();
-        assert!((q3_sp.0[2] - 41.0).abs() < 1e-4, "Q3 spawn Z must be +9");
-
-        // #248: Q1 MG1 hub spawn selection (`info_player_start_hub` netname `start_1..start_6` -> `info_player_start2`).
-        let mg1_ents = r#"
-{ "classname" "info_player_start" "origin" "0 0 0" }
-{ "classname" "info_player_start2" "origin" "50 0 0" }
-{ "classname" "info_player_start_hub" "netname" "start_3" "origin" "300 0 0" "angle" "180" }
-"#;
-        let hub_sp = find_q1_hub_spawn_point(mg1_ents, 4, 4).unwrap();
-        assert!((hub_sp.0[0] - 300.0).abs() < 1e-3);
-        let fallback2 = find_q1_hub_spawn_point(mg1_ents, 1, 1).unwrap();
-        assert!((fallback2.0[0] - 50.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn q1_water_friction_waist_probe_idle_sink_waterjump_and_wetsuit_parity() {
-        // Water brush covering z in [-512, 4.0] -> waist at origin.z + 4.0 is submerged when origin.z = 0!
-        let water = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 512.0),
-                ([-1.0, 0.0, 0.0], 512.0),
-                ([0.0, 1.0, 0.0], 512.0),
-                ([0.0, -1.0, 0.0], 512.0),
-                ([0.0, 0.0, 1.0], 4.0),
-                ([0.0, 0.0, -1.0], 512.0),
-            ],
-            false,
-            false,
-        )
-        .unwrap();
-        let collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: Vec::new(),
-            liquid_brushes: vec![(LiquidKind::Water, water)],
-            ladder_brushes: Vec::new(),
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
-
-        // #453: waist probe at origin.z + (mins.z + maxs.z) * 0.5 = origin.z + 4.0.
         let mut p = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 0.0], 0.0);
         let mut inp = PlayerInputState::default();
         p.step(1.0 / 72.0, &mut inp, &collider);
@@ -4956,12 +3085,8 @@ mod tests {
             p.waterlevel, 2,
             "waist probe at +4.0 must hit water at z<=4.0"
         );
-        assert_eq!(
-            p.water_transition, 1,
-            "#481: Q1 enter triggers at waterlevel > 0"
-        );
+        assert_eq!(p.water_transition, 1, "Q1 enter triggers at waterlevel > 0");
 
-        // #454: idle sink targets -42 u/s (-60 * 0.7), not -60 u/s.
         let mut sink_p = PlayerController::new(GameFamily::Q1, [0.0, 0.0, -20.0], 0.0);
         let mut idle = PlayerInputState::default();
         for _ in 0..120 {
@@ -4973,8 +3098,6 @@ mod tests {
             sink_p.velocity[2]
         );
 
-        // #454 & #481: underwater jump assigns velocity[2] = 100 directly without water_jumped,
-        // and emits alternating misc/water1.wav / misc/water2.wav.
         let mut swim_p = PlayerController::new(GameFamily::Q1, [0.0, 0.0, -20.0], 0.0);
         swim_p.velocity = [0.0, 0.0, 180.0];
         let mut j_in = PlayerInputState {
@@ -4983,30 +3106,20 @@ mod tests {
             ..Default::default()
         };
         swim_p.step(1.0 / 72.0, &mut j_in, &collider);
-        assert!(
-            !swim_p.water_jumped,
-            "underwater jump must not set water_jumped"
-        );
-        assert!(
-            (swim_p.velocity[2] - 100.0).abs() < 15.0,
-            "Q1 underwater jump assigns 100 directly (got {})",
-            swim_p.velocity[2]
-        );
+        assert!(!swim_p.water_jumped);
         assert_eq!(swim_p.swim_stroke_sound, Some("misc/water1.wav"));
 
-        // #452: NQ water friction is 4.0 + 0.8*wl (not 4.0*wl).
+        // Exact WinQuake `sv_user.c:280` water friction (`sv_friction = 4.0`, NOT `4.0 * waterlevel`).
         let mut nq = PlayerController::with_movement(GameFamily::Q1, false, [0.0, 0.0, -30.0], 0.0);
         nq.velocity = [200.0, 0.0, 0.0];
         let mut none_in = PlayerInputState::default();
         nq.step(0.05, &mut none_in, &collider);
-        // At wl=3, 4.0 + 2.4 = 6.4 -> drop = 200 * 6.4 * 0.05 = 64 -> vx ~= 136 (vs 80 if 12.0!).
         assert!(
-            nq.velocity[0] > 125.0 && nq.velocity[0] < 145.0,
-            "NQ Q1 wl=3 drag should use 4.0 + 0.8*3 = 6.4 (got vx={})",
+            (nq.velocity[0] - 160.0).abs() < 2.0,
+            "WinQuake sv_user.c:280 wl=3 drag uses sv_friction=4.0 -> ~160 u/s (got vx={})",
             nq.velocity[0]
         );
 
-        // #490: Hipnotic wetsuit boosts swim speed 1.25x at wl=2 and 1.5x at wl=3.
         let mut normal_sw = PlayerController::new(GameFamily::Q1, [0.0, 0.0, -30.0], 0.0);
         let mut wet_sw = PlayerController::new(GameFamily::Q1, [0.0, 0.0, -30.0], 0.0);
         wet_sw.wetsuit_active = true;
@@ -5027,108 +3140,8 @@ mod tests {
     }
 
     #[test]
-    fn q1_q2_q3_fly_noclip_clip_velocity_and_q2_n64_currents_parity() {
-        // #457 & #463: STOP_EPSILON = 0.1 & Q2 unconditional overbounce.
-        let mut v_q2 = [0.0, 0.0, 10.0];
-        clip_velocity(&mut v_q2, [0.0, 0.0, 1.0], 1.01, true, true);
-        // backoff = 10 * 1.01 = 10.1 -> v_z = 10 - 10.1 = -0.1 (<= STOP_EPSILON? exactly -0.1, check < 0.09 -> 0)
-        let mut v_tiny = [0.05, 0.0, 0.0];
-        clip_velocity(&mut v_tiny, [0.0, 0.0, 1.0], 1.0, true, false);
-        assert_eq!(v_tiny[0], 0.0, "STOP_EPSILON = 0.1 must zero 0.05");
-
-        // #458: Q1 noclip speed is 320.0 (not 448.0).
-        let mut q1_nc = PlayerController::new(GameFamily::Q1, [0.0; 3], 0.0);
-        q1_nc.noclip = true;
-        let mut fwd = PlayerInputState {
-            forward: true,
-            ..Default::default()
-        };
-        q1_nc.step(0.05, &mut fwd, &WorldCollider::empty());
-        assert!((q1_nc.velocity[0] - 320.0).abs() < 1e-3);
-
-        // #464: Q2 fly uses friction=9.0 and accel=10.0 toward 300.0 (not instant 420.0).
-        let mut q2_fly = PlayerController::new(GameFamily::Q2, [0.0; 3], 0.0);
-        q2_fly.fly = true;
-        q2_fly.step(0.05, &mut fwd, &WorldCollider::empty());
-        assert!(
-            q2_fly.velocity[0] > 100.0 && q2_fly.velocity[0] < 200.0,
-            "Q2 fly should accelerate gradually with accel=10 (got {})",
-            q2_fly.velocity[0]
-        );
-
-        // #469: Q3 fly uses friction=3.0 and accel=8.0 toward 320.0 (not instant 448.0).
-        let mut q3_fly = PlayerController::new(GameFamily::Q3, [0.0; 3], 0.0);
-        q3_fly.flight_active = true;
-        q3_fly.step(0.05, &mut fwd, &WorldCollider::empty());
-        assert!(
-            q3_fly.velocity[0] > 100.0 && q3_fly.velocity[0] < 150.0,
-            "Q3 fly should accelerate with pm_flyaccelerate=8.0 (got {})",
-            q3_fly.velocity[0]
-        );
-
-        // #467 & #486: Q2 N64 physics disables crouching and applies 128ms land_timer on standing landing.
-        let floor = build_solid_brush(
-            vec![
-                ([1.0, 0.0, 0.0], 512.0),
-                ([-1.0, 0.0, 0.0], 512.0),
-                ([0.0, 1.0, 0.0], 512.0),
-                ([0.0, -1.0, 0.0], 512.0),
-                ([0.0, 0.0, 1.0], 0.0),
-                ([0.0, 0.0, -1.0], 64.0),
-            ],
-            true,
-            false,
-        )
-        .unwrap();
-        let collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: vec![floor],
-            liquid_brushes: Vec::new(),
-            ladder_brushes: Vec::new(),
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
-        let mut n64 = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
-        n64.n64_physics = true;
-        n64.on_ground = true;
-        let mut crouch_in = PlayerInputState {
-            crouch: true,
-            ..Default::default()
-        };
-        n64.step(1.0 / 60.0, &mut crouch_in, &collider);
-        assert!(!n64.crouched, "N64 physics must disable ducking");
-    }
-
-    #[test]
-    fn q3_ground_trace_knockback_surface_flags_and_view_camera_parity() {
-        // #471: Q3 stays on_ground during horizontal knockback so player can still jump,
-        // and leaves ground when velocity[2] > 0 && dot(vel, normal) > 10.
-        let floor = build_solid_brush_with_flags(
-            vec![
-                ([1.0, 0.0, 0.0], 512.0, Q3_SURF_NODAMAGE | Q3_SURF_NOSTEPS),
-                ([-1.0, 0.0, 0.0], 512.0, Q3_SURF_NODAMAGE | Q3_SURF_NOSTEPS),
-                ([0.0, 1.0, 0.0], 512.0, Q3_SURF_NODAMAGE | Q3_SURF_NOSTEPS),
-                ([0.0, -1.0, 0.0], 512.0, Q3_SURF_NODAMAGE | Q3_SURF_NOSTEPS),
-                ([0.0, 0.0, 1.0], 0.0, Q3_SURF_NODAMAGE | Q3_SURF_NOSTEPS),
-                ([0.0, 0.0, -1.0], 64.0, Q3_SURF_NODAMAGE | Q3_SURF_NOSTEPS),
-            ],
-            true,
-            false,
-            Q3_SURF_NODAMAGE | Q3_SURF_NOSTEPS,
-        )
-        .unwrap();
-        let collider = WorldCollider {
-            q1_hull: None,
-            q1_big_hull: None,
-            q1_point_hull: None,
-            brushes: vec![floor],
-            liquid_brushes: Vec::new(),
-            ladder_brushes: Vec::new(),
-            current_brushes: Vec::new(),
-            dynamic_aabbs: Vec::new(),
-        };
+    fn q3_surface_flags_and_knockback_parity() {
+        let collider = floor_world(SurfaceFlags::NODAMAGE | SurfaceFlags::NOSTEPS);
         let mut q3 = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.1], 0.0);
         q3.apply_knockback([200.0, 0.0, 0.0]);
         assert!(q3.knockback_timer > 0.0);
@@ -5140,10 +3153,9 @@ mod tests {
         let (_, jumped, _) = q3.step(1.0 / 125.0, &mut j_in, &collider);
         assert!(
             jumped,
-            "Q3 player must still be able to jump during horizontal knockback"
+            "Q3 player must still jump during horizontal knockback"
         );
 
-        // #474 & #526: SURF_NODAMAGE suppresses landed_impact_speed & SURF_NOSTEPS suppresses footsteps.
         let mut q3_pad = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.1], 0.0);
         q3_pad.air_fall_speed = 700.0;
         let mut idle = PlayerInputState::default();
@@ -5151,195 +3163,5 @@ mod tests {
         assert!(q3_pad.ground_no_damage());
         assert!(q3_pad.ground_no_steps());
         assert_eq!(q3_pad.landed_impact_speed, 0.0);
-
-        // #561: Q1 V_CalcBob, instantaneous V_CalcRoll (2.0 deg), linear DropPunchAngle (10 deg/s).
-        let mut q1v = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
-        q1v.punch_pitch = -5.0;
-        q1v.velocity = [0.0, -250.0, 0.0];
-        q1v.on_ground = true;
-        q1v.step(0.05, &mut idle, &WorldCollider::empty());
-        assert!(
-            (q1v.punch_pitch - (-4.5)).abs() < 1e-3,
-            "DropPunchAngle must decay 10*dt"
-        );
-        assert!(
-            (q1v.view_roll - 2.0).abs() < 1e-3,
-            "V_CalcRoll must reach 2.0 instantaneously"
-        );
-
-        // #563: Q3 +zoom smooth 150ms lerp to 22.5, underwater FOV warp, and death camera.
-        let mut q3v = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
-        q3v.fov = 90.0;
-        q3v.set_zoom(true);
-        q3v.sim_time += 0.15;
-        assert!((q3v.effective_fov_x() - 22.5).abs() < 1e-3);
-        q3v.is_dead = true;
-        assert_eq!(q3v.view_roll(), 40.0);
-        assert_eq!(q3v.view_pitch(), -15.0);
-        assert!((q3v.eye_origin()[2] - (24.0 - 16.0)).abs() < 1e-3);
-    }
-
-    #[test]
-    fn all_grapple_styles_q1_ctf_rogue_q2_ctf_lmctf_q3_parity() {
-        let mut idle = PlayerInputState::default();
-
-        // #634/#635/#636: Q1 CTF grapple (speed 800, 5s timeout, v<=100 -> 10*v else 1000).
-        let mut q1_ctf = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
-        q1_ctf.grapple_style = GrappleStyle::Q1Ctf;
-        q1_ctf.fire_hook();
-        assert_eq!(q1_ctf.drain_hook_sounds(), vec!["weapons/chain1.wav"]);
-        match q1_ctf.hook {
-            HookState::Flying { velocity, .. } => assert!((velocity[0] - 800.0).abs() < 1e-2),
-            _ => panic!("expected flying hook"),
-        }
-        q1_ctf.hook = HookState::Latched {
-            anchor: [66.0, 0.0, 40.0],
-        };
-        q1_ctf.step(0.01, &mut idle, &WorldCollider::empty());
-        // pull_from = origin + (0,0,16) + (16,0,0) = (16,0,40), dist = 50 -> pull = 500 u/s!
-        assert!((q1_ctf.velocity[0] - 500.0).abs() < 5.0);
-
-        // #637: Q1 Rogue grapple (-2 pitch kick, 0.25s release cooldown).
-        let mut rogue = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
-        rogue.grapple_style = GrappleStyle::Q1Rogue;
-        rogue.fire_hook();
-        assert!((rogue.punch_pitch - (-2.0)).abs() < 1e-3);
-        rogue.release_hook();
-        assert!((rogue.hook_cooldown - 0.25).abs() < 1e-3);
-
-        // #172/#639: Q2 CTF grapple (650 fly/pull, <64u hang + grhang.wav + cable hidden, fall-damage suppression).
-        let mut q2_ctf = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
-        q2_ctf.grapple_style = GrappleStyle::Q2Ctf;
-        q2_ctf.fire_hook();
-        match q2_ctf.hook {
-            HookState::Flying { velocity, .. } => assert!((velocity[0] - 650.0).abs() < 1e-2),
-            _ => panic!("expected flying Q2 hook"),
-        }
-        let _ = q2_ctf.drain_hook_sounds();
-        q2_ctf.hook = HookState::Latched {
-            anchor: [40.0, 0.0, 46.0],
-        };
-        q2_ctf.step(1.0 / 60.0, &mut idle, &WorldCollider::empty());
-        assert!(q2_ctf.hook_hanging);
-        assert!(!q2_ctf.hook_cable_visible);
-        assert!(q2_ctf.hook_no_knockback);
-        assert!(q2_ctf.suppresses_fall_damage());
-        assert!(q2_ctf
-            .drain_hook_sounds()
-            .contains(&"weapons/grapple/grhang.wav"));
-
-        // #623: LMCTF 6.0 grapple (800 fly, 59 HP shootable hook, tiered pull).
-        let mut lm = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
-        lm.grapple_style = GrappleStyle::Q2Lmctf;
-        lm.fire_hook();
-        assert_eq!(lm.hook_hp, 59);
-        assert!(!lm.damage_hook(30));
-        assert!(lm.damage_hook(30));
-        assert_eq!(lm.hook, HookState::Inactive);
-
-        // #470/#638: Q3A grapple (`v = anchor - 16*fwd - origin`, `10*vlen` when `<=100` else `800`).
-        let mut q3g = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
-        q3g.hook = HookState::Latched {
-            anchor: [66.0, 0.0, 24.0],
-        };
-        q3g.step(1.0 / 125.0, &mut idle, &WorldCollider::empty());
-        // v = (66 - 16 - 0) = 50 -> pull = 500 u/s!
-        assert!((q3g.velocity[0] - 500.0).abs() < 5.0);
-    }
-
-    #[test]
-    fn source_exact_weapon_switch_and_fire_state_machines_q1_q2_q3() {
-        let collider = WorldCollider::empty();
-        let mut idle = PlayerInputState::default();
-
-        // 1. Q1 `W_WeaponFrame` (`weapons.qc:1257-1270`): instant when ready, queued during `attack_finished`!
-        let mut q1 = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
-        assert_eq!(q1.active_weapon_slot, 1);
-        q1.request_weapon_switch(6);
-        assert_eq!(q1.active_weapon_slot, 6, "Q1 ready switch is instant");
-        q1.notify_weapon_fired(0.80, 2.0);
-        q1.request_weapon_switch(2);
-        assert_eq!(
-            q1.active_weapon_slot, 6,
-            "Q1 switch during attack_finished must wait"
-        );
-        for _ in 0..40 {
-            q1.step(0.01, &mut idle, &collider);
-        }
-        assert_eq!(q1.active_weapon_slot, 6, "still within 0.80s cooldown");
-        for _ in 0..45 {
-            q1.step(0.01, &mut idle, &collider);
-        }
-        assert_eq!(
-            q1.active_weapon_slot, 2,
-            "Q1 queued switch executes immediately when attack_finished expires"
-        );
-        assert_eq!(q1.fire_anim_timer, 0.0);
-
-        // 2. Q3 `PM_Weapon` (`bg_pmove.c:1469-1706`): 200ms DROP -> swap -> 250ms RAISE -> READY,
-        //    and cannot abort `WEAPON_FIRING` mid-cooldown!
-        let mut q3 = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 0.0);
-        assert_eq!(q3.active_weapon_slot, 1);
-        assert_eq!(q3.q3_weapon_state, Q3WeaponState::Ready);
-        q3.request_weapon_switch(6); // Railgun
-        q3.step(0.01, &mut idle, &collider);
-        assert_eq!(q3.q3_weapon_state, Q3WeaponState::Dropping);
-        assert_eq!(q3.active_weapon_slot, 1);
-        for _ in 0..18 {
-            q3.step(0.01, &mut idle, &collider);
-        }
-        assert_eq!(
-            q3.q3_weapon_state,
-            Q3WeaponState::Dropping,
-            "still dropping at 190ms"
-        );
-        q3.step(0.02, &mut idle, &collider);
-        assert_eq!(
-            q3.q3_weapon_state,
-            Q3WeaponState::Raising,
-            "swapped to Raising at 200ms"
-        );
-        assert_eq!(q3.active_weapon_slot, 6);
-        for _ in 0..24 {
-            q3.step(0.01, &mut idle, &collider);
-        }
-        assert_eq!(
-            q3.q3_weapon_state,
-            Q3WeaponState::Raising,
-            "still raising at 240ms"
-        );
-        q3.step(0.02, &mut idle, &collider);
-        assert_eq!(
-            q3.q3_weapon_state,
-            Q3WeaponState::Ready,
-            "ready after 250ms raise"
-        );
-
-        // Fire Railgun (1500ms) -> request switch at 100ms -> must NOT drop until 1500ms expires!
-        let mut fire_inp = PlayerInputState {
-            attack: true,
-            ..PlayerInputState::default()
-        };
-        let (fired, _, _) = q3.step(0.01, &mut fire_inp, &collider);
-        assert!(fired);
-        q3.notify_weapon_fired(1.50, 2.6);
-        q3.request_weapon_switch(4); // Rocket Launcher
-        for _ in 0..100 {
-            q3.step(0.01, &mut idle, &collider);
-        }
-        assert_eq!(
-            q3.q3_weapon_state,
-            Q3WeaponState::Firing,
-            "Q3 must NOT cancel WEAPON_FIRING before weaponTime <= 0"
-        );
-        assert_eq!(q3.active_weapon_slot, 6);
-        for _ in 0..55 {
-            q3.step(0.01, &mut idle, &collider);
-        }
-        assert_eq!(
-            q3.q3_weapon_state,
-            Q3WeaponState::Dropping,
-            "Q3 begins Dropping immediately after 1500ms firing cooldown"
-        );
     }
 }

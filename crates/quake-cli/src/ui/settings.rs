@@ -17,7 +17,6 @@ pub struct KeyBindingEntry {
 }
 
 /// Complete persistent settings mirroring EVERY option screen in TypeScript Quake Anthology.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct AllSettings {
     // Accessibility & UI Appearance (`SeatUiPreferences`)
