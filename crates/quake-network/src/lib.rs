@@ -325,3 +325,4 @@ pub mod q3_browser_view;
 pub mod q3_host;
 pub mod recorded_source;
 pub mod services_admin;
+pub mod unified_snapshot_codec;

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: pub mod q3_client; in crates/quake-network/src/lib.rs
 //! Q3 client connection storage.
 //! Port of `src/network/q3/client.ts` (`Q3CommandHistory`,
 //! `Q3ClientConnection` state), `src/network/q3/game-state.ts`

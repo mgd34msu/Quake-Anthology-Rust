@@ -592,8 +592,8 @@ impl<'a> MessageReader<'a> {
         }
         self.count = (self.position >> 3) + 1;
         if bits < 0 {
-            let sign_width = (width - low) as u64;
-            if value & (1u64 << (sign_width - 1)) != 0 {
+            let sign_width = width as u64;
+            if sign_width > 0 && (value & (1u64 << (sign_width - 1))) != 0 {
                 value |= !((1u64 << sign_width) - 1);
             }
         }

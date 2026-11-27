@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_pro_codec;` to crates/quake-network/src/lib.rs (orchestrator step).
 //! Q2Pro wire codec.
 //! Port of `src/network/q2/codecs/q2pro.ts` (`createQ2ProContext`):
 //! server-data with revision/flags, entity deltas via
@@ -13,8 +12,6 @@
 use crate::coord::{MessageReader, SizeBuf};
 use crate::q2_constants::SVC_SERVERDATA as Q2_SVC_SERVERDATA;
 use crate::q2_constants::{PROTOCOL_VERSION_Q2PRO, PROTOCOL_VERSION_Q2PRO_CURRENT};
-#[allow(unused_imports)]
-use crate::q2_vanilla::Q2_MAX_STATS;
 use crate::q2_vanilla::{Q2PlayerState, Q2_SVC_FRAME, Q2_SVC_PLAYERINFO};
 use crate::q2pro_entity::{write_q2pro_entity, EntityState};
 use crate::q2pro_scalars::{

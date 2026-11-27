@@ -12,7 +12,7 @@
 
 use crate::coord::{MessageReader, SizeBuf};
 use crate::endpoint::NetworkAddress;
-use crate::zpacket::try_wrap_z_packet;
+use crate::zpacket::try_wrap_z_packet_for;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q2ChannelProtocolKind {
@@ -389,18 +389,13 @@ impl Q2Channel {
         let mut send_reliable = self.incoming_ack > self.last_reliable
             && self.incoming_reliable_ack != self.reliable_bit;
         if self.reliable.is_empty() && !self.queued.is_empty() {
+            // Per-protocol `zpacket_cmd` (q2proto `q2proto_maybe_zpacket_end`).
             let compressed = if self.options.side == ChannelSide::Server && self.options.compress {
-                try_wrap_z_packet(&self.queued, self.capacity)
+                try_wrap_z_packet_for(self.options.protocol.kind, &self.queued, self.capacity)
             } else {
                 None
             };
-            if let Some(mut wrapped) = compressed {
-                if matches!(
-                    self.options.protocol.kind,
-                    Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic
-                ) {
-                    wrapped[0] = 34;
-                }
+            if let Some(wrapped) = compressed {
                 self.reliable = wrapped;
             } else {
                 self.reliable = self.queued.clone();
@@ -649,5 +644,107 @@ impl Q2Channel {
         }
         let packet = self.transmit(unreliable, now_milliseconds)?;
         Ok(emit(to, &packet))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::q2_server_messages::{Q2ServerEvent, Q2ServerMessageOptions, Q2ServerMessageReader};
+    use crate::zpacket::{SVC_Q2REPRO_ZPACKET, SVC_R1Q2_ZPACKET};
+
+    fn compressible_print_message() -> Vec<u8> {
+        // svc_print (10), PRINT_HIGH (2), repetitive nul-terminated string.
+        let mut msg = vec![10u8, 2];
+        msg.extend(std::iter::repeat_n(b'z', 180));
+        msg.push(0);
+        msg
+    }
+
+    #[test]
+    fn server_channel_compress_uses_protocol_zpacket_cmd_and_roundtrips() {
+        let msg = compressible_print_message();
+        let expected_text: String = std::iter::repeat_n('z', 180).collect();
+
+        let cases = [
+            (
+                Q2ChannelProtocol {
+                    kind: Q2ChannelProtocolKind::Classic,
+                    version: 34,
+                },
+                None,
+            ),
+            (
+                Q2ChannelProtocol {
+                    kind: Q2ChannelProtocolKind::R1q2,
+                    version: 35,
+                },
+                Some(SVC_R1Q2_ZPACKET),
+            ),
+            (
+                Q2ChannelProtocol {
+                    kind: Q2ChannelProtocolKind::Q2pro,
+                    version: 36,
+                },
+                Some(SVC_R1Q2_ZPACKET),
+            ),
+            (
+                Q2ChannelProtocol {
+                    kind: Q2ChannelProtocolKind::Rerelease,
+                    version: 1038,
+                },
+                Some(SVC_Q2REPRO_ZPACKET),
+            ),
+            (
+                Q2ChannelProtocol {
+                    kind: Q2ChannelProtocolKind::PrivateClassic,
+                    version: 4038,
+                },
+                Some(SVC_Q2REPRO_ZPACKET),
+            ),
+        ];
+
+        for (protocol, expected_zcmd) in cases {
+            let mut srv_opts =
+                Q2ChannelOptions::new(ChannelSide::Server, protocol, ChannelKind::Old, 0);
+            srv_opts.compress = true;
+            let mut server = Q2Channel::new(srv_opts).unwrap();
+
+            let cli_opts =
+                Q2ChannelOptions::new(ChannelSide::Client, protocol, ChannelKind::Old, 4242);
+            let mut client = Q2Channel::new(cli_opts).unwrap();
+
+            server.queue_reliable(&msg).unwrap();
+            let datagram = server.transmit(&[], 100).unwrap();
+            let delivered = match client.receive(&datagram, 100) {
+                Q2ChannelReceive::Message { bytes, .. } => bytes,
+                other => panic!("expected message for {protocol:?}, got {other:?}"),
+            };
+
+            match expected_zcmd {
+                Some(cmd) => assert_eq!(
+                    delivered[0], cmd,
+                    "protocol {protocol:?} must emit zpacket opcode {cmd}"
+                ),
+                None => assert_eq!(
+                    delivered, msg,
+                    "protocol {protocol:?} must not emit zpacket"
+                ),
+            }
+
+            let mut reader = Q2ServerMessageReader::new(
+                protocol,
+                Q2ServerMessageOptions::new(2080, 256).unwrap(),
+            );
+            let records = reader.read(&delivered).unwrap();
+            assert_eq!(records.len(), 1);
+            match &records[0].event {
+                Q2ServerEvent::Print { level, text } => {
+                    assert_eq!(*level, 2);
+                    assert_eq!(text, &expected_text);
+                }
+                other => panic!("expected Print event for {protocol:?}, got {other:?}"),
+            }
+        }
     }
 }

@@ -614,7 +614,6 @@ pub enum DiscoveryRequestResult {
 #[derive(Clone, Debug)]
 struct PendingQuery {
     handle: DiscoveryRequestHandle,
-    #[allow(dead_code)]
     challenge: String,
     address: NetworkAddress,
     request_kind: DiscoveryRequestKind,
@@ -625,8 +624,6 @@ struct PendingQuery {
 
 #[derive(Clone, Debug)]
 struct PendingBroadcast {
-    #[allow(dead_code)]
-    challenge: String,
     sent_at: i64,
 }
 
@@ -1204,13 +1201,8 @@ impl ServerBrowser {
     ) -> usize {
         self.sequence += 1;
         let challenge = self.sequence.to_string();
-        self.broadcasts.insert(
-            challenge.clone(),
-            PendingBroadcast {
-                challenge: challenge.clone(),
-                sent_at: now,
-            },
-        );
+        self.broadcasts
+            .insert(challenge.clone(), PendingBroadcast { sent_at: now });
         let mut sent = 0;
         for address in addresses {
             if transport.send(address, &wire.query(DiscoveryRequestKind::Info, &challenge)) {

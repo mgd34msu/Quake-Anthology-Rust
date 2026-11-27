@@ -164,7 +164,7 @@ enum PlayerField {
     Origin(Axis),
     Velocity(Axis),
     Viewangles(Axis),
-    DeltaAngles(Axis, #[allow(dead_code)] i32),
+    DeltaAngles(Axis),
     GrapplePoint(Axis),
     Events(usize),
     EventParms(usize),
@@ -566,7 +566,7 @@ const PLAYER_FIELDS: &[FieldSpec<PlayerField>] = &[
         bits: 16,
     },
     FieldSpec {
-        field: PlayerField::DeltaAngles(Y, 16),
+        field: PlayerField::DeltaAngles(Y),
         name: "delta_angles[1]",
         bits: 16,
     },
@@ -611,12 +611,12 @@ const PLAYER_FIELDS: &[FieldSpec<PlayerField>] = &[
         bits: 8,
     },
     FieldSpec {
-        field: PlayerField::DeltaAngles(X, 16),
+        field: PlayerField::DeltaAngles(X),
         name: "delta_angles[0]",
         bits: 16,
     },
     FieldSpec {
-        field: PlayerField::DeltaAngles(Z, 16),
+        field: PlayerField::DeltaAngles(Z),
         name: "delta_angles[2]",
         bits: 16,
     },
@@ -794,7 +794,7 @@ fn player_float_value(field: PlayerField, state: &PlayerState) -> f32 {
         PlayerField::Origin(axis) => axis_get(state.origin, axis),
         PlayerField::Velocity(axis) => axis_get(state.velocity, axis),
         PlayerField::Viewangles(axis) => axis_get(state.viewangles, axis),
-        PlayerField::DeltaAngles(axis, _) => axis_get(state.delta_angles, axis),
+        PlayerField::DeltaAngles(axis) => axis_get(state.delta_angles, axis),
         PlayerField::GrapplePoint(axis) => axis_get(state.grapple_point, axis),
         _ => unreachable!("not a float field"),
     }
@@ -918,7 +918,7 @@ fn player_raw(field: PlayerField, state: &PlayerState) -> i64 {
         PlayerField::ExternalEvent => state.external_event as i64,
         PlayerField::Gravity => state.gravity as i64,
         PlayerField::Speed => state.speed as i64,
-        PlayerField::DeltaAngles(axis, _) => axis_get(state.delta_angles, axis).to_bits() as i64,
+        PlayerField::DeltaAngles(axis) => axis_get(state.delta_angles, axis).to_bits() as i64,
         PlayerField::ExternalEventParm => state.external_event_parm as i64,
         PlayerField::Viewheight => state.viewheight as i64,
         PlayerField::DamageEvent => state.damage_event as i64,
@@ -959,7 +959,7 @@ fn player_set(field: PlayerField, state: &mut PlayerState, value: f64) {
         PlayerField::ExternalEvent => state.external_event = value as i32,
         PlayerField::Gravity => state.gravity = value as i32,
         PlayerField::Speed => state.speed = value as i32,
-        PlayerField::DeltaAngles(axis, _) => {
+        PlayerField::DeltaAngles(axis) => {
             state.delta_angles = axis_set(state.delta_angles, axis, value as f32)
         }
         PlayerField::ExternalEventParm => state.external_event_parm = value as i32,

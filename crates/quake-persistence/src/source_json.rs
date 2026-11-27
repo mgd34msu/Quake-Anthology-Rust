@@ -106,9 +106,9 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn whitespace(&mut self) {
         while self.offset < self.text.len() {
-            let code = self.text[self.offset..].chars().next().unwrap() as u32;
-            if is_whitespace(code) {
-                self.offset += 1;
+            let ch = self.text[self.offset..].chars().next().unwrap();
+            if is_whitespace(ch as u32) {
+                self.offset += ch.len_utf8();
             } else {
                 break;
             }
@@ -128,13 +128,15 @@ impl<'a> Parser<'a> {
             if self.offset >= self.text.len() {
                 break;
             }
-            let code = self.text[self.offset..].chars().next().unwrap() as u32;
-            self.offset += 1;
-            if code == 92 {
-                self.offset += 1;
+            let ch = self.text[self.offset..].chars().next().unwrap();
+            self.offset += ch.len_utf8();
+            if ch == '\\' {
+                if let Some(escaped) = self.text[self.offset..].chars().next() {
+                    self.offset += escaped.len_utf8();
+                }
                 continue;
             }
-            if code == 34 {
+            if ch == '"' {
                 break;
             }
         }
@@ -213,9 +215,8 @@ impl<'a> Parser<'a> {
         }
         // Number anchored at the current offset.
         let mut end = self.offset;
-        while end < self.text.len()
-            && "-+0123456789.eEInfinityNa".contains(self.text[end..end + 1].chars().next().unwrap())
-        {
+        let bytes = self.text.as_bytes();
+        while end < bytes.len() && b"-+0123456789.eEInfinityNa".contains(&bytes[end]) {
             end += 1;
         }
         let text = &self.text[self.offset..end];
