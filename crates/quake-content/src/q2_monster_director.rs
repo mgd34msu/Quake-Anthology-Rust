@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_monster_director;` to lib.rs (orchestrator step).
 //! Q2 live monster director: per-frame stepping of registered monsters over
 //! `Q2Foundation` (`src/content/q2/foundation/monsters/index.ts` `Q2Monsters`,
 //! `src/content/q2/foundation/monsters/perception.ts` `MonsterPerception` and
@@ -121,6 +120,12 @@ pub trait Q2MonsterHost {
     fn view_height(&self, actor: u32) -> f64;
     fn notarget(&self, actor: u32) -> bool;
     fn light_level(&self, actor: u32) -> Option<f64>;
+    /// Rerelease cloak alpha (`entity.cloakAlpha`): `None` = uncloaked,
+    /// `Some(0.0)` = fully cloaked, `Some(a)` = partially cloaked (`0.0..=1.0`).
+    fn cloak_alpha(&self, actor: u32) -> Option<f64> {
+        let _ = actor;
+        None
+    }
     fn trace_visible(
         &self,
         from: [f64; 3],
@@ -4312,17 +4317,22 @@ impl Q2MonsterDirector {
                         Vec::new()
                     }
                     "guncmdr_fire_chain" => {
-                        // Host trace outcome `canAdvance` stays host-bound;
-                        // placeholder true matches the attack tail
-                        // assumption.
+                        let can_advance = self.can_advance_step(actor, host);
                         crate::q2_rerelease_guncmdr::execute_guncmdr_fire_chain(
-                            self, actor, host, true,
+                            self,
+                            actor,
+                            host,
+                            can_advance,
                         );
                         Vec::new()
                     }
                     "guncmdr_refire_chain" => {
+                        let can_advance = self.can_advance_step(actor, host);
                         crate::q2_rerelease_guncmdr::execute_guncmdr_refire_chain(
-                            self, actor, host, true,
+                            self,
+                            actor,
+                            host,
+                            can_advance,
                         );
                         Vec::new()
                     }
@@ -4359,8 +4369,28 @@ impl Q2MonsterDirector {
                         }
                     }
                     "GunnerCmdrGrenade" => {
+                        let predicted_null = self
+                            .monsters
+                            .get(&actor)
+                            .and_then(|m| {
+                                let mortar = m.current_move.name == "guncmdr_move_attack_mortar";
+                                m.enemy.map(|e| {
+                                    self.calculate_pitch_to_fire(
+                                        actor,
+                                        host.origin(e),
+                                        600.0,
+                                        mortar,
+                                        host,
+                                    )
+                                    .is_none()
+                                })
+                            })
+                            .unwrap_or(true);
                         match crate::q2_rerelease_guncmdr::execute_guncmdr_grenade(
-                            self, actor, host, false,
+                            self,
+                            actor,
+                            host,
+                            predicted_null,
                         ) {
                             Some(plan) => {
                                 let start = host.origin(actor);
@@ -7164,7 +7194,23 @@ impl Q2MonsterDirector {
         // pitch-solve gates (`calculatePitchToFire`) stay host-side;
         // both are assumed solvable, as the placeholder arm did.
         if rerelease && classname == "monster_guncmdr" {
-            crate::q2_rerelease_guncmdr::execute_guncmdr_attack(self, actor, host, true, true);
+            let (can_mortar, can_front) = self
+                .monsters
+                .get(&actor)
+                .and_then(|m| m.enemy)
+                .map(|e| {
+                    let target = host.origin(e);
+                    (
+                        self.calculate_pitch_to_fire(actor, target, 600.0, true, host)
+                            .is_some(),
+                        self.calculate_pitch_to_fire(actor, target, 600.0, false, host)
+                            .is_some(),
+                    )
+                })
+                .unwrap_or((false, false));
+            crate::q2_rerelease_guncmdr::execute_guncmdr_attack(
+                self, actor, host, can_mortar, can_front,
+            );
             return;
         }
         // Gladb `attack` (`missionpacks/monsters/gladb.ts`, classic):
@@ -8265,11 +8311,12 @@ impl Q2MonsterDirector {
     /// sibling at `q2_missionpack_live_ai:5190` (`exec_visible` from the
     /// child's origin, not the parent's).
     pub fn widow_coop_target(&self, child: u32, host: &mut dyn Q2MonsterHost) -> Option<u32> {
-        let candidates: Vec<u32> = host
-            .players()
-            .into_iter()
-            .filter(|p| host.is_live(*p) && host.is_player(*p) && self.is_visible(child, *p, host))
-            .collect();
+        let mut candidates = Vec::new();
+        for p in host.players() {
+            if host.is_live(p) && host.is_player(p) && self.is_visible(child, p, host) {
+                candidates.push(p);
+            }
+        }
         if candidates.is_empty() {
             return None;
         }
@@ -9399,8 +9446,27 @@ impl Q2MonsterDirector {
             self.monsters.get_mut(&actor).unwrap().attack_state = state;
             return state;
         }
-        let eye_enemy = [from[0], from[1], from[2]]; // simplified eye
-        let _ = host.trace_visible(from, eye_enemy, actor, monster_solid_mask(rerelease));
+        // Per `quake-2/game/g_ai.c:613-626` (`M_CheckAttack`) and Rerelease
+        // `M_CheckAttack_Base`: trace from actor eye to enemy eye with
+        // `monster_shot_mask(rerelease)` and require a clear hit on `e`.
+        if host.health(e) > 0.0 {
+            if rerelease && host.cloak_alpha(e).is_some_and(|alpha| alpha <= 0.0) {
+                self.monsters.get_mut(&actor).unwrap().attack_state = AttackState::Straight;
+                return AttackState::Straight;
+            }
+            let spot1 = from;
+            let spot2 = enemy_eye(host, e);
+            let tr = host.trace_visible(
+                spot1,
+                spot2,
+                actor,
+                crate::q2_monster_ai::attack_trace_mask(rerelease),
+            );
+            if tr.hit_actor != Some(e) {
+                self.monsters.get_mut(&actor).unwrap().attack_state = AttackState::Straight;
+                return AttackState::Straight;
+            }
+        }
         // Range / state decisions use the exact chance tables.
         let reach = melee_reach(rerelease);
         let melee_time = m.melee_time;
@@ -9424,7 +9490,12 @@ impl Q2MonsterDirector {
         if rerelease && m.attack_state == AttackState::Melee && host.now() > 0.0 {
             // missile transition handled below
         }
-        if !m.ranged_allowed() {
+        let def_has_ranged = self
+            .definitions
+            .get(&m.classname)
+            .map(|d| d.has_ranged)
+            .unwrap_or(false);
+        if !m.ranged_allowed(rerelease, def_has_ranged) {
             self.monsters.get_mut(&actor).unwrap().attack_state = AttackState::Straight;
             return AttackState::Straight;
         }
@@ -9463,15 +9534,113 @@ impl Q2MonsterDirector {
         AttackState::Straight
     }
 
-    fn is_visible(&self, actor: u32, target: u32, host: &dyn Q2MonsterHost) -> bool {
-        let from = host.origin(actor);
-        let to = host.origin(target);
-        let mask = 1 | 8 | 16;
-        let tr = host.trace_visible(from, to, actor, mask);
-        tr.fraction >= 1.0 || tr.hit_actor == Some(target)
+    /// Forward step probe (`canAdvance` in `m_guncmdr.cpp`): checks a 32u horizontal
+    /// trace along `body_yaw` and downward ground support within an 18u step.
+    pub fn can_advance_step(&self, actor: u32, host: &dyn Q2MonsterHost) -> bool {
+        let origin = host.origin(actor);
+        let rad = host.body_yaw(actor).to_radians();
+        let ahead = [
+            origin[0] + rad.cos() * 32.0,
+            origin[1] + rad.sin() * 32.0,
+            origin[2],
+        ];
+        let mask = monster_solid_mask(self.edition_rerelease);
+        let fwd = host.trace_visible(
+            [origin[0], origin[1], origin[2] + 18.0],
+            [ahead[0], ahead[1], ahead[2] + 18.0],
+            actor,
+            mask,
+        );
+        if fwd.fraction < 1.0 || fwd.hit_world {
+            return false;
+        }
+        let down = host.trace_ground(
+            [ahead[0], ahead[1], ahead[2] + 18.0],
+            [ahead[0], ahead[1], ahead[2] - 24.0],
+            actor,
+            mask,
+        );
+        !down.start_solid && !down.all_solid && down.fraction < 1.0 && down.normal_z >= 0.7
     }
 
-    fn in_front(&self, actor: u32, target: u32, host: &dyn Q2MonsterHost) -> bool {
+    /// Ballistic pitch solver (`M_CalculatePitchToFire` in `m_guncmdr.cpp`):
+    /// checks quadratic reachability under Q2 gravity (`800.0`) and traces the
+    /// arc midpoint for ceiling/wall obstruction.
+    pub fn calculate_pitch_to_fire(
+        &self,
+        actor: u32,
+        target: [f64; 3],
+        speed: f64,
+        mortar: bool,
+        host: &dyn Q2MonsterHost,
+    ) -> Option<f64> {
+        let origin = host.origin(actor);
+        let start = [origin[0], origin[1], origin[2] + host.view_height(actor)];
+        let dx = target[0] - start[0];
+        let dy = target[1] - start[1];
+        let dz = target[2] - start[2];
+        let horiz = (dx * dx + dy * dy).sqrt();
+        if horiz < 1.0 || speed <= 0.0 {
+            return None;
+        }
+        let g = 800.0_f64;
+        let v2 = speed * speed;
+        let v4 = v2 * v2;
+        let disc = v4 - g * (g * horiz * horiz + 2.0 * dz * v2);
+        if disc < 0.0 {
+            return None;
+        }
+        let root = disc.sqrt();
+        let num = if mortar { v2 + root } else { v2 - root };
+        let pitch_rad = num.atan2(g * horiz);
+        let cos_p = pitch_rad.cos();
+        if cos_p.abs() < 1e-6 {
+            return None;
+        }
+        let t_half = horiz / (2.0 * speed * cos_p);
+        let mid_z = start[2] + speed * pitch_rad.sin() * t_half - 0.5 * g * t_half * t_half;
+        let mid = [start[0] + dx * 0.5, start[1] + dy * 0.5, mid_z];
+        let mask = crate::q2_monster_ai::attack_trace_mask(self.edition_rerelease);
+        let leg1 = host.trace_visible(start, mid, actor, mask);
+        if leg1.fraction < 1.0 && leg1.hit_world {
+            return None;
+        }
+        let leg2 = host.trace_visible(mid, target, actor, mask);
+        if leg2.fraction < 1.0 && leg2.hit_world {
+            return None;
+        }
+        Some(pitch_rad.to_degrees())
+    }
+
+    pub fn is_visible(&self, actor: u32, target: u32, host: &mut dyn Q2MonsterHost) -> bool {
+        let mut from = host.origin(actor);
+        from[2] += host.view_height(actor);
+        let mut to = host.origin(target);
+        to[2] += host.view_height(target);
+        let mask = 1 | 8 | 16; // MASK_OPAQUE
+        let tr = host.trace_visible(from, to, actor, mask);
+        let clear = if self.edition_rerelease || self.source_combat_rules == CombatRules::Rogue {
+            tr.fraction >= 1.0 || tr.hit_actor == Some(target)
+        } else {
+            tr.fraction >= 1.0
+        };
+        if !clear {
+            return false;
+        }
+        if self.edition_rerelease {
+            if let Some(alpha) = host.cloak_alpha(target) {
+                if alpha <= 0.0 {
+                    return false;
+                }
+                if alpha < 1.0 {
+                    return host.random() <= alpha;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn in_front(&self, actor: u32, target: u32, host: &dyn Q2MonsterHost) -> bool {
         // `inFront` (`ai.ts`): thirdEye always sees (rerelease); classic
         // 0.3, rerelease -0.3, spawning non-targeted 0.15.
         let third_eye = self
@@ -9487,11 +9656,7 @@ impl Q2MonsterDirector {
         if let Some(threshold) =
             crate::q2_monster_ai::in_front_threshold(self.edition_rerelease, third_eye, spawning)
         {
-            let yaw = self
-                .monsters
-                .get(&actor)
-                .map(|m| m.ideal_yaw)
-                .unwrap_or(0.0);
+            let yaw = host.body_yaw(actor);
             let rad = yaw.to_radians();
             let forward = [rad.cos(), rad.sin(), 0.0];
             let delta = sub(host.origin(target), host.origin(actor));
@@ -9505,20 +9670,23 @@ impl Q2MonsterDirector {
         }
     }
 
-    fn target_distance(&self, actor: u32, host: &dyn Q2MonsterHost) -> f64 {
+    pub fn target_distance(&self, actor: u32, host: &dyn Q2MonsterHost) -> f64 {
         let a = host.origin(actor);
         if let Some(m) = self.monsters.get(&actor) {
             if let Some(e) = m.enemy {
                 let b = host.origin(e);
                 if self.edition_rerelease {
-                    // Axis-separated box distance.
+                    // Exact per-axis AABB-to-AABB separation (`range_to` in Rerelease g_ai.cpp).
                     let (amin, amax) = (m.bounds_min, m.bounds_max);
                     let (bmin, bmax) = host.bounds(e);
-                    let ax =
-                        |a0: f64, a1: f64, b0: f64, b1: f64| (b0 + b1 - a0 - a1).abs().max(0.0);
-                    let dx = ax(a[0], amin[0], b[0], bmin[0]).max(ax(a[0], amax[0], b[0], bmax[0]));
-                    let dy = ax(a[1], amin[1], b[1], bmin[1]).max(ax(a[1], amax[1], b[1], bmax[1]));
-                    let dz = ax(a[2], amin[2], b[2], bmin[2]).max(ax(a[2], amax[2], b[2], bmax[2]));
+                    let axis = |a0: f64, alo: f64, ahi: f64, b0: f64, blo: f64, bhi: f64| {
+                        0.0_f64
+                            .max((b0 + blo) - (a0 + ahi))
+                            .max((a0 + alo) - (b0 + bhi))
+                    };
+                    let dx = axis(a[0], amin[0], amax[0], b[0], bmin[0], bmax[0]);
+                    let dy = axis(a[1], amin[1], amax[1], b[1], bmin[1], bmax[1]);
+                    let dz = axis(a[2], amin[2], amax[2], b[2], bmin[2], bmax[2]);
                     return (dx * dx + dy * dy + dz * dz).sqrt();
                 }
                 return dist(a, b);
@@ -9529,13 +9697,16 @@ impl Q2MonsterDirector {
 }
 
 impl MonsterLive {
-    fn ranged_allowed(&self) -> bool {
-        // Soldier/infantry ranged; tank/modern species have has_ranged via definition.
-        // This subset keeps infantry/soldier/boss ranged; pure melee kinds deny.
-        !matches!(
-            self.kind.as_str(),
-            "berserk" | "brain" | "flipper" | "parasite" | "mutant"
-        )
+    pub fn ranged_allowed(&self, rerelease: bool, def_has_ranged: bool) -> bool {
+        // Parasite (proboscis) and mutant (leap) execute ranged/jump attacks;
+        // Xatrix & Rerelease brain execute tongue/laser ranged attacks.
+        // Pure melee species (berserk, flipper, classic BaseQ2 brain) deny.
+        match self.kind.as_str() {
+            "berserk" | "flipper" => false,
+            "parasite" | "mutant" => true,
+            "brain" => rerelease || def_has_ranged || self.classname.contains("xatrix"),
+            _ => true,
+        }
     }
 
     /// Whether this kind is a `boss-common` family species that uses

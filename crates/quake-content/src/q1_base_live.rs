@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// NEEDS-LIB-REGISTRATION: add `pub mod q1_base_live;` to lib.rs (orchestrator step).
 //! Q1 base live layer: `src/content/q1/base/map-entities.ts`,
 //! `creatures.ts`/`monsters.ts`/`monster-actions.ts` (`Q1Creatures` +
 //! `registerMonsterCallbacks`), `projectiles.ts` and the `provider.ts`

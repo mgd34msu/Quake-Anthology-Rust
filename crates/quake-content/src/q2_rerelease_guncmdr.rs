@@ -7,7 +7,7 @@
 pub const GUNCMDR_HEALTH: f64 = 325.0;
 pub const GUNCMDR_GIB: f64 = -175.0;
 pub const GUNCMDR_MASS: f64 = 255.0;
-pub const GUNCMDR_SCALE: f64 = 1.15;
+pub const GUNCMDR_SCALE: f64 = 1.25;
 pub const GUNCMDR_MODEL: &str = "models/monsters/gunner/tris.md2";
 pub const GUNCMDR_CLASSNAME: &str = "monster_guncmdr";
 pub const GUNCMDR_KIND: &str = "guncmdr";
@@ -1095,7 +1095,7 @@ pub fn execute_guncmdr_initialize(
 ) -> Option<GuncmdrArmorPlan> {
     {
         let m = director.get_mut(actor)?;
-        m.scale = GUNCMDR_SCALE * GUNCMDR_ENTITY_SCALE;
+        m.scale = GUNCMDR_SCALE;
         m.bounds_min = GUNCMDR_INIT_BOUNDS_MIN;
         m.bounds_max = GUNCMDR_INIT_BOUNDS_MAX;
         m.normal_height = GUNCMDR_NORMAL_HEIGHT;

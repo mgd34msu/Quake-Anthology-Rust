@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_registers;` to lib.rs (orchestrator step).
 //! Q1 addon live registers: `src/content/q1/addons/{base-triggers,brushes,
 //! corpses,effects,field-triggers,lights,rope,triggers}.ts` (`index.ts`
 //! `registerQ1CampaignAddons` composition). Each `register_addon_*` mirrors

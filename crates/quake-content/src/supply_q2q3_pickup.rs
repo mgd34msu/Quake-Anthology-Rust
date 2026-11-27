@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2-Q3 pickup closures.
 //! Port of the `pickup` closures in

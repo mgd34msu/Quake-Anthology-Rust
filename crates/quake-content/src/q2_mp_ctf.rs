@@ -631,6 +631,8 @@ pub trait Q2MpHost {
     fn set_sound(&mut self, actor: &quake_contracts::identity::ActorId, value: &str);
     /// Touch-callback write (`entity.touch`).
     fn set_touch(&mut self, actor: &quake_contracts::identity::ActorId, touch: Option<&str>);
+    /// Die-callback write (`entity.die`).
+    fn set_die(&mut self, _actor: &quake_contracts::identity::ActorId, _die: Option<&str>) {}
     /// Classname write (LMCTF flag-spot rename).
     fn set_classname(&mut self, actor: &quake_contracts::identity::ActorId, classname: &str);
     /// Enemy write (teleporter sound slot).
@@ -691,6 +693,26 @@ pub trait Q2MpHost {
     }
     /// Override entity gravity (`want_funky_gravity` / LMCTF grapple hang).
     fn set_gravity(&mut self, _actor: &quake_contracts::identity::ActorId, _gravity: f64) {}
+    /// Whether the entity currently has a ground entity (`groundentity != NULL`).
+    fn is_grounded(&self, _actor: &quake_contracts::identity::ActorId) -> bool {
+        false
+    }
+    /// Set pmove hold timer and flags (`ps.pmove.pm_time` / `ps.pmove.pm_flags`).
+    fn set_pm_time(
+        &mut self,
+        _actor: &quake_contracts::identity::ActorId,
+        _pm_time: i32,
+        _pm_flags: i32,
+    ) {
+    }
+    /// Send a stuffed client console command (`ForceCommand` / `svc_stufftext`).
+    fn stuff_command(&mut self, _actor: &quake_contracts::identity::ActorId, _command: &str) {}
+    /// Read an entity's `message` field (e.g. `info_position.message`).
+    fn entity_message(&self, _actor: &quake_contracts::identity::ActorId) -> String {
+        String::new()
+    }
+    /// Write an entity's `message` field (e.g. `SP_info_position`).
+    fn set_entity_message(&mut self, _actor: &quake_contracts::identity::ActorId, _message: &str) {}
     /// Touch contact for a `self`/`other` pair (`TouchContact` +
     /// trace fraction). Defaulted to an unblocked world touch
     /// (fraction `1.0`, zero surface, no plane) so existing
@@ -1534,6 +1556,12 @@ impl<H: Q2Host> Q2MpHost for LiveMpHost<'_, H> {
     fn set_touch(&mut self, actor: &ActorId, touch: Option<&str>) {
         if let Some(entity) = self.game.entity_mut(actor) {
             entity.touch = touch.map(|value| value.to_string());
+        }
+    }
+
+    fn set_die(&mut self, actor: &ActorId, die: Option<&str>) {
+        if let Some(entity) = self.game.entity_mut(actor) {
+            entity.die = die.map(|value| value.to_string());
         }
     }
 

@@ -96,6 +96,23 @@ pub struct PodiumSlot {
     pub offset_index: usize,
 }
 
+/// Non-spectator award and score fields for `UpdateTournamentInfo` (`g_arenas.c:80-122`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostgameStats {
+    pub accuracy: i32,
+    pub impressive: i32,
+    pub excellent: i32,
+    pub defend: i32,
+    pub assist: i32,
+    pub gauntlet: i32,
+    pub score: i32,
+    pub perfect: i32,
+    pub score1: i32,
+    pub score2: i32,
+    pub level_time: i32,
+    pub captures: i32,
+}
+
 /// Live arena runtime (podium + celebrate timing).
 #[derive(Clone, Debug)]
 pub struct ArenaRuntime {
@@ -223,37 +240,56 @@ impl ArenaRuntime {
         time.wrapping_sub(self.celebrate_at[rank_index]) >= 0
     }
 
-    /// Build the postgame command text (mirrors `updateTournamentInfo` tail loop).
+    /// Build the postgame command text (mirrors `updateTournamentInfo` in `g_arenas.c:72-135`).
     /// `extra_rows` are (client, rank, score) for non-spectator tail entries.
     pub fn postgame_text(
         is_missionpack: bool,
         num_non_spectators: i32,
         player: i32,
         spectator: bool,
+        stats: Option<&PostgameStats>,
         extra_rows: &[(i32, i32, i32)],
     ) -> String {
         let mut message = if spectator {
             postgame_spectator(is_missionpack, num_non_spectators, player)
-        } else if is_missionpack {
-            // Missionpack extended shape: accuracy/impressive/excellent/defend/assist/gauntlet/score/perfect etc.
-            // This pure entry is used when the host already resolved the extended fields;
-            // the spectator helper above covers the common tail. We reuse the base shape here.
-            format!(
-                "postgame {} {} 0 0 0 0 0 0 0 0 0 0 0",
-                num_non_spectators, player
-            )
         } else {
-            format!("postgame {} {} 0 0 0 0 0 0", num_non_spectators, player)
+            let s = stats.copied().unwrap_or_default();
+            if is_missionpack {
+                format!(
+                    "postgame {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                    num_non_spectators,
+                    player,
+                    s.accuracy,
+                    s.impressive,
+                    s.excellent,
+                    s.defend,
+                    s.assist,
+                    s.gauntlet,
+                    s.score,
+                    s.perfect,
+                    s.score1,
+                    s.score2,
+                    s.level_time,
+                    s.captures,
+                )
+            } else {
+                format!(
+                    "postgame {} {} {} {} {} {} {} {}",
+                    num_non_spectators,
+                    player,
+                    s.accuracy,
+                    s.impressive,
+                    s.excellent,
+                    s.gauntlet,
+                    s.score,
+                    s.perfect,
+                )
+            }
         };
         // Append rank rows until the 1024-byte buffer would overflow (source breaks before overflow).
         for (client, rank, score) in extra_rows.iter().take(num_non_spectators.max(0) as usize) {
             let row = format!(" {} {} {}", client, rank, score);
             if message.len() + row.len() + 1 >= 1024 {
-                break;
-            }
-            if message.len() + row.len() >= 1024 {
-                // Source throws RangeError on strcat overflow; we mirror by truncating guard here
-                // and letting the host surface the error when needed.
                 break;
             }
             message.push_str(&row);

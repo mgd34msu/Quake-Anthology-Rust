@@ -1424,3 +1424,101 @@ impl Q2CtfFlags {
         host.show(player);
     }
 }
+
+// ---------------------------------------------------------------------------
+// `trigger_ctf_teleport` & `info_ctf_teleport_destination`
+// (`quake2-rerelease-dll/rerelease/ctf/g_ctf.cpp:3211-3290`,
+// `quake-2/ctf/g_ctf.c:3365-3435`).
+// ---------------------------------------------------------------------------
+
+/// Entity classname for `trigger_ctf_teleport`.
+pub const TRIGGER_CTF_TELEPORT_CLASSNAME: &str = "trigger_ctf_teleport";
+/// Entity classname for `info_ctf_teleport_destination`.
+pub const INFO_CTF_TELEPORT_DESTINATION_CLASSNAME: &str = "info_ctf_teleport_destination";
+/// Ambient hum sound for `trigger_ctf_teleport` noise maker (`ctf/g_ctf.cpp:3280`).
+pub const CTF_TELEPORT_HUM_SOUND: &str = "world/hum1.wav";
+/// Destination Z lift (`SP_info_ctf_teleport_destination`: `origin[2] += 16`).
+pub const CTF_TELEPORT_DEST_Z_OFFSET: f64 = 16.0;
+/// `pm_time = 160 >> 3` (`20`) movement hold time after teleport (`ctf/g_ctf.c:3391`).
+pub const CTF_TELEPORT_PM_TIME: i32 = 160 >> 3;
+/// `PMF_TIME_TELEPORT` bit (`32`).
+pub const PMF_TIME_TELEPORT: i32 = 32;
+
+/// `SP_info_ctf_teleport_destination` (`ctf/g_ctf.cpp:3287-3290`): raises destination Z by 16.
+pub fn ctf_teleport_destination_origin(origin: [f64; 3]) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] + CTF_TELEPORT_DEST_Z_OFFSET]
+}
+
+/// Center origin for the `trigger_ctf_teleport` ambient hum entity (`ctf/g_ctf.cpp:3278-3280`).
+pub fn ctf_teleport_noise_origin(mins: [f64; 3], maxs: [f64; 3]) -> [f64; 3] {
+    [
+        mins[0] + (maxs[0] - mins[0]) * 0.5,
+        mins[1] + (maxs[1] - mins[1]) * 0.5,
+        mins[2] + (maxs[2] - mins[2]) * 0.5,
+    ]
+}
+
+/// Spawn specification for `SP_trigger_ctf_teleport` (`ctf/g_ctf.cpp:3257-3282`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtfTeleportSpawn {
+    pub target: String,
+    pub noise_origin: [f64; 3],
+    pub noise_sound: &'static str,
+    pub server_flags: i32,
+    pub solid: &'static str,
+    pub touch_callback: &'static str,
+}
+
+/// Validate and build a `trigger_ctf_teleport` spawn plan.
+pub fn spawn_trigger_ctf_teleport(
+    target: Option<&str>,
+    mins: [f64; 3],
+    maxs: [f64; 3],
+) -> Result<CtfTeleportSpawn, &'static str> {
+    let target = match target {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => return Err("teleporter without a target.\n"),
+    };
+    Ok(CtfTeleportSpawn {
+        target,
+        noise_origin: ctf_teleport_noise_origin(mins, maxs),
+        noise_sound: CTF_TELEPORT_HUM_SOUND,
+        server_flags: 1, // SVF_NOCLIENT
+        solid: "trigger",
+        touch_callback: "old_teleporter_touch",
+    })
+}
+
+/// Outcome of touching `trigger_ctf_teleport` (`old_teleporter_touch`, `ctf/g_ctf.cpp:3211-3252`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtfTeleportOutcome {
+    pub destination_origin: [f64; 3],
+    pub destination_angles: [f64; 3],
+    pub velocity: [f64; 3],
+    pub pm_time: i32,
+    pub pm_flags: i32,
+    pub reset_grapple: bool,
+    pub dropped_flag: Option<i32>,
+    pub relocated_sphere_origin: Option<[f64; 3]>,
+}
+
+/// Compute `trigger_ctf_teleport` touch effect: resets grapple, drops any carried flag
+/// (`CTFDeadDropFlag`), clears player velocity (`[0.0; 3]`), sets `pm_time = 20` +
+/// `PMF_TIME_TELEPORT`, sets yaw-only body angles, and relocates `owned_sphere` if present.
+pub fn ctf_teleport_touch_plan(
+    dest_origin: [f64; 3],
+    dest_angles: [f64; 3],
+    carried_flag: Option<i32>,
+    has_owned_sphere: bool,
+) -> CtfTeleportOutcome {
+    CtfTeleportOutcome {
+        destination_origin: dest_origin,
+        destination_angles: [0.0, dest_angles[1], 0.0],
+        velocity: [0.0, 0.0, 0.0],
+        pm_time: CTF_TELEPORT_PM_TIME,
+        pm_flags: PMF_TIME_TELEPORT,
+        reset_grapple: true,
+        dropped_flag: carried_flag,
+        relocated_sphere_origin: has_owned_sphere.then_some(dest_origin),
+    }
+}

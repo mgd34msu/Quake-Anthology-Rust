@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_ctf_checkpoint;` to lib.rs (orchestrator step).
 //! Q2 CTF checkpoint kernels. Pure core of
 //! `src/content/q2/multiplayer/ctf/checkpoint.ts` (`captureQ2Ctf`,
 //! `restoreQ2Ctf`, `encodeQ2CtfCheckpoint`, `decodeQ2CtfCheckpoint`).

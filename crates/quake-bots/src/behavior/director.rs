@@ -14,8 +14,7 @@ use quake_foundation::{EventCursor, EventRing};
 
 use crate::behavior::orders::{self, BotGoalStatus, BotOrder};
 
-fn pyts_bot_clear_activate_goal_stack(_director: &mut SourceBotDirector, _client: i32) {}
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundPhase {
     Active,
     Detached,
@@ -59,7 +58,6 @@ pub struct SourceBotDirector {
     options: DirectorOptions,
     round: DirectorRound,
     round_phase: RoundPhase,
-    #[allow(dead_code)]
     bsp_entities: crate::behavior::library::bsp_entities::AasBspEntities,
     sequences: HashMap<OwnedActor, u64>,
     generated: EventRing<ActorCommand>,
@@ -67,6 +65,8 @@ pub struct SourceBotDirector {
     loaded: bool,
     closed: bool,
     running: bool,
+    provenance: Option<String>,
+    legacy_provenance: Option<String>,
 }
 
 pub struct DirectorOptions {
@@ -102,7 +102,249 @@ impl SourceBotDirector {
             loaded: false,
             closed: false,
             running: false,
+            provenance: None,
+            legacy_provenance: None,
         }
+    }
+
+    pub fn with_provenance(
+        mut self,
+        provenance: impl Into<String>,
+        legacy_provenance: Option<String>,
+    ) -> Self {
+        self.provenance = Some(provenance.into());
+        self.legacy_provenance = legacy_provenance;
+        self
+    }
+
+    pub fn set_provenance(
+        &mut self,
+        provenance: Option<String>,
+        legacy_provenance: Option<String>,
+    ) {
+        self.provenance = provenance;
+        self.legacy_provenance = legacy_provenance;
+    }
+
+    pub fn round_phase(&self) -> RoundPhase {
+        self.round_phase
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn bsp_entities(&self) -> &crate::behavior::library::bsp_entities::AasBspEntities {
+        &self.bsp_entities
+    }
+
+    pub fn library(&self) -> &crate::behavior::q3::library::BotLibrary {
+        &self.options.library
+    }
+
+    pub fn library_mut(&mut self) -> &mut crate::behavior::q3::library::BotLibrary {
+        &mut self.options.library
+    }
+
+    /// `beginRoundRestart` (`director.ts:128-135`): detaches the active round,
+    /// invokes `shutdown_ai(true)`, clears sequences, and transitions `Active -> Detached`.
+    pub fn begin_round_restart(&mut self, shutdown_ai: &mut dyn FnMut(bool)) -> Result<(), String> {
+        if !self.loaded
+            || self.closed
+            || self.running
+            || self.generated.pending(&self.generated_cursor) != 0
+            || !matches!(self.round_phase, RoundPhase::Active)
+        {
+            return Err("Bot round restart requires a live idle director".to_string());
+        }
+        shutdown_ai(true);
+        self.sequences.clear();
+        self.round_phase = RoundPhase::Detached;
+        Ok(())
+    }
+
+    /// `bindRestartedRound` (`director.ts:136-147`): validates product & client capacity,
+    /// rebinds host/round, runs `setup`/`load_map`/`initialize_bots(true)`, and
+    /// transitions `Detached -> Bound`.
+    pub fn bind_restarted_round(
+        &mut self,
+        host: DirectorHost,
+        round: DirectorRound,
+    ) -> Result<(), String> {
+        if self.closed || !matches!(self.round_phase, RoundPhase::Detached) {
+            return Err("Detach bot round before rebinding".to_string());
+        }
+        if host.product != self.options.host.product
+            || host.max_clients != self.options.host.max_clients
+        {
+            return Err("Bot fast restart must retain its product and client capacity".to_string());
+        }
+        self.options.host = host;
+        self.options.restoring = false;
+        self.round = round;
+        (self.round.setup)().map_err(|e| format!("Source bot round initialization failed: {e}"))?;
+        (self.round.load_map)()
+            .map_err(|e| format!("Source bot round initialization failed: {e}"))?;
+        (self.round.initialize_bots)(true);
+        self.round_phase = RoundPhase::Bound;
+        Ok(())
+    }
+
+    /// `resumeRoundBots` (`director.ts:148-151`): transitions `Bound -> Active`.
+    pub fn resume_round_bots(&mut self) -> Result<(), String> {
+        if self.closed || !matches!(self.round_phase, RoundPhase::Bound) {
+            return Err("Bind bot round before resuming".to_string());
+        }
+        self.round_phase = RoundPhase::Active;
+        Ok(())
+    }
+
+    /// `captureSaveState` (`director.ts:177-192`): version 2 full director snapshot
+    /// (`assets`, `memory`, `bsp`, `library`, `ai`, `catalog`, `orchestration`).
+    pub fn capture_save_state(
+        &mut self,
+        ai_state: serde_json::Value,
+        catalog_state: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let orchestration = self.try_checkpoint_orchestration()?;
+        let assets = self.provenance.clone().ok_or_else(|| {
+            "Exact bot persistence requires complete mounted asset provenance".to_string()
+        })?;
+        let (memory_capture, bsp) = self.bsp_entities.checkpoint_self()?;
+        let memory = crate::behavior::library::memory::image_to_json(&memory_capture.image);
+        let library = self.options.library.capture_save_state()?;
+        Ok(serde_json::json!({
+            "version": 2,
+            "assets": assets,
+            "memory": memory,
+            "bsp": bsp,
+            "library": library,
+            "ai": ai_state,
+            "catalog": catalog_state,
+            "orchestration": orchestration,
+        }))
+    }
+
+    /// `restoreSaveState` (`director.ts:193-216`): restores version 1 (`legacy_provenance`)
+    /// or version 2 (`provenance`) save state, requiring an inert `restoring: true` director,
+    /// `library.initialized == true`, `bsp.loaded == true`, and completed navigation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_save_state(
+        &mut self,
+        value: &serde_json::Value,
+        navigation_ready: bool,
+        world: Option<crate::behavior::library::goals::GoalWorld>,
+        resolve_actor: &dyn Fn(
+            quake_persistence::SavedActorId,
+        ) -> quake_contracts::identity::ActorId,
+        resolve_owned: &dyn Fn(&SavedActorId) -> Option<OwnedActor>,
+        restore_ai: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
+        restore_catalog: &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use quake_persistence::save_value::SaveReader;
+        if self.loaded || self.closed || !self.options.restoring {
+            return Err("Bot director restoration requires an inert constructor".to_string());
+        }
+        let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
+        let reader = SaveReader::with_path(value, "bot.director");
+        let version = reader
+            .field("version")
+            .map_err(err)?
+            .integer(1)
+            .map_err(err)?;
+        if version != 1 && version != 2 {
+            return Err(format!("Unsupported bot director save version {version}"));
+        }
+        let expected_assets = if version == 1 {
+            self.legacy_provenance.as_deref()
+        } else {
+            self.provenance.as_deref()
+        };
+        let saved_assets = reader.field("assets").map_err(err)?.string().map_err(err)?;
+        if expected_assets != Some(saved_assets.as_str()) {
+            return Err("Saved bot assets differ from mounted bot files".to_string());
+        }
+        let lib_reader = reader.field("library").map_err(err)?;
+        if !lib_reader
+            .field("initialized")
+            .map_err(err)?
+            .boolean()
+            .map_err(err)?
+        {
+            return Err("bot.director.library.initialized must be true".to_string());
+        }
+        let bsp_reader = reader.field("bsp").map_err(err)?;
+        if !bsp_reader
+            .field("loaded")
+            .map_err(err)?
+            .boolean()
+            .map_err(err)?
+        {
+            return Err("bot.director.bsp.loaded must be true".to_string());
+        }
+        if !navigation_ready {
+            return Err("Saved bot director requires completed selected navigation".to_string());
+        }
+        let raw = |name: &str| -> Result<serde_json::Value, String> {
+            reader
+                .field(name)
+                .map_err(err)?
+                .raw()
+                .cloned()
+                .ok_or_else(|| format!("bot.director: missing {name}"))
+        };
+        let mem_image = crate::behavior::library::memory::image_from_json(&raw("memory")?)?;
+        self.bsp_entities.restore_self(&mem_image, &raw("bsp")?)?;
+        self.options
+            .library
+            .restore_save_state(&raw("library")?, world, resolve_actor)?;
+        restore_ai(&raw("ai")?)?;
+        restore_catalog(&raw("catalog")?)?;
+        self.loaded = true;
+        self.try_restore_orchestration(&raw("orchestration")?, resolve_owned)
+    }
+
+    /// `arenaRoster` (`director.ts:395-406`): parses `"bots"` from arena info and resolves
+    /// each bot name via `GameBotCatalog`.
+    pub fn arena_roster<F: crate::behavior::q3::catalog::BotCatalogFiles>(
+        &self,
+        catalog: &crate::behavior::q3::catalog::GameBotCatalog<F>,
+        memory: &crate::behavior::q3::game_memory::GameMemory,
+        map: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let Some(info) = catalog.get_arena_info_by_map(memory, map) else {
+            return Ok(Vec::new());
+        };
+        let bots_raw = quake_core::info_string::info_value_for_key(&info, "bots", 1024);
+        let mut out = Vec::new();
+        for name in bots_raw.split(' ').filter(|s| !s.is_empty()) {
+            let bot = catalog
+                .get_bot_info_by_name(memory, name)
+                .ok_or_else(|| format!("Arena {map} names undefined source bot {name}"))?;
+            out.push((name.to_string(), bot));
+        }
+        Ok(out)
+    }
+
+    /// `close` (`director.ts:407-415`): shuts down active roster clients, dumps
+    /// `bsp_entities`, shuts down `library`, clears `sequences`, resets `generated`,
+    /// and marks the director closed.
+    pub fn close(&mut self, restart: bool, mut shutdown_client: impl FnMut(i32, bool)) {
+        if self.closed {
+            return;
+        }
+        for (_, client) in self.roster() {
+            shutdown_client(client, restart);
+        }
+        self.bsp_entities.dump();
+        self.options.library.shutdown();
+        self.sequences.clear();
+        self.generated.reset();
+        self.closed = true;
     }
 
     fn require_live(&self) {
@@ -253,11 +495,21 @@ impl SourceBotDirector {
         self.signal_actor_command_for_client(client, actor, command);
     }
 
-    pub fn checkpoint_orchestration(&self) -> serde_json::Value {
-        if !self.loaded || self.closed || self.running {
-            panic!("Bot director checkpoint requires a completed frame in a live map");
+    pub fn try_checkpoint_orchestration(&self) -> Result<serde_json::Value, String> {
+        if !self.loaded
+            || self.closed
+            || self.running
+            || !matches!(self.round_phase, RoundPhase::Active)
+        {
+            return Err(
+                "Bot director checkpoint requires a completed frame in a live map".to_string(),
+            );
         }
-        self.require_drained();
+        if self.generated.pending(&self.generated_cursor) != 0 {
+            return Err(
+                "Bot command output from the previous source frame was not drained".to_string(),
+            );
+        }
         let sequences: Vec<serde_json::Value> = self
             .sequences
             .iter()
@@ -269,50 +521,61 @@ impl SourceBotDirector {
                 })
             })
             .collect();
-        serde_json::json!({ "version": 1, "sequences": sequences })
+        Ok(serde_json::json!({ "version": 1, "sequences": sequences }))
     }
 
-    pub fn restore_orchestration(
+    pub fn checkpoint_orchestration(&self) -> serde_json::Value {
+        self.try_checkpoint_orchestration()
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Strict fallible orchestration restore (`director.ts:288-318`): propagates
+    /// every `SaveReader` format error and verifies `actor.owner() == entry.owner`.
+    pub fn try_restore_orchestration(
         &mut self,
         value: &serde_json::Value,
         resolve: &dyn Fn(&SavedActorId) -> Option<OwnedActor>,
-    ) {
+    ) -> Result<(), String> {
         use quake_persistence::save_value::SaveReader;
         let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
         let reader = SaveReader::with_path(value, "bot.director.orchestration");
-        let version: Result<i64, String> = (|| {
-            let cell = reader.field("version").map_err(err)?;
-            cell.integer(1).map_err(err)
-        })();
-        if !self.loaded || self.closed {
-            panic!("Restore bot director orchestration only after its child owners are live");
-        }
-        self.require_drained();
-        if version.unwrap_or(0) != 1 {
-            panic!("Unsupported bot director orchestration version");
-        }
-        let entries: Result<Vec<(u32, u32, i64)>, String> = (|| {
-            let cell = reader.field("sequences").map_err(err)?;
-            cell.list(|entry| {
+        let version = reader
+            .field("version")
+            .map_err(err)?
+            .integer(1)
+            .map_err(err)?;
+        let entries: Vec<(u32, u32, String, i64)> = reader
+            .field("sequences")
+            .map_err(err)?
+            .list(|entry| {
                 let actor_cell = entry.field("actor")?;
                 let slot = actor_cell.field("slot")?.integer(0)? as u32;
                 let generation = actor_cell.field("generation")?.integer(0)? as u32;
+                let owner = entry.field("owner")?.string()?;
                 let next = entry.field("next")?.integer(0)?;
-                Ok((slot, generation, next))
+                Ok((slot, generation, owner, next))
             })
-            .map_err(err)
-        })();
+            .map_err(err)?;
+        if !self.loaded || self.closed || self.generated.pending(&self.generated_cursor) != 0 {
+            return Err(
+                "Restore bot director orchestration only after its child owners are live"
+                    .to_string(),
+            );
+        }
+        if version != 1 {
+            return Err("Unsupported bot director orchestration version".to_string());
+        }
         let mut sequences = HashMap::new();
-        for (slot, generation, next) in entries.unwrap_or_default() {
+        for (slot, generation, owner, next) in entries {
             if next < 0 {
-                panic!("Invalid saved bot command sequence");
+                return Err("Invalid saved bot command sequence".to_string());
             }
             let saved = SavedActorId { slot, generation };
             let Some(actor) = resolve(&saved) else {
-                panic!("Saved bot sequence has an invalid or duplicate actor");
+                return Err("Saved bot sequence has an invalid or duplicate actor".to_string());
             };
-            if sequences.contains_key(&actor) {
-                panic!("Saved bot sequence has an invalid or duplicate actor");
+            if actor.owner() != owner || sequences.contains_key(&actor) {
+                return Err("Saved bot sequence has an invalid or duplicate actor".to_string());
             }
             let mut connected = false;
             for client in 0..self.options.host.max_clients {
@@ -322,11 +585,23 @@ impl SourceBotDirector {
                 }
             }
             if !connected {
-                panic!("Saved bot command sequence has no restored transport connection");
+                return Err(
+                    "Saved bot command sequence has no restored transport connection".to_string(),
+                );
             }
             sequences.insert(actor, next as u64);
         }
         self.sequences = sequences;
+        Ok(())
+    }
+
+    pub fn restore_orchestration(
+        &mut self,
+        value: &serde_json::Value,
+        resolve: &dyn Fn(&SavedActorId) -> Option<OwnedActor>,
+    ) {
+        self.try_restore_orchestration(value, resolve)
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
     pub fn roster(&self) -> Vec<(OwnedActor, i32)> {
@@ -416,9 +691,10 @@ impl SourceBotDirector {
     }
 
     fn clear_activate_and_reset(&mut self, client: i32) {
-        pyts_bot_clear_activate_goal_stack(self, client);
         let mut states = self.options.states.borrow_mut();
+        let time = states.time;
         if let Some(state) = states.states.get_mut(client as usize) {
+            crate::behavior::q3::ai_navigation::bot_clear_activate_goal_stack(state, time as f32);
             if state.ai_node == Some(crate::behavior::q3::ai_state::AiNode::SeekActivateEntity) {
                 state.ai_node = Some(crate::behavior::q3::ai_state::AiNode::SeekLtg);
             }

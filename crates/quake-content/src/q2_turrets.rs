@@ -526,3 +526,242 @@ pub const ROGUE_TURRET_LASERSIGHT_SKIN: u32 = crate::q2_missionpack_support::TUR
 pub fn rogue_turret_yaw_speed(skill: i32) -> f64 {
     crate::q2_missionpack_support::turret_yaw_speed(skill)
 }
+
+// ---------------------------------------------------------------------------
+// `turret_invisible_brain` (`quake2-rerelease-dll/rerelease/g_turret.cpp:473-658`,
+// also Classic Rogue `rhangar1` ceiling barrier puzzle).
+// ---------------------------------------------------------------------------
+
+/// Entity classname for `turret_invisible_brain`.
+pub const TURRET_BRAIN_CLASSNAME: &str = "turret_invisible_brain";
+/// Ignore line-of-sight trace spawnflag (`SPAWNFLAG_TURRET_BRAIN_IGNORE_SIGHT = 1`).
+pub const SPAWNFLAG_TURRET_BRAIN_IGNORE_SIGHT: i32 = 1;
+/// Default initial wait before firing on activation (`3.0s`).
+pub const TURRET_BRAIN_DEFAULT_WAIT: f64 = 3.0;
+/// `FL_TEAMSLAVE` bit set when linking into the breach team chain.
+pub const FL_TEAMSLAVE: i32 = 0x0000_0400;
+
+/// Validate `SP_turret_invisible_brain` spawn fields (`g_turret.cpp:631-645`).
+pub fn turret_brain_spawn_valid(
+    target: Option<&str>,
+    killtarget: Option<&str>,
+) -> Result<(), &'static str> {
+    if killtarget.is_none_or(|s| s.is_empty()) {
+        return Err("turret_invisible_brain with no killtarget!\n");
+    }
+    if target.is_none_or(|s| s.is_empty()) {
+        return Err("turret_invisible_brain with no target!\n");
+    }
+    Ok(())
+}
+
+/// Compute `move_origin` `(horiz_dist, yaw, z_diff)` for `turret_brain_link`
+/// (`g_turret.cpp:565-575`).
+pub fn turret_brain_link_offset(brain_origin: [f64; 3], breach_origin: [f64; 3]) -> [f64; 3] {
+    let dx = breach_origin[0] - brain_origin[0];
+    let dy = breach_origin[1] - brain_origin[1];
+    let horiz = (dx * dx + dy * dy).sqrt();
+    let delta = [
+        brain_origin[0] - breach_origin[0],
+        brain_origin[1] - breach_origin[1],
+        brain_origin[2] - breach_origin[2],
+    ];
+    let yaw = normalize_angle(
+        quake_core::math::vector_to_angles_rule(
+            quake_contracts::math::Vec3 {
+                x: delta[0] as f32,
+                y: delta[1] as f32,
+                z: delta[2] as f32,
+            },
+            quake_core::math::VectorToAnglesRule::Native,
+        )
+        .y as f64,
+    );
+    [horiz, yaw, delta[2]]
+}
+
+/// Outcome of one `turret_brain_think` tick (`g_turret.cpp:475-543`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurretBrainThinkOutcome {
+    /// Updated breach `move_angles`, when target is acquired and in sight.
+    pub breach_move_angles: Option<[f64; 3]>,
+    /// True when the breach should have `FIRE_FLAG` set (`SPAWNFLAG_TURRET_BREACH_FIRE`).
+    pub fire_breach: bool,
+    /// True if `self.enemy` was cleared because it died or vanished.
+    pub cleared_enemy: bool,
+}
+
+/// Live state machine for `turret_invisible_brain` (`g_turret.cpp:473-658`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurretInvisibleBrain {
+    pub target: String,
+    pub killtarget: String,
+    pub targetname: Option<String>,
+    pub spawnflags: i32,
+    pub delay: f64,
+    pub wait: f64,
+    pub active: bool,
+    pub linked: bool,
+    pub deactivated: bool,
+    pub activator: Option<i32>,
+    pub enemy: Option<i32>,
+    pub trail_time: f64,
+    pub lost_sight: bool,
+    pub attack_finished: f64,
+    pub move_origin: [f64; 3],
+    pub flags: i32,
+}
+
+impl TurretInvisibleBrain {
+    /// `SP_turret_invisible_brain`: validates `killtarget` and `target`.
+    /// When `targetname` is absent, arms immediate linking; otherwise waits for `activate`.
+    pub fn spawn(
+        target: Option<&str>,
+        killtarget: Option<&str>,
+        targetname: Option<&str>,
+        spawnflags: i32,
+        delay: f64,
+        wait: f64,
+    ) -> Result<Self, &'static str> {
+        turret_brain_spawn_valid(target, killtarget)?;
+        let has_targetname = targetname.is_some_and(|s| !s.is_empty());
+        Ok(Self {
+            target: target.unwrap_or_default().to_string(),
+            killtarget: killtarget.unwrap_or_default().to_string(),
+            targetname: targetname.filter(|s| !s.is_empty()).map(str::to_string),
+            spawnflags,
+            delay,
+            wait,
+            active: !has_targetname,
+            linked: false,
+            deactivated: false,
+            activator: None,
+            enemy: None,
+            trail_time: 0.0,
+            lost_sight: false,
+            attack_finished: 0.0,
+            move_origin: [0.0; 3],
+            flags: 0,
+        })
+    }
+
+    /// `turret_brain_activate` / `turret_brain_deactivate` (`g_turret.cpp:588-617`):
+    /// first use activates and forwards `activator` to the breach/rocket owner;
+    /// second use permanently deactivates the brain.
+    pub fn trigger(&mut self, activator: Option<i32>, now: f64) -> bool {
+        if self.deactivated {
+            return false;
+        }
+        if self.active {
+            // `turret_brain_deactivate`
+            self.active = false;
+            self.deactivated = true;
+            return false;
+        }
+        if self.enemy.is_none() {
+            self.enemy = activator;
+        }
+        let wait_secs = if self.wait != 0.0 {
+            self.wait
+        } else {
+            TURRET_BRAIN_DEFAULT_WAIT
+        };
+        self.attack_finished = now + wait_secs;
+        self.activator = activator;
+        self.active = true;
+        true
+    }
+
+    /// `turret_brain_link` (`g_turret.cpp:547-584`): resolves `killtarget` enemy,
+    /// records `move_origin`, marks `FL_TEAMSLAVE`, and returns the forwarded `activator`.
+    pub fn link(
+        &mut self,
+        brain_origin: [f64; 3],
+        breach_origin: [f64; 3],
+        killtarget_entity: Option<i32>,
+    ) -> Option<i32> {
+        if killtarget_entity.is_some() {
+            self.enemy = killtarget_entity;
+        }
+        self.move_origin = turret_brain_link_offset(brain_origin, breach_origin);
+        self.flags |= FL_TEAMSLAVE;
+        self.linked = true;
+        self.activator
+    }
+
+    /// `turret_brain_think` (`g_turret.cpp:475-543`): aims the breach at the enemy
+    /// bounding-box center `(absmin + absmax) * 0.5` and sets `FIRE_FLAG` when
+    /// `attack_finished` and reaction delay (`self.delay` or `3 - skill`) have elapsed.
+    pub fn think(
+        &mut self,
+        now: f64,
+        skill: i32,
+        breach_origin: [f64; 3],
+        enemy_inuse: bool,
+        enemy_takedamage: bool,
+        enemy_health: f64,
+        enemy_absmin: [f64; 3],
+        enemy_absmax: [f64; 3],
+        trace_clear: bool,
+    ) -> TurretBrainThinkOutcome {
+        let mut outcome = TurretBrainThinkOutcome {
+            breach_move_angles: None,
+            fire_breach: false,
+            cleared_enemy: false,
+        };
+        if !self.active || self.deactivated {
+            return outcome;
+        }
+        if self.enemy.is_some() && (!enemy_inuse || (enemy_takedamage && enemy_health <= 0.0)) {
+            self.enemy = None;
+            outcome.cleared_enemy = true;
+        }
+        if self.enemy.is_none() {
+            return outcome;
+        }
+        let endpos = [
+            (enemy_absmin[0] + enemy_absmax[0]) * 0.5,
+            (enemy_absmin[1] + enemy_absmax[1]) * 0.5,
+            (enemy_absmin[2] + enemy_absmax[2]) * 0.5,
+        ];
+        if (self.spawnflags & SPAWNFLAG_TURRET_BRAIN_IGNORE_SIGHT) == 0 {
+            if trace_clear {
+                if self.lost_sight {
+                    self.trail_time = now;
+                    self.lost_sight = false;
+                }
+            } else {
+                self.lost_sight = true;
+                return outcome;
+            }
+        }
+        let dir = [
+            endpos[0] - breach_origin[0],
+            endpos[1] - breach_origin[1],
+            endpos[2] - breach_origin[2],
+        ];
+        let angles = quake_core::math::vector_to_angles_rule(
+            quake_contracts::math::Vec3 {
+                x: dir[0] as f32,
+                y: dir[1] as f32,
+                z: dir[2] as f32,
+            },
+            quake_core::math::VectorToAnglesRule::Native,
+        );
+        outcome.breach_move_angles = Some([angles.x as f64, angles.y as f64, angles.z as f64]);
+        if now < self.attack_finished {
+            return outcome;
+        }
+        let reaction = if self.delay != 0.0 {
+            self.delay
+        } else {
+            reaction_time(skill)
+        };
+        if (now - self.trail_time) < reaction {
+            return outcome;
+        }
+        self.attack_finished = now + reaction + 1.0;
+        outcome.fire_breach = true;
+        outcome
+    }
+}

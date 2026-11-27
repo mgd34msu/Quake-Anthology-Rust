@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_missionpack_species_factories;` to lib.rs (orchestrator step).
 //! Missionpack species factories. Port of the per-species `*Definition`
 //! factory bodies in `src/content/q1/missionpacks/monsters/{armagon,
 //! dragon,overlord,scourge,wrath,gremlin,gremlin-weapons,gremlin-ai}.ts`

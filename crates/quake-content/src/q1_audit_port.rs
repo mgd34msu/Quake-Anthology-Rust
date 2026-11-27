@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod q1_audit_port;` to lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 audit port: the named absent functions/types from the audit, ported
 //! with exact TS behavior. Covers `showTeamPrompt` plus the `teams.ts`

@@ -29,6 +29,7 @@ pub const BOT_PATH_MOVING: i32 = 1;
 pub const BOT_PATH_ARRIVED: i32 = 2;
 pub const BOT_PATH_STUCK: i32 = 3;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct BotPathState {
     pub path: Option<NavPath>,
     pub index: usize,

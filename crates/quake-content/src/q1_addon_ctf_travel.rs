@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_ctf_travel;` to lib.rs (orchestrator step).
 //! Q1 CTF travel (`src/content/q1/addons/ctf/travel.ts`, `client.qc` parm10/14/15).
 //! Matches TS exactly: lobby gate `startMap && pregameOver==0`, inventory
 //! remapping, grapple grant, and armor/health resets.

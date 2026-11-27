@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod expansion_arsenals;` to lib.rs (orchestrator step).
 //! Expansion arsenal selection.
 //! Port of `src/content/composition/q1-expansion-arsenal.ts`
 //! (`registerSelectedQ1MissionWeapons`) and

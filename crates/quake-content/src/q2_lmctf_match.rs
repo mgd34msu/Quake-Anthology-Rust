@@ -42,9 +42,20 @@ pub struct LmctfMvpCandidate {
 pub struct LmctfMvpAwards {
     pub defense_mvp: Option<(String, i32)>,
     pub offense_mvp: Option<(String, i32)>,
+    pub defense_mvp_team: Option<i32>,
+    pub offense_mvp_team: Option<i32>,
 }
 
-/// `g_tourney.c:323-422`:
+/// Team string matching `lmctf60/g_ctffunc.c:ctf_teamstring` for `Victory()` MVP output.
+pub fn lmctf_team_string(team: i32) -> &'static str {
+    match team {
+        1 => "red",
+        2 => "blue",
+        _ => "unassigned",
+    }
+}
+
+/// `g_tourney.c:127-179`:
 /// - Defense MVP score = `4*OFFENSE_CARRIER + 3*DEFENSE_FLAG + 2*RETURNS + DEFENSE_CARRIER + DEFENSE_BASE`
 /// - Offense MVP (excluding dmvp) = `8*CAPTURES + 4*DEFENSE_CARRIER + ASSISTS`
 pub fn compute_lmctf_mvps(candidates: &[LmctfMvpCandidate]) -> LmctfMvpAwards {
@@ -73,6 +84,8 @@ pub fn compute_lmctf_mvps(candidates: &[LmctfMvpCandidate]) -> LmctfMvpAwards {
     LmctfMvpAwards {
         defense_mvp: best_def.map(|(i, s)| (candidates[i].name.clone(), s)),
         offense_mvp: best_off.map(|(i, s)| (candidates[i].name.clone(), s)),
+        defense_mvp_team: best_def.map(|(i, _)| candidates[i].team),
+        offense_mvp_team: best_off.map(|(i, _)| candidates[i].team),
     }
 }
 
@@ -120,8 +133,12 @@ pub struct FrameOutcome {
     pub announce_mvp: bool,
     /// Railgun Shootout start: equip all active players with railgun + 1000 slugs + 100 HP.
     pub railgun_equip_players: bool,
-    /// Railgun Shootout 6s position reveal pulse.
+    /// Railgun Shootout play duration in seconds (emitted when countdown hits 0).
+    pub railgun_play_seconds: Option<i64>,
+    /// Railgun Shootout 6s position reveal pulse (host runs `ForceCommand(cl_ent, "say I am %p")`).
     pub railgun_reveal_positions: bool,
+    /// Railgun Shootout finished (0s left or `One_Man_Left()`).
+    pub railgun_finished: bool,
     /// Whether the tick consumed time (`nextThink` + `remaining -= 1`).
     pub stepped: bool,
 }
@@ -180,6 +197,12 @@ pub struct LmctfMatch {
     pub paused: bool,
     pub teams_locked: bool,
     pub pending_map: Option<PendingMap>,
+    /// `railtime->value` duration used for `MATCH_RAILGUN_INPLAY` (`g_tourney.c:86`).
+    pub railtime: i64,
+    /// `Position_Count` 6-second counter during `MATCH_RAILGUN_INPLAY` (`g_tourney.c:291,357`).
+    pub position_count: i64,
+    /// `Last_Guy` round-robin client cursor during `MATCH_RAILGUN_INPLAY` (`g_tourney.c:290,358`).
+    pub last_guy: usize,
 }
 
 impl LmctfMatch {
@@ -210,12 +233,21 @@ impl LmctfMatch {
         )
     }
 
-    /// Start Railgun Shootout overtime (`MATCH_RAILGUN_COUNTDOWN`, `g_tourney.c:245-288`).
-    pub fn start_railgun_shootout(&mut self, countdown_seconds: f64, now: f64) {
+    /// Start Railgun Shootout overtime (`MATCH_RAILGUN_COUNTDOWN`, `g_tourney.c:469-470`):
+    /// fixed 16-second countdown transitioning to `railtime_seconds` play phase.
+    pub fn start_railgun_shootout(&mut self, railtime_seconds: f64, now: f64) {
         self.phase = MatchPhase::RailgunCountdown;
-        self.remaining = countdown_seconds.trunc() as i64;
+        self.remaining = 16;
+        self.railtime = railtime_seconds.trunc().max(1.0) as i64;
+        self.position_count = 0;
+        self.last_guy = 0;
         self.next_think = now + 1.0;
         self.teams_locked = true;
+    }
+
+    /// `One_Man_Left()` (`g_tourney.c:380`): true when at most one non-spectator player is alive.
+    pub fn one_man_left(living_players: usize) -> bool {
+        living_players <= 1
     }
 
     /// End Railgun Shootout (`MATCH_RAILGUN_OVER`, last-man-standing winner).
@@ -354,8 +386,14 @@ impl LmctfMatch {
                     self.phase = MatchPhase::InPlay;
                     self.remaining = time_limit_minutes.trunc() as i64 * 60;
                     let minutes = self.remaining as f64 / 60.0;
-                    let text = format!("{} minutes until match ends.\n", minutes_text(minutes));
-                    outcome.messages.push(text);
+                    if self.remaining > 0 {
+                        let text = format!("{} minutes until match ends.\n", minutes_text(minutes));
+                        outcome.messages.push(text);
+                    } else if frag_limit > 0 {
+                        outcome
+                            .messages
+                            .push(format!("{frag_limit} frags until match ends.\n"));
+                    }
                 }
             }
             MatchPhase::InPlay => {
@@ -364,26 +402,6 @@ impl LmctfMatch {
                     && max_score_reached(max_player_score, frag_limit)
                 {
                     self.remaining = 10;
-                }
-                if let Some(snd) = countdown_sound(self.remaining) {
-                    outcome.sounds.push(snd);
-                } else if self.remaining > 0 && self.remaining % 60 == 0 {
-                    let mins = self.remaining / 60;
-                    if mins == 1 {
-                        outcome
-                            .messages
-                            .push("1 minute until match ends.\n".to_string());
-                    } else {
-                        outcome
-                            .messages
-                            .push(format!("{mins} minutes until match ends.\n"));
-                    }
-                    if frag_limit > 0 {
-                        let left = (frag_limit - max_player_score).max(0);
-                        outcome
-                            .messages
-                            .push(format!("{left} frags until match ends.\n"));
-                    }
                 }
                 if self.remaining <= 0 {
                     let text = Self::winner_text(red, blue);
@@ -397,6 +415,26 @@ impl LmctfMatch {
                     // The win path returns before the clock decrement.
                     outcome.stepped = false;
                     return outcome;
+                } else if self.remaining % 60 == 0 {
+                    // `lmctf60/g_tourney.c:411-419`: minute ticks emit ONLY the minute
+                    // countdown line when `minutes >= 1`; `else` (`minutes == 0`) emits
+                    // the frag-limit line.
+                    let mins = self.remaining / 60;
+                    if mins > 1 {
+                        outcome
+                            .messages
+                            .push(format!("{mins} minutes until match ends.\n"));
+                    } else if mins == 1 {
+                        outcome
+                            .messages
+                            .push("1 minute until match ends.\n".to_string());
+                    } else if frag_limit > 0 {
+                        outcome
+                            .messages
+                            .push(format!("{frag_limit} frags until match ends.\n"));
+                    }
+                } else if let Some(snd) = countdown_sound(self.remaining) {
+                    outcome.sounds.push(snd);
                 }
             }
             MatchPhase::Over => {
@@ -405,30 +443,53 @@ impl LmctfMatch {
                 }
             }
             MatchPhase::RailgunCountdown => {
+                if self.remaining == 15 {
+                    outcome
+                        .messages
+                        .push("Prepare to annihilate your enemy...\n".to_string());
+                    outcome.sounds.push("weapons/bfg__l1a.wav");
+                } else if self.remaining == 10 {
+                    outcome
+                        .messages
+                        .push("10 seconds until match begins.\n".to_string());
+                }
                 if let Some(snd) = countdown_sound(self.remaining) {
                     outcome.sounds.push(snd);
                 }
                 if self.remaining <= 0 {
                     outcome.reset_players = true;
                     outcome.railgun_equip_players = true;
-                    outcome.sounds.push("weapons/bfg__l1a.wav");
-                    outcome
-                        .messages
-                        .push("Railgun Shootout has begun!\n".to_string());
+                    outcome.sounds.push("ctf/go.wav");
+                    let play_secs = if self.railtime > 0 {
+                        self.railtime
+                    } else {
+                        300
+                    };
+                    outcome.railgun_play_seconds = Some(play_secs);
+                    self.position_count = 0;
+                    self.last_guy = 0;
                     self.phase = MatchPhase::RailgunInPlay;
-                    self.remaining = 300;
+                    self.remaining = play_secs;
                 }
             }
             MatchPhase::RailgunInPlay => {
-                if self.remaining > 0 && self.remaining % 6 == 0 {
+                self.position_count += 1;
+                if self.position_count == 6 {
                     outcome.railgun_reveal_positions = true;
+                    self.position_count = 0;
                 }
                 if self.remaining <= 0 {
                     self.phase = MatchPhase::RailgunOver;
                     self.remaining = 15;
                     self.teams_locked = false;
+                    outcome.railgun_finished = true;
                     outcome.stepped = false;
                     return outcome;
+                } else if self.remaining <= 15 {
+                    outcome.messages.push(format!("{}\n", self.remaining));
+                    if let Some(snd) = countdown_sound(self.remaining) {
+                        outcome.sounds.push(snd);
+                    }
                 }
             }
             MatchPhase::RailgunOver => {
@@ -477,9 +538,26 @@ mod tests {
         assert!(out_min
             .messages
             .contains(&"2 minutes until match ends.\n".to_string()));
-        assert!(out_min
+        assert!(
+            !out_min
+                .messages
+                .iter()
+                .any(|msg| msg.contains("frags until match ends")),
+            "minutes >= 1 ticks must not emit the frag-limit line"
+        );
+
+        // Fraglimit-only match (`minutes == 0`) emits the frag-limit line on start.
+        let mut frag_only = LmctfMatch::new();
+        frag_only.start(1.0, 0.0, false);
+        frag_only.remaining = 0;
+        let out_frag = frag_only.frame(2.0, 0, 0, 0, 10, 0.0);
+        assert!(out_frag
             .messages
-            .contains(&"5 frags until match ends.\n".to_string()));
+            .contains(&"10 frags until match ends.\n".to_string()));
+        assert!(!out_frag
+            .messages
+            .iter()
+            .any(|msg| msg.contains("minutes until match ends")));
 
         m.remaining = 0;
         let out_end = m.frame(4.0, 3, 1, 10, 10, 10.0);
@@ -510,10 +588,21 @@ mod tests {
         assert_eq!(awards.defense_mvp, Some(("Def".to_string(), 21)));
         assert_eq!(awards.offense_mvp, Some(("Off".to_string(), 23)));
 
-        m.start_railgun_shootout(0.0, 10.0);
-        let rg = m.frame(11.0, 0, 0, 0, 0, 10.0);
-        assert!(rg.railgun_equip_players);
-        assert_eq!(rg.sounds, vec!["weapons/bfg__l1a.wav"]);
+        m.start_railgun_shootout(60.0, 10.0);
+        assert_eq!(m.phase, MatchPhase::RailgunCountdown);
+        assert_eq!(m.remaining, 16);
+        let _rg16 = m.frame(11.0, 0, 0, 0, 0, 10.0);
+        assert_eq!(m.remaining, 15);
+        let rg15 = m.frame(12.0, 0, 0, 0, 0, 10.0);
+        assert_eq!(rg15.sounds, vec!["weapons/bfg__l1a.wav"]);
+        assert!(rg15
+            .messages
+            .contains(&"Prepare to annihilate your enemy...\n".to_string()));
+        m.remaining = 0;
+        let rg0 = m.frame(13.0, 0, 0, 0, 0, 10.0);
+        assert!(rg0.railgun_equip_players);
+        assert_eq!(rg0.sounds, vec!["ctf/go.wav"]);
         assert_eq!(m.phase, MatchPhase::RailgunInPlay);
+        assert_eq!(rg0.railgun_play_seconds, Some(60));
     }
 }

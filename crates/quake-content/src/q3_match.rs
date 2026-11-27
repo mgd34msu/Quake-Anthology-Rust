@@ -573,7 +573,10 @@ pub trait MatchHost {
 pub fn select_tournament_candidate(clients: &[RankInput]) -> Option<i32> {
     let mut best: Option<(i32, i32)> = None; // (spectator_time, client_num)
     for c in clients {
-        if c.connected != 2 || c.team != TEAM_SPECTATOR || c.spectator_state == 1 /* SCOREBOARD */ || c.spectator_client < 0
+        if c.connected != 2
+            || c.team != TEAM_SPECTATOR
+            || c.spectator_state == crate::q3_session::SPECTATOR_SCOREBOARD
+            || c.spectator_client < 0
         {
             continue;
         }

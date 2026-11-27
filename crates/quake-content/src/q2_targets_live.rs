@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_targets_live;` to lib.rs (orchestrator step).
 //! Q2 base-entity targets live kernels. Pure core of
 //! `src/content/q2/base/entities/targets.ts` (`Q2BaseTargets` and
 //! `q2TargetLaserThink`). Host trace/damage/emit wiring stays out; the

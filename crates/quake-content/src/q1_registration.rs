@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_registration;` to lib.rs (orchestrator step).
 //! Q1 foundation registration: the `spawnMapActor` classname table and
 //! the named-callback registrations of
 //! `src/content/q1/foundation/spawns.ts` plus the constructor core of

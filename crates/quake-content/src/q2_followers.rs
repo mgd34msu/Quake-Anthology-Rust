@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 monster followers: `Q2PathFollower` / `Q2CombatFollower` interfaces,
 //! their native (director-backed) and external (authored-entry) forms, the

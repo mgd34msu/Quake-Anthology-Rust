@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_context;` to lib.rs (orchestrator step).
 //! Q1 addon context (`src/content/q1/addons/context.ts` `Q1AddonContext`).
 //! The TS class wraps the shared `Q1EntityServices` (world, callbacks, spawn
 //! registry) with per-player words/references, frame ticks, and the program

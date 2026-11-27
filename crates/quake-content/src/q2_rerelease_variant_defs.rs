@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_variant_defs;` to lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 rerelease base-variant executable definitions. Port of the 15 files in
 //! `src/content/q2/rerelease/monsters/base-variants/*.ts` (actor, boss2,

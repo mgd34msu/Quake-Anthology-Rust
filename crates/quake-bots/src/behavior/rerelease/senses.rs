@@ -23,6 +23,7 @@ pub struct BotWeaponSenseSettings {
     pub sight_time: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct BotAwareness {
     pub id: i32,
     pub sight: f64,

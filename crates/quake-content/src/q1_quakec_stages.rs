@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_quakec_stages;` to lib.rs (orchestrator step).
 //! QuakeC inline-stage declarations (content side, data only).
 //! Ports the pure declaration surface of
 //! `src/content/q1/quakec/armor-stage.ts`, `damage-scale.ts`,

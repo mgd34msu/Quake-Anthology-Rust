@@ -30,7 +30,7 @@ pub trait RereleaseCallbacks {
     fn human_teammate_near(&self) -> bool;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BotChatEvent {
     pub locstring: String,
     pub kind: String,

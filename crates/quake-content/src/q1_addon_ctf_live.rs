@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_ctf_live;` to lib.rs (orchestrator step).
 //! ThreeWave CTF live layer (`src/content/q1/addons/ctf/{flags,runes,
 //! combat,drops,arsenal,maps,teams,observer}.ts`, `ctf/scoring.ts`) plus the
 //! horde squad runtime leftovers (`addons/horde/index.ts` wave preparation,

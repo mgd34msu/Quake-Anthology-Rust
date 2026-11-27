@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_mission_hud;` to lib.rs (orchestrator step).
 //! Mission HUD live layer.
 //! Port of `src/content/q3/presentation/mission-hud.ts` (`MissionHud`):
 //! team orders, score feeders, source-string caps, and menu buffer

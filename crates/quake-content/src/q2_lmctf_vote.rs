@@ -11,6 +11,15 @@ pub const BALLOT_MASK: i32 = 192;
 /// Vote session length.
 pub const SESSION_SECONDS: f64 = 30.0;
 
+/// LMCTF vote types (`lmctf60/g_vote.c:14, 49, 72, 95`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LmctfVoteKind {
+    #[default]
+    Skip,
+    JumpLevel,
+    RefPlayer,
+}
+
 /// Vote menu entry (`{ label, command }` in `vote.ts`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoteEntry {
@@ -22,6 +31,7 @@ pub struct VoteEntry {
 #[derive(Clone, Debug, Default)]
 pub struct LmctfVote {
     pub started_at: Option<f64>,
+    pub kind: LmctfVoteKind,
 }
 
 impl LmctfVote {
@@ -29,9 +39,40 @@ impl LmctfVote {
         Self::default()
     }
 
-    /// `start`: needs four connected players and no active vote.
+    /// `start` (`Vote_Skip_Level`): needs four connected players and no active vote.
     pub fn start(
         &mut self,
+        player_count: usize,
+        now: f64,
+        actor_ballot: &mut i32,
+    ) -> Result<bool, String> {
+        self.start_kind(LmctfVoteKind::Skip, player_count, now, actor_ballot)
+    }
+
+    /// `Vote_Jump_Level` (`g_vote.c:59-80`).
+    pub fn start_jump_level(
+        &mut self,
+        player_count: usize,
+        now: f64,
+        actor_ballot: &mut i32,
+    ) -> Result<bool, String> {
+        self.start_kind(LmctfVoteKind::JumpLevel, player_count, now, actor_ballot)
+    }
+
+    /// `Vote_Ref_Player` (`g_vote.c:82-103`).
+    pub fn start_ref_player(
+        &mut self,
+        player_count: usize,
+        now: f64,
+        actor_ballot: &mut i32,
+    ) -> Result<bool, String> {
+        self.start_kind(LmctfVoteKind::RefPlayer, player_count, now, actor_ballot)
+    }
+
+    /// Start a vote of `kind` (`Skip`, `JumpLevel`, or `RefPlayer`).
+    pub fn start_kind(
+        &mut self,
+        kind: LmctfVoteKind,
         player_count: usize,
         now: f64,
         actor_ballot: &mut i32,
@@ -45,7 +86,8 @@ impl LmctfVote {
             return Err("Vote has already been started".to_string());
         }
         self.started_at = Some(now);
-        *actor_ballot |= BALLOT_YES;
+        self.kind = kind;
+        *actor_ballot = (*actor_ballot & !BALLOT_NO) | BALLOT_YES;
         Ok(true)
     }
 
@@ -84,13 +126,21 @@ impl LmctfVote {
         (yes, no)
     }
 
-    /// `menu(actor)`: idle ballot vs live YES/NO/start status lines.
+    /// `menu(actor)`: idle ballot (`Vote_Menu`, `g_vote.c:214-219`) vs live YES/NO/start status lines.
     pub fn menu(&self, ballot: i32) -> Vec<VoteEntry> {
         if self.started_at.is_none() {
             return vec![
                 VoteEntry {
                     label: "Skip to next map".to_string(),
                     command: Some("lmctf-vote skip".to_string()),
+                },
+                VoteEntry {
+                    label: "Jump to specific map".to_string(),
+                    command: Some("lmctf-vote jump".to_string()),
+                },
+                VoteEntry {
+                    label: "Referee a player".to_string(),
+                    command: Some("lmctf-vote ref".to_string()),
                 },
                 VoteEntry {
                     label: "Vote:     Idle".to_string(),
@@ -173,10 +223,27 @@ impl LmctfVote {
                 100 - percentage
             ));
         } else {
-            lines.push(format!(
-                "Vote to skip level Passes with {percentage} percent majority\n"
-            ));
+            match self.kind {
+                LmctfVoteKind::Skip => {
+                    lines.push(format!(
+                        "Vote to skip level Passes with {percentage} percent majority\n"
+                    ));
+                }
+                LmctfVoteKind::JumpLevel => {
+                    lines.push(format!(
+                        "Vote to goto level Passes with {percentage} percent majority\n"
+                    ));
+                    lines.push("Too bad this feature is not done yet :P\n".to_string());
+                }
+                LmctfVoteKind::RefPlayer => {
+                    lines.push(format!(
+                        "Vote to ref player Passes with {percentage} percent majority\n"
+                    ));
+                    lines.push("Too bad this feature is not done yet :P\n".to_string());
+                }
+            }
         }
+        self.kind = LmctfVoteKind::Skip;
         lines
     }
 
@@ -241,9 +308,49 @@ impl LmctfVote {
         host.emit_menu_lmctf(actor, "LMCTF Vote Menu", &self.menu_entries(ballot));
     }
 
-    /// `start` with prints + sound + menu.
+    /// `start` (`Vote_Skip_Level`) with prints + sound + menu.
     pub fn start_host(
         &mut self,
+        host: &mut impl crate::q2_mp_ctf::Q2MpHost,
+        states: &mut std::collections::HashMap<
+            quake_contracts::identity::ActorId,
+            crate::q2_lmctf_types::LmctfPlayerState,
+        >,
+        actor: &quake_contracts::identity::ActorId,
+    ) {
+        self.start_kind_host(LmctfVoteKind::Skip, host, states, actor);
+    }
+
+    /// `Vote_Jump_Level` (`g_vote.c:59-80`) with prints + sound + menu.
+    pub fn start_jump_level_host(
+        &mut self,
+        host: &mut impl crate::q2_mp_ctf::Q2MpHost,
+        states: &mut std::collections::HashMap<
+            quake_contracts::identity::ActorId,
+            crate::q2_lmctf_types::LmctfPlayerState,
+        >,
+        actor: &quake_contracts::identity::ActorId,
+    ) {
+        self.start_kind_host(LmctfVoteKind::JumpLevel, host, states, actor);
+    }
+
+    /// `Vote_Ref_Player` (`g_vote.c:82-103`) with prints + sound + menu.
+    pub fn start_ref_player_host(
+        &mut self,
+        host: &mut impl crate::q2_mp_ctf::Q2MpHost,
+        states: &mut std::collections::HashMap<
+            quake_contracts::identity::ActorId,
+            crate::q2_lmctf_types::LmctfPlayerState,
+        >,
+        actor: &quake_contracts::identity::ActorId,
+    ) {
+        self.start_kind_host(LmctfVoteKind::RefPlayer, host, states, actor);
+    }
+
+    /// Start any LMCTF vote type with prints + sound + menu (`g_vote.c:36-103`).
+    pub fn start_kind_host(
+        &mut self,
+        kind: LmctfVoteKind,
         host: &mut impl crate::q2_mp_ctf::Q2MpHost,
         states: &mut std::collections::HashMap<
             quake_contracts::identity::ActorId,
@@ -269,15 +376,21 @@ impl LmctfVote {
             host.print("Vote has already been started\n", Some(actor), "high");
         } else {
             self.started_at = Some(host.now());
+            self.kind = kind;
             if let Some(state) = states.get_mut(actor) {
-                state.extra_flags |= BALLOT_YES;
+                state.extra_flags = (state.extra_flags & !BALLOT_NO) | BALLOT_YES;
             }
             let name = host.player_name(actor);
-            host.print(
-                &format!("{} started vote to skip level.\n", name),
-                None,
-                "high",
-            );
+            let msg = match kind {
+                LmctfVoteKind::Skip => format!("{name} started vote to skip level.\n"),
+                LmctfVoteKind::JumpLevel => {
+                    format!("{name} started vote to jump to specific level.\n")
+                }
+                LmctfVoteKind::RefPlayer => {
+                    format!("{name} started vote to referee a player.\n")
+                }
+            };
+            host.print(&msg, None, "high");
             if host.entity(actor).is_some() {
                 host.entity_sound(actor, "misc/secret.wav", 3, 1.0, 0);
             }
@@ -364,15 +477,42 @@ impl LmctfVote {
                 "high",
             );
         } else {
-            host.print(
-                &format!(
-                    "Vote to skip level Passes with {} percent majority\n",
-                    percentage
-                ),
-                None,
-                "high",
-            );
-            host.end_level(None);
+            match self.kind {
+                LmctfVoteKind::Skip => {
+                    host.print(
+                        &format!(
+                            "Vote to skip level Passes with {} percent majority\n",
+                            percentage
+                        ),
+                        None,
+                        "high",
+                    );
+                    host.end_level(None);
+                }
+                LmctfVoteKind::JumpLevel => {
+                    host.print(
+                        &format!(
+                            "Vote to goto level Passes with {} percent majority\n",
+                            percentage
+                        ),
+                        None,
+                        "high",
+                    );
+                    host.print("Too bad this feature is not done yet :P\n", None, "high");
+                }
+                LmctfVoteKind::RefPlayer => {
+                    host.print(
+                        &format!(
+                            "Vote to ref player Passes with {} percent majority\n",
+                            percentage
+                        ),
+                        None,
+                        "high",
+                    );
+                    host.print("Too bad this feature is not done yet :P\n", None, "high");
+                }
+            }
         }
+        self.kind = LmctfVoteKind::Skip;
     }
 }

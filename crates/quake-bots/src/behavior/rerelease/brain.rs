@@ -319,6 +319,7 @@ pub struct BotMovement {
     pub body_maxs: (f64, f64, f64),
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExplicitGoal {
     Point {
         owner: String,
@@ -553,6 +554,153 @@ impl BotBrain {
     /// The enemy the brain is currently fighting, or -1.
     pub fn current_target(&self) -> i32 {
         self.state.target_id
+    }
+
+    /// Capture the full 35+ field `BotBrain` checkpoint (`rerelease/checkpoint.ts`).
+    pub fn capture_checkpoint(&self) -> super::checkpoint::RereleaseBrainCheckpoint {
+        let snap = BotBrainCheckpointMemory::from_memory(&self.state);
+        super::checkpoint::RereleaseBrainCheckpoint {
+            version: 1,
+            skill: self.config.skill.clone(),
+            game_mode: self.config.game_mode.clone(),
+            memory: super::checkpoint::RereleaseBrainMemory {
+                trigger_weapon: snap.trigger_weapon,
+                trigger_held_since: snap.trigger_held_since,
+                trigger_ready_at: snap.trigger_ready_at,
+                target_id: snap.target_id,
+                goal_point: snap.goal_point,
+                goal_entity_id: snap.goal_entity_id,
+                stuck_trips: snap.stuck_trips,
+                goal_is_live: snap.goal_is_live,
+                unstick_until: snap.unstick_until,
+                press_until: snap.press_until,
+                unstick_side: snap.unstick_side,
+                explicit_goal_done: snap.explicit_goal_done,
+                explicit_goal_failed: snap.explicit_goal_failed,
+                wedge_origin: snap.wedge_origin,
+                wedge_since: snap.wedge_since,
+                last_safe_origin: snap.last_safe_origin,
+                rest_point: snap.rest_point,
+                rest_until: snap.rest_until,
+                guard_refusals: snap.guard_refusals,
+                last_guard_refused: snap.last_guard_refused,
+                gap_jumps: snap.gap_jumps,
+                hazard_frames: snap.hazard_frames,
+                own_objective_home: snap.own_objective_home,
+                enemy_objective_home: snap.enemy_objective_home,
+                objective_role: snap.objective_role,
+                touch_goal: snap.touch_goal,
+                hold_position: snap.hold_position,
+                gate_shoot_at: snap.gate_shoot_at,
+                gate_fired_at: snap.gate_fired_at,
+                coop_regrouping: snap.coop_regrouping,
+                coop_regroup_at: snap.coop_regroup_at,
+                coop_regroup_until: snap.coop_regroup_until,
+                level_started: snap.level_started,
+                check_six_until: snap.check_six_until,
+                check_six_yaw: snap.check_six_yaw,
+                check_six_next_at: snap.check_six_next_at,
+                roam_point: snap.roam_point,
+                roam_until: snap.roam_until,
+                spawned_once: snap.spawned_once,
+                last_weapon_number: snap.last_weapon_number,
+                dead_since: snap.dead_since,
+                respawn_wait: snap.respawn_wait,
+                respawn_press: snap.respawn_press,
+                aim: snap.aim,
+                path_state: snap.path_state,
+                awareness: snap.awareness,
+                unreachable_until: snap.unreachable_until,
+                objective_home: snap.objective_home,
+                said_this_level: snap.said_this_level,
+                explicit_goal: self.explicit_goal.clone(),
+                last_cmd: snap.last_cmd,
+            },
+        }
+    }
+
+    /// Capture the full `BotBrain` checkpoint as JSON (`write_brain_checkpoint`).
+    pub fn capture_checkpoint_json(&self) -> serde_json::Value {
+        super::checkpoint::write_brain_checkpoint(&self.capture_checkpoint())
+    }
+
+    /// Restore all 35+ `BotBrain` fields from a decoded `RereleaseBrainCheckpoint`.
+    pub fn restore_checkpoint(
+        &mut self,
+        checkpoint: &super::checkpoint::RereleaseBrainCheckpoint,
+    ) -> Result<(), String> {
+        if checkpoint.version != 1 {
+            return Err(format!(
+                "bot.rerelease: unsupported brain checkpoint version {}",
+                checkpoint.version
+            ));
+        }
+        self.config.skill = checkpoint.skill.clone();
+        self.settings_skill = checkpoint.skill.clone();
+        self.set_game_mode(checkpoint.game_mode.clone());
+        let mem = &checkpoint.memory;
+        self.state.trigger_weapon = mem.trigger_weapon;
+        self.state.trigger_held_since = mem.trigger_held_since;
+        self.state.trigger_ready_at = mem.trigger_ready_at;
+        self.state.target_id = mem.target_id;
+        self.state.goal_point = mem.goal_point;
+        self.state.goal_entity_id = mem.goal_entity_id;
+        self.state.stuck_trips = mem.stuck_trips;
+        self.state.goal_is_live = mem.goal_is_live;
+        self.state.unstick_until = mem.unstick_until;
+        self.state.press_until = mem.press_until;
+        self.state.unstick_side = mem.unstick_side;
+        self.state.explicit_goal_done = mem.explicit_goal_done;
+        self.state.explicit_goal_failed = mem.explicit_goal_failed;
+        self.state.wedge_origin = mem.wedge_origin;
+        self.state.wedge_since = mem.wedge_since;
+        self.state.last_safe_origin = mem.last_safe_origin;
+        self.state.rest_point = mem.rest_point;
+        self.state.rest_until = mem.rest_until;
+        self.state.guard_refusals = mem.guard_refusals;
+        self.state.last_guard_refused = mem.last_guard_refused;
+        self.state.gap_jumps = mem.gap_jumps;
+        self.state.hazard_frames = mem.hazard_frames;
+        self.state.own_objective_home = mem.own_objective_home;
+        self.state.enemy_objective_home = mem.enemy_objective_home;
+        self.state.objective_role = mem.objective_role.clone();
+        self.state.touch_goal = mem.touch_goal;
+        self.state.hold_position = mem.hold_position;
+        self.state.gate_shoot_at = mem.gate_shoot_at;
+        self.state.gate_fired_at = mem.gate_fired_at;
+        self.state.coop_regrouping = mem.coop_regrouping;
+        self.state.coop_regroup_at = mem.coop_regroup_at;
+        self.state.coop_regroup_until = mem.coop_regroup_until;
+        self.state.level_started = mem.level_started;
+        self.state.check_six_until = mem.check_six_until;
+        self.state.check_six_yaw = mem.check_six_yaw;
+        self.state.check_six_next_at = mem.check_six_next_at;
+        self.state.roam_point = mem.roam_point;
+        self.state.roam_until = mem.roam_until;
+        self.state.spawned_once = mem.spawned_once;
+        self.state.last_weapon_number = mem.last_weapon_number;
+        self.state.dead_since = mem.dead_since;
+        self.state.respawn_wait = mem.respawn_wait;
+        self.state.respawn_press = mem.respawn_press;
+        self.state.aim = mem.aim.clone();
+        self.state.path_state = mem.path_state.clone();
+        self.state.awareness = mem.awareness.iter().cloned().collect();
+        self.state.unreachable_until = mem.unreachable_until.iter().copied().collect();
+        self.state.objective_home = mem.objective_home.iter().copied().collect();
+        self.state.said_this_level = mem.said_this_level.iter().cloned().collect();
+        self.explicit_goal = mem.explicit_goal.clone();
+        self.state.last_cmd = mem.last_cmd.clone();
+        self.planned_goal = None;
+        self.failed_plan_goal = None;
+        self.hazard_cache.borrow_mut().clear();
+        *self.hazard_nodes_key.borrow_mut() = None;
+        Ok(())
+    }
+
+    /// Restore `BotBrain` directly from a JSON checkpoint payload (`read_brain_checkpoint`).
+    pub fn restore_checkpoint_json(&mut self, value: &serde_json::Value) -> Result<(), String> {
+        let decoded = super::checkpoint::read_brain_checkpoint(value)?;
+        self.restore_checkpoint(&decoded)
     }
 }
 
@@ -2942,7 +3090,7 @@ pub const BOT_GAME_HORDE: &str = "horde";
 pub const BOT_GAME_CTF: &str = "ctf";
 
 /// Bot game mode (`BotGameModeT`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BotGameMode {
     pub game_type: String,
     pub weapon_stay: bool,

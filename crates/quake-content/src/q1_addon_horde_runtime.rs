@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_horde_runtime;` to lib.rs (orchestrator step).
 //! Official horde mode (`src/content/q1/addons/horde/index.ts` `Q1Horde` +
 //! `registerQ1Horde`, `horde/loot.ts`, `horde/types.ts`).
 //! Pure kernels (squad selection, `horde_squad`/`chooseHordeSquad`) live in

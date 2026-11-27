@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 port-absence kernels and type shapes.
 //! Port of the named gaps in `src/content/q2/base/monsters/common.ts`

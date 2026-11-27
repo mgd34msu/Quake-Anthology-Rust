@@ -16,6 +16,7 @@ pub struct BotAimingSettings {
     pub modifier_damping_scalar: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct BotAimState {
     pub pitch: f64,
     pub yaw: f64,

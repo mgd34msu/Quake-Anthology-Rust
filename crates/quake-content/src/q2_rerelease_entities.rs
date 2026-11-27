@@ -195,6 +195,11 @@ pub const RERELEASE_ENTITY_CLASSNAMES: &[&str] = &[
     "target_achievement",
     "target_story",
     "target_healthbar",
+    "func_animation",
+    "info_nav_lock",
+    "misc_hologram",
+    "misc_lavaball",
+    "misc_player_mannequin",
 ];
 
 /// Deathmatch-removed entity classnames (`Q2RereleaseEntities::spawn`).
@@ -257,17 +262,24 @@ pub const ENTITY_USE: &[&str] = &[
 // `callbacks` keys.
 // ---------------------------------------------------------------------------
 
-/// `Q2RereleaseEntities::callbacks` think keys (TS order).
+/// `Q2RereleaseEntities::callbacks` think keys (TS order + rerelease/q64 entities).
 pub const ENTITY_THINK_FULL: &[&str] = &[
     "rr.info_world_text_think",
     "rr.target_poi_setup",
     "rr.trigger_coop_relay_think",
     "rr.target_crossunit_target_think",
     "rr.check_target_healthbar",
+    "rr.misc_hologram_think",
+    "rr.fire_fly",
+    "rr.misc_player_mannequin_think",
 ];
-/// `Q2RereleaseEntities::callbacks` touch keys (TS order).
-pub const ENTITY_TOUCH_FULL: &[&str] = &["rr.trigger_flashlight_touch", "rr.trigger_fog_touch"];
-/// `Q2RereleaseEntities::callbacks` use keys (TS order).
+/// `Q2RereleaseEntities::callbacks` touch keys (TS order + lavaball touch).
+pub const ENTITY_TOUCH_FULL: &[&str] = &[
+    "rr.trigger_flashlight_touch",
+    "rr.trigger_fog_touch",
+    "rr.fire_touch",
+];
+/// `Q2RereleaseEntities::callbacks` use keys (TS order + rerelease entities).
 pub const ENTITY_USE_FULL: &[&str] = &[
     "rr.misc_flare_use",
     "rr.info_world_text_use",
@@ -281,6 +293,9 @@ pub const ENTITY_USE_FULL: &[&str] = &[
     "rr.use_target_story",
     "rr.use_target_healthbar",
     "rr.use_target_changelevel",
+    "rr.func_animation_use",
+    "rr.info_nav_lock_use",
+    "rr.misc_player_mannequin_use",
 ];
 
 /// World-text billboard yaw sentinel (`body.angles.y === -3`).
@@ -1640,6 +1655,54 @@ pub fn spawn_binding(
                 ..empty
             }
         }
+        "func_animation" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            use_callback: Some("rr.func_animation_use"),
+            ..empty
+        },
+        "info_nav_lock" => {
+            if !has_targetname || target.is_empty() {
+                return SpawnBinding {
+                    outcome: SpawnOutcome::Remove,
+                    diagnostic: Some(if !has_targetname {
+                        NAV_LOCK_MISSING_TARGETNAME_DIAG
+                    } else {
+                        NAV_LOCK_MISSING_TARGET_DIAG
+                    }),
+                    ..empty
+                };
+            }
+            SpawnBinding {
+                outcome: SpawnOutcome::Create,
+                hidden: true,
+                use_callback: Some("rr.info_nav_lock_use"),
+                ..empty
+            }
+        }
+        "misc_hologram" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            think_callback: Some("rr.misc_hologram_think"),
+            think_scheduled: true,
+            ..empty
+        },
+        "misc_lavaball" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            think_callback: Some("rr.fire_fly"),
+            think_scheduled: true,
+            think_delay: LAVABALL_MAX_DELAY,
+            ..empty
+        },
+        "misc_player_mannequin" => SpawnBinding {
+            outcome: SpawnOutcome::Create,
+            use_callback: if has_targetname {
+                Some("rr.misc_player_mannequin_use")
+            } else {
+                None
+            },
+            think_callback: Some("rr.misc_player_mannequin_think"),
+            think_scheduled: true,
+            ..empty
+        },
         _ => empty,
     }
 }
@@ -1911,5 +1974,404 @@ impl EntitiesMachine {
             wait,
             delay,
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Missing KEX Rerelease / Q64 entities (`g_misc.cpp`, `bots/bot_utils.cpp`):
+// `func_animation`, `info_nav_lock`, `misc_hologram`, `misc_lavaball`,
+// `misc_player_mannequin`.
+// ---------------------------------------------------------------------------
+
+/// `func_animation` start-on spawnflag (`SPAWNFLAG_ANIMATION_START_ON = 1`).
+pub const SPAWNFLAG_ANIMATION_START_ON: i32 = 1;
+/// `info_nav_lock` diagnostics (`bot_utils.cpp:399-409`).
+pub const NAV_LOCK_MISSING_TARGETNAME_DIAG: &str = "info_nav_lock missing targetname\n";
+pub const NAV_LOCK_MISSING_TARGET_DIAG: &str = "info_nav_lock missing target\n";
+/// `SVF_DOOR` server flag checked by `info_nav_lock_use` (`bot_utils.cpp:386`).
+pub const SVF_DOOR: i32 = 0x0000_0200;
+/// `FL_LOCKED` flag toggled by `info_nav_lock_use` (`bot_utils.cpp:391`).
+pub const FL_LOCKED: i32 = 0x0001_0000;
+/// `misc_hologram` constants (`g_misc.cpp:2175-2193`).
+pub const HOLOGRAM_MODEL: &str = "models/ships/strogg1/tris.md2";
+pub const HOLOGRAM_BOUNDS: ([f64; 3], [f64; 3]) = ([-16.0, -16.0, 0.0], [16.0, 16.0, 32.0]);
+pub const HOLOGRAM_SCALE: f64 = 0.75;
+/// `EF_HOLOGRAM` effect bit (`g_misc.cpp:2187`).
+pub const EF_HOLOGRAM: i32 = 0x2000_0000;
+/// `misc_lavaball` constants (`g_misc.cpp:2201-2250`).
+pub const SPAWNFLAG_LAVABALL_NO_EXPLODE: i32 = 1;
+pub const LAVABALL_DEFAULT_SPEED: f64 = 185.0;
+pub const LAVABALL_DAMAGE: f64 = 20.0;
+pub const LAVABALL_MAX_DELAY: f64 = 5.0;
+pub const LAVABALL_LIFETIME: f64 = 5.0;
+pub const LAVABALL_MODEL: &str = "models/objects/gibs/sm_meat/tris.md2";
+pub const EF_FIREBALL: i32 = 0x0800_0000;
+pub const RF_MINLIGHT: i32 = 1;
+pub const CONTENTS_LAVA: i32 = 8;
+/// `misc_player_mannequin` gesture constants (`g_misc.cpp:2365-2529`).
+pub const MANNEQUIN_BOUNDS: ([f64; 3], [f64; 3]) = ([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]);
+pub const MANNEQUIN_YAW_SPEED: f64 = 30.0;
+pub const MANNEQUIN_STAND_FIRST: i32 = 0;
+pub const MANNEQUIN_STAND_LAST: i32 = 39;
+
+/// `func_animation` bmodel animation state (`SP_func_animation`, `g_misc.cpp:786-815`,
+/// `G_RunBmodelAnimation`, `g_phys.cpp:880`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FuncAnimationState {
+    pub enabled: bool,
+    pub alternate: bool,
+    pub start: i32,
+    pub end: i32,
+    pub alt_start: i32,
+    pub alt_end: i32,
+    pub speed_ms: f64,
+    pub alt_speed_ms: f64,
+    pub nowait: bool,
+    pub alt_nowait: bool,
+    pub frame: i32,
+    pub next_change: f64,
+}
+
+impl FuncAnimationState {
+    /// `SP_func_animation`: returns `None` when `!enabled` (entity freed).
+    pub fn spawn(
+        enabled: bool,
+        spawnflags: i32,
+        start: i32,
+        end: i32,
+        alt_start: i32,
+        alt_end: i32,
+        speed_ms: f64,
+        alt_speed_ms: f64,
+        nowait: bool,
+        alt_nowait: bool,
+    ) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        let alternate = (spawnflags & SPAWNFLAG_ANIMATION_START_ON) != 0;
+        let frame = if alternate { alt_start } else { start };
+        Some(Self {
+            enabled,
+            alternate,
+            start,
+            end,
+            alt_start,
+            alt_end,
+            speed_ms,
+            alt_speed_ms,
+            nowait,
+            alt_nowait,
+            frame,
+            next_change: 0.0,
+        })
+    }
+
+    /// `func_animation_use` (`g_misc.cpp:788-791`): toggles primary/alternate animation track.
+    pub fn use_toggle(&mut self) {
+        self.alternate = !self.alternate;
+    }
+
+    /// `G_RunBmodelAnimation`: advance `frame` along the active track when `now >= next_change`.
+    pub fn step(&mut self, now: f64) -> i32 {
+        if !self.enabled || now < self.next_change {
+            return self.frame;
+        }
+        let (first, last, speed, nowait) = if self.alternate {
+            (
+                self.alt_start,
+                self.alt_end,
+                self.alt_speed_ms,
+                self.alt_nowait,
+            )
+        } else {
+            (self.start, self.end, self.speed_ms, self.nowait)
+        };
+        if self.frame < first || self.frame >= last {
+            self.frame = first;
+        } else {
+            self.frame += 1;
+        }
+        let step_s = if speed > 0.0 {
+            speed / 1000.0
+        } else if nowait {
+            0.0
+        } else {
+            0.1
+        };
+        self.next_change = now + step_s;
+        self.frame
+    }
+}
+
+/// `info_nav_lock_use` (`bot_utils.cpp:382-393`): toggle `FL_LOCKED` on a targeted entity
+/// only if `SVF_DOOR` is set; returns `Err` diagnostic for non-door targets.
+pub fn nav_lock_toggle_door(svflags: i32, flags: i32) -> Result<i32, &'static str> {
+    if (svflags & SVF_DOOR) == 0 {
+        return Err("info_nav_lock tried targeting a non-SVF_DOOR");
+    }
+    Ok(flags ^ FL_LOCKED)
+}
+
+/// `misc_hologram` alpha flicker (`frandom(0.2f, 0.6f)`, `g_misc.cpp:2175, 2190`).
+pub fn hologram_alpha(unit_random: f64) -> f64 {
+    0.2 + unit_random.clamp(0.0, 1.0) * 0.4
+}
+
+/// `misc_hologram` think step (`g_misc.cpp:2170-2176`): updates yaw (+100 deg/s * dt) and alpha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HologramStep {
+    pub yaw: f64,
+    pub alpha: f64,
+}
+
+pub fn misc_hologram_think(yaw: f64, frame_seconds: f64, unit_random: f64) -> HologramStep {
+    HologramStep {
+        yaw: (yaw + 100.0 * frame_seconds) % 360.0,
+        alpha: hologram_alpha(unit_random),
+    }
+}
+
+/// Spawned fireball parameters emitted by `misc_lavaball` `fire_fly` (`g_misc.cpp:2220-2241`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LavaballShot {
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub avelocity: [f64; 3],
+    pub spawnflags: i32,
+    pub model: &'static str,
+    pub effects: i32,
+    pub renderfx: i32,
+    pub lifetime: f64,
+    pub next_spawner_delay: f64,
+}
+
+/// `SP_misc_lavaball` speed default (`g_misc.cpp:2248-2249`).
+pub fn lavaball_speed(speed: f64) -> f64 {
+    if speed == 0.0 {
+        LAVABALL_DEFAULT_SPEED
+    } else {
+        speed
+    }
+}
+
+/// `fire_fly` (`g_misc.cpp:2220-2241`): `crandoms` are five `[-1, 1]` draws,
+/// `unit_vel_z` and `unit_next_delay` are `[0, 1]` draws.
+pub fn lavaball_fire_fly(
+    origin: [f64; 3],
+    speed: f64,
+    spawnflags: i32,
+    crandom_vx: f64,
+    crandom_vy: f64,
+    crandom_avel: [f64; 3],
+    unit_vel_z: f64,
+    unit_next_delay: f64,
+) -> LavaballShot {
+    let eff_speed = lavaball_speed(speed);
+    LavaballShot {
+        origin,
+        velocity: [
+            crandom_vx * 50.0,
+            crandom_vy * 50.0,
+            eff_speed * 1.75 + unit_vel_z * 200.0,
+        ],
+        avelocity: [
+            crandom_avel[0] * 360.0,
+            crandom_avel[1] * 360.0,
+            crandom_avel[2] * 360.0,
+        ],
+        spawnflags,
+        model: LAVABALL_MODEL,
+        effects: EF_FIREBALL,
+        renderfx: RF_MINLIGHT,
+        lifetime: LAVABALL_LIFETIME,
+        next_spawner_delay: unit_next_delay * LAVABALL_MAX_DELAY,
+    }
+}
+
+/// `fire_touch` outcome (`g_misc.cpp:2203-2218`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LavaballTouchOutcome {
+    pub damage: f64,
+    pub explode: bool,
+    pub free: bool,
+}
+
+/// `fire_touch`: `NO_EXPLODE` frees immediately; otherwise deals 20 dmg if `other_takedamage`,
+/// frees silently in `CONTENTS_LAVA`, else explodes (`BecomeExplosion1`).
+pub fn lavaball_touch(
+    spawnflags: i32,
+    other_takedamage: bool,
+    point_contents: i32,
+) -> LavaballTouchOutcome {
+    if (spawnflags & SPAWNFLAG_LAVABALL_NO_EXPLODE) != 0 {
+        return LavaballTouchOutcome {
+            damage: 0.0,
+            explode: false,
+            free: true,
+        };
+    }
+    let damage = if other_takedamage {
+        LAVABALL_DAMAGE
+    } else {
+        0.0
+    };
+    let in_lava = (point_contents & CONTENTS_LAVA) != 0;
+    LavaballTouchOutcome {
+        damage,
+        explode: !in_lava,
+        free: true,
+    }
+}
+
+/// `SetupMannequinModel` resolved paths (`g_misc.cpp:2427-2480`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MannequinModelSetup {
+    pub skinnum: i32,
+    pub model: String,
+    pub weapon_model: String,
+    pub skin_configstring: String,
+}
+
+/// Resolve `misc_player_mannequin` model, weapon, skin configstring, and skinnum
+/// (`g_misc.cpp:2427-2480`, `max_clients` defaults to 256 in rerelease).
+pub fn setup_mannequin_model(
+    model_type: i32,
+    weapon: Option<&str>,
+    skin: Option<&str>,
+    max_clients: i32,
+) -> MannequinModelSetup {
+    let (skinnum, model_name, default_skin) = match model_type {
+        2 => (max_clients - 2, "male", "rampage"),
+        3 => (max_clients - 3, "cyborg", "oni911"),
+        _ => (max_clients - 1, "female", "venus"),
+    };
+    let weapon_name = weapon.filter(|s| !s.is_empty()).unwrap_or("w_hyperblaster");
+    let skin_name = skin.filter(|s| !s.is_empty()).unwrap_or(default_skin);
+    MannequinModelSetup {
+        skinnum,
+        model: format!("players/{model_name}/tris.md2"),
+        weapon_model: format!("players/{model_name}/{weapon_name}.md2"),
+        skin_configstring: format!("mannequin\\{model_name}/{skin_name}"),
+    }
+}
+
+/// Gesture frame ranges for `misc_player_mannequin_use` (`g_misc.cpp:2365-2397`).
+pub fn mannequin_gesture_range(gesture: i32) -> Option<(i32, i32)> {
+    match gesture {
+        0 => Some((72, 83)),   // GESTURE_FLIP_OFF (FRAME_flip01..=FRAME_flip12)
+        1 => Some((84, 94)),   // GESTURE_SALUTE (FRAME_salute01..=FRAME_salute11)
+        2 => Some((95, 111)),  // GESTURE_TAUNT (FRAME_taunt01..=FRAME_taunt17)
+        3 => Some((112, 122)), // GESTURE_WAVE (FRAME_wave01..=FRAME_wave11)
+        4 => Some((123, 134)), // GESTURE_POINT (FRAME_point01..=FRAME_point12)
+        _ => None,
+    }
+}
+
+/// Live state machine for `misc_player_mannequin` (`g_misc.cpp:2399-2529`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerMannequinState {
+    pub frame: i32,
+    pub next_frame: i32,
+    pub gesture_active: bool,
+    pub gesture_kind: i32,
+    pub teleport_time: f64,
+    pub scale: f64,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub yaw: f64,
+    pub ideal_yaw: f64,
+    pub enemy: Option<i32>,
+    pub setup: MannequinModelSetup,
+}
+
+impl PlayerMannequinState {
+    /// `SP_misc_player_mannequin` (`g_misc.cpp:2494-2529`).
+    pub fn spawn(
+        now: f64,
+        model_type: i32,
+        gesture_kind: i32,
+        weapon: Option<&str>,
+        skin: Option<&str>,
+        radius_scale: f64,
+        ai_model_scale: f64,
+        max_clients: i32,
+    ) -> Self {
+        let scale = if ai_model_scale > 0.0 {
+            ai_model_scale
+        } else if radius_scale > 0.0 {
+            radius_scale
+        } else {
+            1.0
+        };
+        let bounds_min = [
+            MANNEQUIN_BOUNDS.0[0] * scale,
+            MANNEQUIN_BOUNDS.0[1] * scale,
+            MANNEQUIN_BOUNDS.0[2] * scale,
+        ];
+        let bounds_max = [
+            MANNEQUIN_BOUNDS.1[0] * scale,
+            MANNEQUIN_BOUNDS.1[1] * scale,
+            MANNEQUIN_BOUNDS.1[2] * scale,
+        ];
+        Self {
+            frame: MANNEQUIN_STAND_FIRST,
+            next_frame: MANNEQUIN_STAND_LAST,
+            gesture_active: false,
+            gesture_kind,
+            teleport_time: now + 0.1,
+            scale,
+            bounds_min,
+            bounds_max,
+            yaw: 0.0,
+            ideal_yaw: 0.0,
+            enemy: None,
+            setup: setup_mannequin_model(model_type, weapon, skin, max_clients),
+        }
+    }
+
+    /// `misc_player_mannequin_use`: trigger gesture and turn toward `activator`.
+    pub fn trigger(&mut self, activator: Option<i32>) {
+        if let Some((start, end)) = mannequin_gesture_range(self.gesture_kind) {
+            self.frame = start;
+            self.next_frame = end;
+            self.gesture_active = true;
+            self.enemy = activator;
+        }
+    }
+
+    /// `misc_player_mannequin_think`: advances animation at 10Hz and faces `enemy`.
+    pub fn think(&mut self, now: f64, self_origin: [f64; 3], enemy_origin: Option<[f64; 3]>) {
+        if self.teleport_time <= now {
+            self.frame += 1;
+            if !self.gesture_active {
+                if self.frame > MANNEQUIN_STAND_LAST {
+                    self.frame = MANNEQUIN_STAND_FIRST;
+                }
+            } else if self.frame > self.next_frame {
+                self.frame = MANNEQUIN_STAND_FIRST;
+                self.gesture_active = false;
+                self.enemy = None;
+            }
+            self.teleport_time = now + 0.1;
+        }
+        if let (Some(_), Some(target)) = (self.enemy, enemy_origin) {
+            let dx = target[0] - self_origin[0];
+            let dy = target[1] - self_origin[1];
+            let mut yaw = dy.atan2(dx).to_degrees();
+            if yaw < 0.0 {
+                yaw += 360.0;
+            }
+            self.ideal_yaw = yaw;
+            let mut diff = self.ideal_yaw - self.yaw;
+            while diff > 180.0 {
+                diff -= 360.0;
+            }
+            while diff < -180.0 {
+                diff += 360.0;
+            }
+            let step = diff.clamp(-MANNEQUIN_YAW_SPEED, MANNEQUIN_YAW_SPEED);
+            self.yaw = (self.yaw + step).rem_euclid(360.0);
+        }
     }
 }

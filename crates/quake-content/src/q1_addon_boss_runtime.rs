@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_addon_boss_runtime;` to lib.rs (orchestrator step).
 //! MG3 monster AI core and boss/sacrifice/oldnew-children register layer
 //! (`monsters/ai/controller.ts` `Mg3Monster`, `monsters/startup.ts`,
 //! `monsters/bosses/registry.ts`, `monsters/bosses/ghost.ts`, `orb.ts`,

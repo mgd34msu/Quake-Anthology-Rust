@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_combat_bridge;` to lib.rs (orchestrator step).
 //! Q3 combat bridge: pure core of
 //! `src/content/q3/base/combat-bridge.ts` (`Q3CombatBridge`).
 //!

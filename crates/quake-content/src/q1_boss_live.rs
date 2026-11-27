@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_boss_live;` to lib.rs (orchestrator step).
 //! Boss live layer: `src/content/q1/addons/monsters/bosses/{final,oldnew,
 //! oldnew-children,oldnew-projectiles}.ts` (live classes), plus
 //! `src/content/q1/base/{rules,player}.ts` live classes,

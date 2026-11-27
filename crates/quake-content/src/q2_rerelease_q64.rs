@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_q64;` to lib.rs (orchestrator step).
 //! Q2 rerelease Q64 kernels. Pure core of
 //! `src/content/q2/rerelease/q64/index.ts`
 //! (`Q2RereleaseQ64`: `target_camera`, `func_eye`, `func_spinning`,

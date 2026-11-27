@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod mod_selection_set;` to lib.rs (orchestrator step).
 //! Dependency-ordered mod selection set.
 //! Port of `src/content/mods/selection.ts` (`ModSelectionSet`).
 //!

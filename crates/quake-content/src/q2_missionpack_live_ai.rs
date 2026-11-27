@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_missionpack_live_ai;` to lib.rs (orchestrator step).
 //! Q2 missionpack monster AI think/trace live layer. Port of the think,
 //! checkAttack, attack, pain, die and callback state machines in
 //! `src/content/q2/missionpacks/monsters/{gekk,medic,carrier,stalker,widow,widow2,turret,fixbot,rogue-variants,xatrix-variants}.ts`

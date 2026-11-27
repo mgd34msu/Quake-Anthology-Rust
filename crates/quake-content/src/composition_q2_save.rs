@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 composition save sub-state decode matrix.
 //! Port of the decode side of `src/content/composition/q2/save.ts`

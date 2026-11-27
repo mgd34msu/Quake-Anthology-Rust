@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_live_classes;` to lib.rs (orchestrator step).
 //! MG3/boss live classes as real structs with state machines over the
 //! existing kernels: `Mg3Monster` (`monsters/ai/controller.ts`),
 //! `Q1FinalBoss` (`monsters/bosses/final.ts`), `Q1Oldnew`

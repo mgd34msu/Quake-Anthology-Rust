@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_missionpack_world_live;` to lib.rs (orchestrator step).
 //! Mission-pack world live layer (`src/content/q1/missionpacks/world/`).
 //! Ports `hipnotic-particles.ts`, `hipnotic-triggers.ts`, `rogue-runes.ts`
 //! and `index.ts` (`Q1MissionpackWorld` orchestration) over

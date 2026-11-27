@@ -10,8 +10,6 @@
 //! `DamageRuntime`, `DeathRuntime`, `MissileRuntime`,
 //! `PersonalPortalRuntime` and `Q3RankingReports`.
 //!
-//! NEEDS-LIB-REGISTRATION:
-//! `pub mod q3_game_runtime;` in `crates/quake-content/src/lib.rs`
 //! (alphabetical among the `q3_*` entries).
 
 use crate::game_state;
