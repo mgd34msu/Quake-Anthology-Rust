@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod gl_programs_table;` to crates/quake-core/src/lib.rs (orchestrator-owned; this task must not edit lib.rs).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! GL program procedure table.
 //! Port of `src/platform/gl-programs.ts` (`loadGlPrograms`): the

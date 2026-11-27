@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_font_draw;` to crates/quake-core/src/lib.rs (orchestrator step).
 //! Q3 font draw helpers.
 //! Port of `src/text/q3-font.ts` draw helpers over
 //! [`crate::text_registry::RegisteredFont`]: fixed-string painting,

@@ -18,8 +18,11 @@ use quake_render::textures::SceneAssetReader;
 
 /// Embedded custom artwork copied directly from Quake Anthology (`assets/ui/`).
 const MAIN_MENU_BG_PNG: &[u8] = include_bytes!("../../../assets/ui/main-menu-background.png");
+#[cfg(test)]
 const SUB_MENU_BG_PNG: &[u8] = include_bytes!("../../../assets/ui/menu-background.png");
+#[cfg(test)]
 const MENU_PANEL_PNG: &[u8] = include_bytes!("../../../assets/ui/menu-panel.png");
+#[cfg(test)]
 const MENU_FOCUS_PNG: &[u8] = include_bytes!("../../../assets/ui/menu-focus.png");
 const SPLASH_TITLE_PNG: &[u8] = include_bytes!("../../../assets/ui/title.png");
 
@@ -28,28 +31,10 @@ pub fn decode_splash_title() -> Result<PngImage, String> {
     decode_png(SPLASH_TITLE_PNG, "assets/ui/title.png").map_err(|e| e.to_string())
 }
 
-/// Nine-slice frame metadata (matches `MenuArtFrame` in `src/ui/common/art-manifest.ts`).
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct NineSliceArt {
-    pub image: Rc<RendererImage>,
-    pub region_w: f32,
-    pub region_h: f32,
-    pub uv_min: [f32; 2],
-    pub uv_max: [f32; 2],
-    pub border: [f32; 4], // left, top, right, bottom in source pixels
-    pub border_scale: f32,
-}
-
 /// Uploaded menu artwork textures.
-#[allow(dead_code)]
 pub struct MenuArtTextures {
     pub main_bg: Rc<RendererImage>,
     pub main_bg_size: (u32, u32),
-    pub sub_bg: Rc<RendererImage>,
-    pub sub_bg_size: (u32, u32),
-    pub panel: NineSliceArt,
-    pub focus: NineSliceArt,
 }
 
 fn register_embedded_png(
@@ -82,42 +67,16 @@ fn register_embedded_png(
     ))
 }
 
-/// Decode and register all custom Quake Anthology menu artwork textures.
+/// Decode and register custom Quake Anthology menu artwork textures.
 pub fn load_menu_art_textures(images: &Rc<SceneImageRegistry>) -> Result<MenuArtTextures, String> {
     let (main_bg, mw, mh) = register_embedded_png(
         images,
         "assets/ui/main-menu-background.png",
         MAIN_MENU_BG_PNG,
     )?;
-    let (sub_bg, sw, sh) =
-        register_embedded_png(images, "assets/ui/menu-background.png", SUB_MENU_BG_PNG)?;
-    let (panel_img, _, _) =
-        register_embedded_png(images, "assets/ui/menu-panel.png", MENU_PANEL_PNG)?;
-    let (focus_img, _, _) =
-        register_embedded_png(images, "assets/ui/menu-focus.png", MENU_FOCUS_PNG)?;
     Ok(MenuArtTextures {
         main_bg,
         main_bg_size: (mw, mh),
-        sub_bg,
-        sub_bg_size: (sw, sh),
-        panel: NineSliceArt {
-            image: panel_img,
-            region_w: 1254.0,
-            region_h: 1254.0,
-            uv_min: [0.0, 0.0],
-            uv_max: [1.0, 1.0],
-            border: [160.0, 160.0, 160.0, 160.0],
-            border_scale: 0.2,
-        },
-        focus: NineSliceArt {
-            image: focus_img,
-            region_w: 2172.0,
-            region_h: 633.0,
-            uv_min: [0.0, 68.0 / 724.0],
-            uv_max: [1.0, 701.0 / 724.0],
-            border: [96.0, 96.0, 96.0, 96.0],
-            border_scale: 0.0625,
-        },
     })
 }
 
@@ -127,8 +86,6 @@ pub struct ProportionalFont {
     pub atlas_w: f32,
     pub atlas_h: f32,
     pub line_height: f32,
-    #[allow(dead_code)]
-    pub px_size: f32,
     pub glyphs: BTreeMap<u32, AtlasRect>,
 }
 
@@ -196,7 +153,6 @@ fn build_ttf_font(
         atlas_w: atlas.width as f32,
         atlas_h: atlas.height as f32,
         line_height: atlas.line_height.max(1) as f32,
-        px_size: px as f32,
         glyphs: atlas.glyphs,
     })
 }

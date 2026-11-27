@@ -1232,7 +1232,6 @@ pub struct SeatConsole {
     pub buffer: ConsoleBuffer,
     seat: SeatId,
     dialect: CommandDialect,
-    #[allow(dead_code)]
     context: CommandContext,
     host: Arc<dyn SeatConsoleHost>,
     keys: std::collections::HashSet<i64>,
@@ -1245,11 +1244,15 @@ pub struct SeatConsole {
 }
 
 impl SeatConsole {
+    pub fn command_context(&self) -> &CommandContext {
+        &self.context
+    }
+
     /// New console (errors when the context belongs to another session).
     pub fn new(
         seat: SeatId,
         dialect: CommandDialect,
-        #[allow(dead_code)] context: CommandContext,
+        context: CommandContext,
         host: Arc<dyn SeatConsoleHost>,
         staged: bool,
     ) -> Result<Self, String> {
