@@ -625,19 +625,15 @@ impl<'a> ServerMessageCursor<'a> {
                 }
                 if opcode == SERVER_OPCODE_BASELINE as i64 {
                     let number = self.reader.read_bits(10)? as i32;
-                    let target = (context.baseline)(number).unwrap_or_else(|| EntityState::zero(0));
                     let mut diagnostics = self.diagnostics.as_mut();
-                    read_delta_entity(
+                    let entity = read_delta_entity(
                         &mut self.reader,
                         &EntityState::zero(0),
                         number,
                         &mut diagnostics,
                     )?;
                     return Ok(ServerMessageStep::GamestateEntry {
-                        entry: GamestateEntry::Baseline {
-                            number,
-                            entity: target,
-                        },
+                        entry: GamestateEntry::Baseline { number, entity },
                     });
                 }
                 return Err(format!("Invalid gamestate opcode {opcode}"));

@@ -30,7 +30,7 @@ use quake_network::q2_codec_dispatch::{
 };
 use quake_network::q2_constants::{
     PROTOCOL_VERSION, PROTOCOL_VERSION_Q2PRO, PROTOCOL_VERSION_R1Q2, PROTOCOL_VERSION_RERELEASE,
-    SVC_SERVERDATA,
+    PROTOCOL_VERSION_RERELEASE_CLASSIC, SVC_SERVERDATA,
 };
 use quake_network::q2_message::{create_message, msg_read_byte, msg_read_long};
 use quake_network::q2_pro_codec::Q2ProCodec;
@@ -38,6 +38,7 @@ use quake_network::q2_r1_codec::{read_r1q2_server_data, write_r1q2_server_data};
 use quake_network::q2_rerelease_codec::{
     read_server_data as read_rerelease_server_data,
     write_server_data as write_rerelease_server_data,
+    write_server_data_classic as write_rerelease_server_data_classic,
 };
 use quake_network::q2_vanilla::{
     read_server_data as read_vanilla_server_data, write_server_data as write_vanilla_server_data,
@@ -158,7 +159,9 @@ fn q3_message_huffman_and_bitstream_roundtrip() {
     writer.write_short(-12345).expect("write_short");
     writer.write_byte(0xfe).expect("write_byte");
     writer.write_bits(0b1_0110, 5).expect("write_bits +5");
+    writer.write_bits(-7, -5).expect("write_bits -5");
     writer.write_bits(-19, -8).expect("write_bits -8");
+    writer.write_bits(-321, -10).expect("write_bits -10");
     writer.write_float(3.5).expect("write_float");
     writer
         .write_string(Some("q3dm17 longest yard"))
@@ -170,7 +173,9 @@ fn q3_message_huffman_and_bitstream_roundtrip() {
     assert_eq!(reader.read_short().expect("read_short"), -12345);
     assert_eq!(reader.read_byte().expect("read_byte"), 0xfe);
     assert_eq!(reader.read_bits(5).expect("read_bits +5"), 0b1_0110);
+    assert_eq!(reader.read_bits(-5).expect("read_bits -5"), -7);
     assert_eq!(reader.read_bits(-8).expect("read_bits -8"), -19);
+    assert_eq!(reader.read_bits(-10).expect("read_bits -10"), -321);
     assert_eq!(
         reader.read_float().expect("read_float").to_bits(),
         3.5f32.to_bits()
@@ -739,6 +744,17 @@ fn q2_dispatch_selection_names_and_negotiation() {
     assert!(rerelease.floating_coordinates());
     assert!(rerelease.wide_indexes());
 
+    // 4038 (PrivateClassic / Rerelease classic-fields carrier)
+    let private_classic = Q2CodecDispatch::new(Q2ChannelProtocol {
+        kind: Q2ChannelProtocolKind::PrivateClassic,
+        version: 4038,
+    })
+    .expect("private-classic dispatch");
+    assert_eq!(private_classic.codec_kind(), "private-classic");
+    assert!(!private_classic.clc_move_has_checksum());
+    assert!(private_classic.floating_coordinates());
+    assert!(private_classic.wide_indexes());
+
     // 2023 (KEX)
     let kex = Q2CodecDispatch::new(Q2ChannelProtocol::kex()).expect("kex dispatch");
     assert_eq!(kex.codec_kind(), "kex");
@@ -843,6 +859,35 @@ fn q2_serverdata_roundtrip_all_five_protocols() {
         assert_eq!(read.protocol_revision, Some(1038));
         assert_eq!(read.server_state, params.server_state);
         assert_eq!(read.wire_flags, params.wire_flags);
+        assert_eq!(read.server_fps, params.server_fps);
+    }
+
+    // 4b) Protocol 4038 (PrivateClassic / Rerelease classic) driven through Q2CodecDispatch.
+    {
+        let mut dispatch = Q2CodecDispatch::new(Q2ChannelProtocol {
+            kind: Q2ChannelProtocolKind::PrivateClassic,
+            version: 4038,
+        })
+        .expect("private-classic dispatch");
+        let p = to_rerelease_server_params(&params);
+        let mut buf = create_message(256);
+        write_rerelease_server_data_classic(&mut buf, &p)
+            .expect("write private-classic serverdata");
+        let wire = buf.data[..buf.cursize].to_vec();
+
+        let read = decode_with_q2_dispatch(&mut dispatch, &wire, |d| {
+            let msg = &mut d.inner_mut().message;
+            assert_eq!(msg_read_byte(msg), SVC_SERVERDATA);
+            assert_eq!(msg_read_long(msg), PROTOCOL_VERSION_RERELEASE_CLASSIC);
+            Ok(from_rerelease_read(&read_rerelease_server_data(msg)))
+        })
+        .expect("decode private-classic serverdata");
+
+        assert_eq!(read.servercount, params.servercount);
+        assert_eq!(read.gamedir, params.gamedir);
+        assert_eq!(read.clientnum, params.clientnum);
+        assert_eq!(read.levelname, params.levelname);
+        assert_eq!(read.protocol_revision, Some(1038));
         assert_eq!(read.server_fps, params.server_fps);
     }
 

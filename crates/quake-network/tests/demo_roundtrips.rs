@@ -712,12 +712,18 @@ fn q3_dm68_gamestate_and_demo_stream_roundtrip() {
                 GamestateEntry::Configstring { index: 32, value }
                     if value == "models/players/sarge"
             ));
-            // Note: q3_server_message.rs:630-641 currently discards read_delta_entity's
-            // return value (reported separately), so check baseline entry number here.
-            assert!(matches!(
-                &gs.entries[2],
-                GamestateEntry::Baseline { number: 5, .. }
-            ));
+            match &gs.entries[2] {
+                GamestateEntry::Baseline { number, entity } => {
+                    assert_eq!(*number, 5);
+                    assert_eq!(entity.number, 5);
+                    assert_eq!(entity.e_type, base_ent.e_type);
+                    assert_eq!(entity.modelindex, base_ent.modelindex);
+                    assert_eq!(entity.origin.x, base_ent.origin.x);
+                    assert_eq!(entity.origin.y, base_ent.origin.y);
+                    assert_eq!(entity.origin.z, base_ent.origin.z);
+                }
+                other => panic!("expected Baseline entry, got {other:?}"),
+            }
         }
         other => panic!("expected Gamestate operation, got {other:?}"),
     }
