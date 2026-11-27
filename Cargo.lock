@@ -113,6 +113,7 @@ dependencies = [
  "quake-content",
  "quake-contracts",
  "quake-core",
+ "quake-engine",
  "quake-formats",
  "quake-foundation",
  "quake-guest",
@@ -158,9 +159,11 @@ dependencies = [
  "quake-content",
  "quake-contracts",
  "quake-core",
+ "quake-engine",
  "quake-formats",
  "quake-foundation",
  "quake-guest",
+ "quake-movement",
  "quake-network",
  "quake-persistence",
  "quake-platform",
@@ -193,6 +196,22 @@ dependencies = [
  "quake-contracts",
  "quake-foundation",
  "serde_json",
+]
+
+[[package]]
+name = "quake-engine"
+version = "1.2.8-dev"
+dependencies = [
+ "quake-bots",
+ "quake-content",
+ "quake-contracts",
+ "quake-core",
+ "quake-formats",
+ "quake-guest",
+ "quake-movement",
+ "quake-network",
+ "quake-persistence",
+ "quake-world",
 ]
 
 [[package]]

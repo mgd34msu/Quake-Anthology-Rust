@@ -10,3 +10,9 @@ quake-contracts = { path = "../quake-contracts" }
 quake-core = { path = "../quake-core" }
 quake-world = { path = "../quake-world" }
 quake-movement = { path = "../quake-movement" }
+quake-content = { path = "../quake-content" }
+quake-bots = { path = "../quake-bots" }
+quake-guest = { path = "../quake-guest" }
+quake-persistence = { path = "../quake-persistence" }
+quake-network = { path = "../quake-network" }
+quake-formats = { path = "../quake-formats" }

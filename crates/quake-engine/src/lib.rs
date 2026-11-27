@@ -7,9 +7,19 @@
 //! Q2 Rerelease, Q3 Arena, and custom profiles run simultaneously in one world
 //! and tick.
 
+pub mod actors;
+pub mod combat;
 pub mod contracts;
+pub mod inventory;
+pub mod modes;
+pub mod movers;
 pub mod physics;
+pub mod profiles;
+pub mod projectiles;
 pub mod spatial;
+pub mod timeline;
+pub mod triggers;
+pub mod weapons;
 
 pub use contracts::{
     AmmoPoolId, ArmorLayer, BallisticProfile, BallisticStopRule, ContentMask, DamageFlags,
