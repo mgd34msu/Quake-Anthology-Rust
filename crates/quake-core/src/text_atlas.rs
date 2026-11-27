@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod text_atlas;` to crates/quake-core/src/lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Text atlas glyphs and glyph resolution.
 //! Port of the pure kernels of `src/text/atlas.ts`: `classicCharset`,

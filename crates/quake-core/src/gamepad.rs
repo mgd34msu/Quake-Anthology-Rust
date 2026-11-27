@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q1 Ironwail-style radial curve and Q2 gamepad_map.ts axial curve.
+//! Q1 radial stick curve and Q2 gamepad_map.ts axial curve.
 //! Port of `src/input/gamepad.ts`.
 
 use quake_contracts::ui::ControllerAxis;

@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod kfont;` to crates/quake-core/src/lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Quake rerelease kfont glyph tables.
 //! Port of `src/text/kfont.ts` (`ParseKfont`, `SCR_KFontLookup`,

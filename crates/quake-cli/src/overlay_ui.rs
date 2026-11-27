@@ -163,7 +163,6 @@ pub fn build_font_atlas_rgba() -> Vec<u8> {
 /// - Quake 1 (`gfx.wad` + `gfx/palette.lmp`, exact `WinQuake/sbar.c` sprites)
 /// - Quake 2 (`pics/*.pcx` + `pics/colormap.pcx`, exact `client/cl_scrn.c` + `game/g_spawn.c` sprites)
 /// - Quake 3 Arena (`gfx/2d/numbers/*_32b.tga`, `icons/*.tga`, `gfx/2d/select.tga`, `models/players/*/icon_default.tga`, exact `cgame/cg_draw.c` sprites)
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct NativeHudAssets {
     // Quake 1 (`gfx.wad`)
@@ -190,6 +189,14 @@ pub struct NativeHudAssets {
     pub q1_weapons_owned: [Option<HudIcon>; 7],
     pub q1_weapons_active: [Option<HudIcon>; 7],
     pub q1_hip_weapons: [Option<HudIcon>; 3],
+    /// Hipnotic `sbar.c` powerups: `[sb_wsuit, sb_eshld]`.
+    pub q1_hip_items: [Option<HudIcon>; 2],
+    /// Rogue `sbar.c` inventory backgrounds: `[r_invbar1, r_invbar2]`.
+    pub q1_rogue_invbar: [Option<HudIcon>; 2],
+    /// Rogue `sbar.c` alt weapons: `[r_lava, r_superlava, r_gren, r_multirock, r_plasma]`.
+    pub q1_rogue_weapons: [Option<HudIcon>; 5],
+    /// Rogue `sbar.c` powerups: `[r_shield1, r_agrav1]`.
+    pub q1_rogue_items: [Option<HudIcon>; 2],
     pub q1_rogue_ammo: [Option<HudIcon>; 3],
     // Quake 2 (`pics/*.pcx`)
     pub q2_nums: [Option<HudIcon>; 11],
@@ -219,9 +226,14 @@ pub struct NativeHudAssets {
     pub q3_head: Option<HudIcon>,
     pub q3_flag_red: Option<HudIcon>,
     pub q3_flag_blue: Option<HudIcon>,
-    /// Q3A flag state icons (`icons/iconf_red1..3.tga` and `icons/iconf_blu1..3.tga`).
+    /// Q3A flag state icons (`icons/iconf_red1..3.tga`, `icons/iconf_blu1..3.tga`, `icons/iconf_neutral1.tga`).
     pub q3_flags_red: [Option<HudIcon>; 3],
     pub q3_flags_blue: [Option<HudIcon>; 3],
+    pub q3_flag_neutral: Option<HudIcon>,
+    /// Q3A/TA holdable icons: `[teleporter, medkit, kamikaze, portal, invulnerability]`.
+    pub q3_holdables: [Option<HudIcon>; 5],
+    /// Team Arena persistent rune icons: `[scout, guard, doubler, ammo_regen]`.
+    pub q3_ta_runes: [Option<HudIcon>; 4],
     pub q3_crosshair: Option<HudIcon>,
     /// Q3A 10 crosshairs `gfx/2d/crosshaira..j.tga` (default index `4` = `crosshaire`).
     pub q3_crosshairs: [Option<HudIcon>; 10],
@@ -253,7 +265,7 @@ pub struct OverlayAssets {
 }
 
 impl OverlayAssets {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn create(images: &Rc<SceneImageRegistry>) -> Result<Self, String> {
         Self::create_with_catalog(images, None, false)
     }
@@ -992,7 +1004,6 @@ pub enum UiMode {
 }
 
 /// Live HUD status snapshot passed from gameplay into the overlay renderer.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct HudStats<'a> {
     pub in_game: bool,
@@ -1040,7 +1051,6 @@ fn fit_ui(width: f32, height: f32) -> (f32, f32, f32) {
 }
 
 /// One player or bot row in the `Tab` scoreboard overlay.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScoreboardRow {
     pub name: String,
@@ -1053,7 +1063,6 @@ pub struct ScoreboardRow {
 }
 
 /// End-of-level intermission summary card state.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IntermissionState {
     pub map: String,
@@ -1067,7 +1076,6 @@ pub struct IntermissionState {
 }
 
 /// Live compact profiler stats (`F3` overlay).
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilerStats {
     pub fps: f32,
@@ -1084,7 +1092,6 @@ pub struct ProfilerStats {
 
 /// Extended runtime HUD, accessibility, scoreboard, weapon wheel, intermission, finale,
 /// and profiler state stored directly on `OverlayUiState`.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct ExtendedHudState {
     pub map_family: GameFamily,
@@ -1186,6 +1193,27 @@ pub struct ExtendedHudState {
     pub q1_bonus_cshift_percent: f32,
     /// Optional Q1 eye-liquid cshift RGBA when rendered via overlay.
     pub q1_eye_liquid_cshift: Option<[f32; 4]>,
+    /// Q1 `sbar.c` expansion variant (`Standard`, `Hipnotic`, `Rogue`).
+    pub q1_sbar_variant: quake_core::seats_fx_hud::Q1SbarVariant,
+    /// Hipnotic Wetsuit & Empathy Shield active timers.
+    pub q1_hip_wetsuit_timer: f32,
+    pub q1_hip_empathy_timer: f32,
+    /// Rogue Power Shield & Anti-Grav Belt active timers + alt ammo `[lava_nails, multi_rockets, plasma]`.
+    pub q1_rogue_shield_timer: f32,
+    pub q1_rogue_antigrav_timer: f32,
+    pub q1_rogue_alt_ammo: [i32; 3],
+    /// Q1 `viewsize` (`<= 100`: full sbar+ibar, `110`: sbar only, `120`: hidden).
+    pub q1_viewsize: i32,
+    /// Optional Quake II `SCR_ExecuteLayoutString` override layout string.
+    pub q2_layout_string: Option<String>,
+    /// Team Arena Obelisk/Harvester HUD counters, holdable & persistent rune state.
+    pub q3_ta_counters: quake_core::seats_fx_hud::Q3TeamArenaHudCounters,
+    /// Q3 FFA 1st / 2nd place scores for two-box lower-right score widget.
+    pub q3_ffa_leader_score: i32,
+    pub q3_ffa_second_score: i32,
+    /// Rerelease `target_poi` / compass label & bearing angle (only drawn when `is_rerelease`).
+    pub rerelease_poi_label: Option<String>,
+    pub rerelease_poi_angle_deg: Option<f32>,
 }
 
 impl Default for ExtendedHudState {
@@ -1264,6 +1292,19 @@ impl Default for ExtendedHudState {
             q1_damage_cshift_percent: 0.0,
             q1_bonus_cshift_percent: 0.0,
             q1_eye_liquid_cshift: None,
+            q1_sbar_variant: quake_core::seats_fx_hud::Q1SbarVariant::Standard,
+            q1_hip_wetsuit_timer: 0.0,
+            q1_hip_empathy_timer: 0.0,
+            q1_rogue_shield_timer: 0.0,
+            q1_rogue_antigrav_timer: 0.0,
+            q1_rogue_alt_ammo: [0; 3],
+            q1_viewsize: 100,
+            q2_layout_string: None,
+            q3_ta_counters: quake_core::seats_fx_hud::Q3TeamArenaHudCounters::default(),
+            q3_ffa_leader_score: 0,
+            q3_ffa_second_score: 0,
+            rerelease_poi_label: None,
+            rerelease_poi_angle_deg: None,
         }
     }
 }
@@ -1272,7 +1313,6 @@ impl Default for ExtendedHudState {
 /// - `Water`: `{130, 80, 50, 128}`
 /// - `Slime`: `{0, 25, 5, 150}`
 /// - `Lava`: `{255, 80, 0, 150}`
-#[allow(dead_code)]
 pub fn q1_liquid_cshift_rgba(liquid: crate::player_controller::LiquidKind) -> [f32; 4] {
     match liquid {
         crate::player_controller::LiquidKind::Water => {
@@ -1363,7 +1403,6 @@ pub fn q2_typewriter_visible_chars(text: &str, elapsed: f32, instant: bool) -> O
 /// Pick the radial weapon wheel sector from cursor/stick offset `(dx, dy)` relative to center.
 /// Sector `0` is centered at 12 o'clock (`dx = 0, dy < 0`) and advances clockwise.
 /// Returns `None` inside the center deadzone (`r < 12.0`) or when `count == 0`.
-#[allow(dead_code)]
 pub fn pick_weapon_wheel_sector(dx: f32, dy: f32, count: usize) -> Option<usize> {
     if count == 0 || dx.hypot(dy) < 12.0 {
         return None;
@@ -1537,7 +1576,6 @@ fn fuzzy_subsequence_score(query: &str, candidate: &str) -> Option<usize> {
     }
 }
 
-#[allow(dead_code)]
 fn longest_common_prefix<'a>(items: &[&'a str]) -> &'a str {
     let Some(&first) = items.first() else {
         return "";
@@ -1758,7 +1796,6 @@ impl OverlayUiState {
     }
 
     /// Tab-complete `self.console_input` using prefix match first, falling back to fuzzy subsequence match.
-    #[allow(dead_code)]
     pub fn autocomplete_console(&mut self) {
         let trimmed = self.console_input.trim_start();
         if trimmed.is_empty() {
@@ -1826,7 +1863,6 @@ impl OverlayUiState {
 
     /// `Ctrl-R` reverse incremental search across `self.command_history`.
     /// Updates `self.console_input` and `self.history_cursor` when a match is found.
-    #[allow(dead_code)]
     pub fn reverse_search_history(&mut self, query: &str) -> Option<String> {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -1954,6 +1990,63 @@ impl OverlayUiState {
         }
 
         ui.build()
+    }
+
+    /// Builds a per-seat HUD batch list positioned within a split-screen viewport rectangle
+    /// `(vp_x, vp_y, vp_w, vp_h)` inside a full-window framebuffer `(full_w, full_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_seat_hud_batches(
+        &mut self,
+        assets: &OverlayAssets,
+        full_w: usize,
+        full_h: usize,
+        vp: quake_core::seats_fx_hud::SeatViewport,
+        hud: &HudStats<'_>,
+        now_ms: f64,
+    ) -> Vec<DrawBatch> {
+        let mut seat_batches = {
+            let mut ui = OverlayBuilder::new(vp.width as usize, vp.height as usize, assets);
+            let app = self.menus.settings.appearance;
+            let body_font = match app.typeface {
+                TypefaceMode::Bold => assets.fonts.title.as_ref().or(assets.fonts.body.as_ref()),
+                TypefaceMode::Standard => assets.fonts.body.as_ref(),
+            };
+            let title_font = assets.fonts.title.as_ref().or(body_font);
+            if hud.in_game && !self.is_menu() {
+                self.draw_hud(
+                    &mut ui,
+                    assets,
+                    body_font,
+                    title_font,
+                    vp.width as f32,
+                    vp.height as f32,
+                    hud,
+                    now_ms,
+                );
+            }
+            ui.build()
+        };
+        if vp.x == 0 && vp.y == 0 && vp.width as usize == full_w && vp.height as usize == full_h {
+            return seat_batches;
+        }
+        // Remap seat-local NDC positions into the full-window split-screen sub-rect.
+        let fw = (full_w.max(1)) as f32;
+        let fh = (full_h.max(1)) as f32;
+        let vw = (vp.width.max(1)) as f32;
+        let vh = (vp.height.max(1)) as f32;
+        let vx = vp.x as f32;
+        let vy = vp.y as f32;
+        for batch in &mut seat_batches {
+            if let BatchTexturing::Single { ref mut vertices } = batch.texturing {
+                for v in vertices {
+                    let local_px = (v.position.x * 0.5 + 0.5) * vw;
+                    let local_py = (0.5 - v.position.y * 0.5) * vh;
+                    v.position.x = ((vx + local_px) / fw) * 2.0 - 1.0;
+                    v.position.y = 1.0 - ((vy + local_py) / fh) * 2.0;
+                }
+            }
+        }
+        seat_batches
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2123,8 +2216,11 @@ impl OverlayUiState {
             self.draw_weapon_wheel(ui, body_font, title_font, cx, cy, scale.min(2.0), hud);
         }
 
-        // 6. Tab Scoreboard
-        if self.ext_hud.scoreboard_open {
+        // 6. Tab Scoreboard (suppressed in Native Q1 singleplayer where `Sbar_SoloScoreboard` draws in the bottom bar)
+        let q1_native_solo_sb = self.ext_hud.map_family == GameFamily::Q1
+            && style == "native"
+            && self.ext_hud.scoreboard_rows.len() <= 1;
+        if self.ext_hud.scoreboard_open && !q1_native_solo_sb {
             self.draw_scoreboard(ui, body_font, title_font, w, h, scale.min(2.0), hud);
         }
 
@@ -2143,10 +2239,11 @@ impl OverlayUiState {
             );
         }
 
-        // 8. Episode Finale / End-Text Typewriter Screen
+        // 8. Episode Finale / End-Text Typewriter Screen (`WinQuake/screen.c:SCR_DrawFinale`)
         if let Some((text, elapsed)) = self.ext_hud.finale_text.as_ref() {
             self.draw_finale_text(
                 ui,
+                hud,
                 body_font,
                 title_font,
                 w,
@@ -2158,7 +2255,7 @@ impl OverlayUiState {
             );
         }
 
-        // 9. Q2 Rerelease boss `health_bars`, `story`, `CG_DrawInventory`, and `0.04`s/char typewriter centerprint
+        // 9. Q2 `cl_inv.c` inventory + CenterPrint (instant in Classic!) + Rerelease-only boss bars / story / POI compass
         if self.ext_hud.intermission.is_none() && self.ext_hud.finale_text.is_none() {
             self.draw_q2_rerelease_overlays(ui, body_font, title_font, w, h, scale, hud, now_ms);
         }
@@ -2448,13 +2545,21 @@ impl OverlayUiState {
                 hud,
             );
         };
-        // Authentic QuakeSpasm/WinQuake widescreen status bar scale matching classic proportions.
+        // Authentic WinQuake widescreen status bar scale matching classic proportions.
+        // Respect `viewsize` (`sb_lines`): >= 120 hides the entire bar, >= 110 hides `ibar`.
+        if self.ext_hud.q1_viewsize >= 120 {
+            return h;
+        }
+        let draw_ibar = self.ext_hud.q1_viewsize <= 100;
         let base_u = (h / 400.0).min(w / 700.0).max(1.0);
         let u = (base_u * self.ext_hud.hud_scale).clamp(1.0, (w / 320.0).max(1.0));
         let bar_w = 320.0 * u;
         let x0 = ((w - bar_w) * 0.5).round();
         let y_sbar = (h - 24.0 * u).round();
         let y_ibar = (h - 48.0 * u).round();
+        let variant = self.ext_hud.q1_sbar_variant;
+        let is_hipnotic = variant == quake_core::seats_fx_hud::Q1SbarVariant::Hipnotic;
+        let is_rogue = variant == quake_core::seats_fx_hud::Q1SbarVariant::Rogue;
 
         let draw_pic =
             |ui: &mut OverlayBuilder, x_base: f32, y_base: f32, vx: f32, vy: f32, pic: &HudIcon| {
@@ -2469,83 +2574,183 @@ impl OverlayUiState {
             };
 
         // 1. Top inventory strip (`Sbar_DrawInventory` at y = -24 -> `y_ibar`)
-        if let Some(ibar) = nh.q1_ibar.as_ref() {
-            draw_pic(ui, x0, y_ibar, 0.0, 0.0, ibar);
-        }
-        // Owned / Active weapons (`sbar.c` lines 566-587: slots 1..=7 map to `i = 0..7` at `(i*24, -16)`)
-        if self.ext_hud.weapon_family == GameFamily::Q1 {
-            for i in 0..7usize {
-                let slot = i + 1;
-                let owned = (self.ext_hud.owned_weapons_mask & (1u32 << slot)) != 0
-                    || hud.weapon_slot == slot;
-                if !owned {
+        if draw_ibar {
+            let rogue_alt_active = is_rogue
+                && matches!(
+                    hud.weapon,
+                    "LAVA NAILGUN"
+                        | "SUPER LAVA NAILGUN"
+                        | "MULTI-GRENADE"
+                        | "MULTI-ROCKET"
+                        | "PLASMA GUN"
+                );
+            if is_rogue {
+                let r_bg = if rogue_alt_active {
+                    nh.q1_rogue_invbar[1]
+                        .as_ref()
+                        .or(nh.q1_rogue_invbar[0].as_ref())
+                        .or(nh.q1_ibar.as_ref())
+                } else {
+                    nh.q1_rogue_invbar[0].as_ref().or(nh.q1_ibar.as_ref())
+                };
+                if let Some(ibar) = r_bg {
+                    draw_pic(ui, x0, y_ibar, 0.0, 0.0, ibar);
+                }
+            } else if let Some(ibar) = nh.q1_ibar.as_ref() {
+                draw_pic(ui, x0, y_ibar, 0.0, 0.0, ibar);
+            }
+            // Owned / Active weapons (`sbar.c` lines 566-587: slots 1..=7 map to `i = 0..7` at `(i*24, -16)`)
+            if self.ext_hud.weapon_family == GameFamily::Q1 {
+                for i in 0..7usize {
+                    let slot = i + 1;
+                    let owned = (self.ext_hud.owned_weapons_mask & (1u32 << slot)) != 0
+                        || hud.weapon_slot == slot;
+                    if !owned {
+                        continue;
+                    }
+                    let active = hud.weapon_slot == slot;
+                    let pic = if active {
+                        nh.q1_weapons_active[i]
+                            .as_ref()
+                            .or(nh.q1_weapons_owned[i].as_ref())
+                    } else {
+                        nh.q1_weapons_owned[i].as_ref()
+                    };
+                    if let Some(p) = pic {
+                        draw_pic(ui, x0, y_ibar, (i * 24) as f32, 8.0, p);
+                    }
+                }
+                if is_hipnotic {
+                    // Authentic Hipnotic `sbar.c`: Proximity at x=96 (shared with GL), Laser at x=176, Mjolnir at x=200
+                    for (h_idx, slot, vx) in [
+                        (0usize, 8usize, 96.0f32),
+                        (1usize, 9usize, 176.0f32),
+                        (2usize, 10usize, 200.0f32),
+                    ] {
+                        let owned = (self.ext_hud.owned_weapons_mask & (1u32 << slot)) != 0
+                            || hud.weapon_slot == slot;
+                        if owned {
+                            if let Some(p) = nh.q1_hip_weapons[h_idx].as_ref() {
+                                draw_pic(ui, x0, y_ibar, vx, 8.0, p);
+                            }
+                        }
+                    }
+                } else if is_rogue {
+                    // Authentic Rogue `sbar.c`: `r_lava..r_plasma` drawn at `(i+2)*24` (48, 72, 96, 120, 144)
+                    for (r_idx, slot) in (0..5usize).zip(8..13usize) {
+                        let owned = (self.ext_hud.owned_weapons_mask & (1u32 << slot)) != 0
+                            || hud.weapon_slot == slot;
+                        if owned {
+                            if let Some(p) = nh.q1_rogue_weapons[r_idx].as_ref() {
+                                draw_pic(ui, x0, y_ibar, ((r_idx + 2) * 24) as f32, 8.0, p);
+                            }
+                        }
+                    }
+                } else {
+                    for (h_idx, slot) in [(0usize, 8usize), (1usize, 9usize), (2usize, 10usize)] {
+                        let owned = (self.ext_hud.owned_weapons_mask & (1u32 << slot)) != 0
+                            || hud.weapon_slot == slot;
+                        if owned {
+                            if let Some(p) = nh.q1_hip_weapons[h_idx].as_ref() {
+                                draw_pic(ui, x0, y_ibar, (168 + h_idx * 24) as f32, 8.0, p);
+                            }
+                        }
+                    }
+                }
+            }
+            // Small gold ammo counts (`sbar.c` lines 662-671: `conchars` glyphs `18 + digit` at `((6*i+1..3)*8 - 2 + 4, -24)`)
+            if let Some(font) = hud.hud_font {
+                let display_pools = if is_rogue && rogue_alt_active {
+                    [
+                        hud.ammo_pools[0],
+                        self.ext_hud.q1_rogue_alt_ammo[0],
+                        self.ext_hud.q1_rogue_alt_ammo[1],
+                        self.ext_hud.q1_rogue_alt_ammo[2],
+                    ]
+                } else {
+                    hud.ammo_pools
+                };
+                for (i, &raw_val) in display_pools.iter().enumerate() {
+                    let val = raw_val.clamp(0, 999);
+                    let num_str = format!("{val:3}");
+                    for (c_idx, b) in num_str.bytes().enumerate() {
+                        if b.is_ascii_digit() {
+                            let gx = ((6 * i + 1 + c_idx) * 8) as f32 - 2.0 + 4.0;
+                            ui.draw_conchars_glyph(
+                                font,
+                                x0 + gx * u,
+                                y_ibar,
+                                8.0 * u,
+                                8.0 * u,
+                                18 + (b - b'0'),
+                                [1.0; 4],
+                            );
+                        }
+                    }
+                }
+            }
+            // Items (`sb_key1`, `sb_key2`, `sb_invis`, `sb_invuln`, `sb_suit`, `sb_quad` at `192 + i*16, -16`)
+            // In Hipnotic `sbar.c`, keys relocate onto `sbar` at `(209, 3)` & `(209, 12)` and wetsuit/empathy occupy `(288, 8)` & `(304, 8)`.
+            let item_active = [
+                (self.ext_hud.keys_mask & 1) != 0,
+                (self.ext_hud.keys_mask & 2) != 0,
+                hud.invis_timer > 0.05,
+                hud.invuln_timer > 0.05,
+                hud.suit_timer > 0.05,
+                hud.quad_timer > 0.05,
+            ];
+            for (i, &has) in item_active.iter().enumerate() {
+                if !has {
                     continue;
                 }
-                let active = hud.weapon_slot == slot;
-                let pic = if active {
-                    nh.q1_weapons_active[i]
-                        .as_ref()
-                        .or(nh.q1_weapons_owned[i].as_ref())
-                } else {
-                    nh.q1_weapons_owned[i].as_ref()
-                };
-                if let Some(p) = pic {
-                    draw_pic(ui, x0, y_ibar, (i * 24) as f32, 8.0, p);
-                }
-            }
-            // Hipnotic extra weapons (`inv_prox_gun`, `inv_lasergun`, `inv_mjolnir`)
-            for (h_idx, slot) in [(0usize, 8usize), (1usize, 9usize), (2usize, 10usize)] {
-                let owned = (self.ext_hud.owned_weapons_mask & (1u32 << slot)) != 0
-                    || hud.weapon_slot == slot;
-                if owned {
-                    if let Some(p) = nh.q1_hip_weapons[h_idx].as_ref() {
-                        draw_pic(ui, x0, y_ibar, (168 + h_idx * 24) as f32, 8.0, p);
+                if is_hipnotic && i < 2 {
+                    if let Some(p) = nh.q1_items[i].as_ref() {
+                        draw_pic(ui, x0, y_sbar, 209.0, if i == 0 { 3.0 } else { 12.0 }, p);
                     }
-                }
-            }
-        }
-        // Small gold ammo counts (`sbar.c` lines 662-671: `conchars` glyphs `18 + digit` at `((6*i+1..3)*8 - 2 + 4, -24)`)
-        if let Some(font) = hud.hud_font {
-            for i in 0..4usize {
-                let val = hud.ammo_pools[i].clamp(0, 999);
-                let num_str = format!("{val:3}");
-                for (c_idx, b) in num_str.bytes().enumerate() {
-                    if b.is_ascii_digit() {
-                        let gx = ((6 * i + 1 + c_idx) * 8) as f32 - 2.0 + 4.0;
-                        ui.draw_conchars_glyph(
-                            font,
-                            x0 + gx * u,
-                            y_ibar,
-                            8.0 * u,
-                            8.0 * u,
-                            18 + (b - b'0'),
-                            [1.0; 4],
-                        );
-                    }
-                }
-            }
-        }
-        // Items (`sb_key1`, `sb_key2`, `sb_invis`, `sb_invuln`, `sb_suit`, `sb_quad` at `192 + i*16, -16`)
-        let item_active = [
-            (self.ext_hud.keys_mask & 1) != 0,
-            (self.ext_hud.keys_mask & 2) != 0,
-            hud.invis_timer > 0.05,
-            hud.invuln_timer > 0.05,
-            hud.suit_timer > 0.05,
-            hud.quad_timer > 0.05,
-        ];
-        for (i, &has) in item_active.iter().enumerate() {
-            if has {
-                if let Some(p) = nh.q1_items[i].as_ref() {
+                } else if let Some(p) = nh.q1_items[i].as_ref() {
                     draw_pic(ui, x0, y_ibar, (192 + i * 16) as f32, 8.0, p);
                 }
             }
-        }
-        // Episode Runes / Sigils (`sbar.c` lines 651-657: `sb_sigil1..4` at `(288 + i*8, -16)`)
-        for i in 0..4usize {
-            if (self.ext_hud.q1_sigils & (1u8 << i)) != 0 {
-                if let Some(p) = nh.q1_sigils[i].as_ref() {
-                    draw_pic(ui, x0, y_ibar, (288 + i * 8) as f32, 8.0, p);
+            if is_hipnotic {
+                if self.ext_hud.q1_hip_wetsuit_timer > 0.05 {
+                    if let Some(p) = nh.q1_hip_items[0].as_ref() {
+                        draw_pic(ui, x0, y_ibar, 288.0, 8.0, p);
+                    }
+                }
+                if self.ext_hud.q1_hip_empathy_timer > 0.05 {
+                    if let Some(p) = nh.q1_hip_items[1].as_ref() {
+                        draw_pic(ui, x0, y_ibar, 304.0, 8.0, p);
+                    }
+                }
+            } else if is_rogue {
+                if self.ext_hud.q1_rogue_shield_timer > 0.05 {
+                    if let Some(p) = nh.q1_rogue_items[0].as_ref() {
+                        draw_pic(ui, x0, y_ibar, 288.0, 8.0, p);
+                    }
+                }
+                if self.ext_hud.q1_rogue_antigrav_timer > 0.05 {
+                    if let Some(p) = nh.q1_rogue_items[1].as_ref() {
+                        draw_pic(ui, x0, y_ibar, 304.0, 8.0, p);
+                    }
+                }
+            } else {
+                // Episode Runes / Sigils (`sbar.c` lines 651-657: `sb_sigil1..4` at `(288 + i*8, -16)`, plus 5..6 for MG1)
+                let sigil_slots = if self.ext_hud.q1_sigils >= 16 {
+                    6usize
+                } else {
+                    4
+                };
+                for i in 0..sigil_slots {
+                    if (self.ext_hud.q1_sigils & (1u8 << i)) != 0 {
+                        if let Some(p) = nh.q1_sigils[i.min(3)].as_ref() {
+                            let sx = if sigil_slots == 6 {
+                                284.0 + i as f32 * 6.0
+                            } else {
+                                (288 + i * 8) as f32
+                            };
+                            draw_pic(ui, x0, y_ibar, sx, 8.0, p);
+                        }
+                    }
                 }
             }
         }
@@ -2798,9 +3003,130 @@ impl OverlayUiState {
                 hud,
             );
         };
-        // Authentic QuakeSpasm/WinQuake widescreen status bar scale matching classic proportions.
+        // Authentic Quake II `cl_scrn.c` widescreen status bar scale matching classic proportions.
         let base_u = (h / 400.0).min(w / 700.0).max(1.0);
         let u = (base_u * self.ext_hud.hud_scale).clamp(1.0, (w / 320.0).max(1.0));
+        // If a server/mod provided a custom Q2 layout string, evaluate it via authentic `SCR_ExecuteLayoutString`.
+        if let Some(layout_str) = self.ext_hud.q2_layout_string.as_deref() {
+            let mut stats = [0i16; 32];
+            stats[1] = hud.health.clamp(0, i16::MAX as i32) as i16;
+            stats[3] = hud.ammo.unwrap_or(0).clamp(0, i16::MAX as i32) as i16;
+            stats[5] = hud.armor.clamp(0, i16::MAX as i32) as i16;
+            stats[14] = hud.kills.clamp(0, i16::MAX as i32) as i16;
+            let cs = std::collections::HashMap::new();
+            let names: Vec<String> = self
+                .ext_hud
+                .scoreboard_rows
+                .iter()
+                .map(|r| r.name.clone())
+                .collect();
+            let ops = quake_core::seats_fx_hud::execute_q2_layout_string(
+                layout_str,
+                (w / u).round() as i32,
+                (h / u).round() as i32,
+                &stats,
+                &cs,
+                &names,
+            );
+            for op in ops {
+                match op {
+                    quake_core::seats_fx_hud::Q2LayoutOp::Num {
+                        x,
+                        y,
+                        width,
+                        value,
+                        color,
+                    } => {
+                        Self::draw_q2_field(
+                            ui,
+                            nh,
+                            x as f32 * u,
+                            y as f32 * u,
+                            u,
+                            color != 0,
+                            width,
+                            value,
+                        );
+                    }
+                    quake_core::seats_fx_hud::Q2LayoutOp::Text {
+                        x,
+                        y,
+                        text,
+                        alt_color,
+                        ..
+                    } => {
+                        let col = if alt_color {
+                            [0.45, 0.96, 0.45, 1.0]
+                        } else {
+                            [1.0, 1.0, 1.0, 1.0]
+                        };
+                        Self::draw_hud_text_helper(
+                            ui,
+                            body_font,
+                            title_font,
+                            hud,
+                            x as f32 * u,
+                            y as f32 * u,
+                            8.0 * u,
+                            col,
+                            &text,
+                        );
+                    }
+                    quake_core::seats_fx_hud::Q2LayoutOp::Pic { x, y, name } => {
+                        let pic = match name.as_str() {
+                            "i_health" => nh.q2_health.as_ref(),
+                            "i_bodyarmor" => nh.q2_armors[2].as_ref(),
+                            "i_combatarmor" => nh.q2_armors[1].as_ref(),
+                            "i_jacketarmor" => nh.q2_armors[0].as_ref(),
+                            "p_quad" => nh.q2_powerups[0].as_ref(),
+                            "p_invulnerability" => nh.q2_powerups[1].as_ref(),
+                            "p_envirosuit" => nh.q2_powerups[2].as_ref(),
+                            _ => None,
+                        };
+                        if let Some(p) = pic {
+                            ui.draw_image(
+                                &p.image,
+                                x as f32 * u,
+                                y as f32 * u,
+                                p.width as f32 * u,
+                                p.height as f32 * u,
+                                [1.0; 4],
+                            );
+                        }
+                    }
+                    quake_core::seats_fx_hud::Q2LayoutOp::ClientBlock {
+                        x,
+                        y,
+                        name,
+                        score,
+                        ping,
+                        ..
+                    }
+                    | quake_core::seats_fx_hud::Q2LayoutOp::CtfBlock {
+                        x,
+                        y,
+                        name,
+                        score,
+                        ping,
+                        ..
+                    } => {
+                        let line = format!("{name}  {score}  {ping}ms");
+                        Self::draw_hud_text_helper(
+                            ui,
+                            body_font,
+                            title_font,
+                            hud,
+                            x as f32 * u,
+                            y as f32 * u,
+                            8.0 * u,
+                            [0.95, 0.95, 0.95, 1.0],
+                            &line,
+                        );
+                    }
+                }
+            }
+            return (h - 50.0 * u).round();
+        }
         let xv = |v: f32| (w * 0.5 - 160.0 * u + v * u).round();
         let xl = |v: f32| (v * u).round();
         let xr = |v: f32| (w + v * u).round();
@@ -3203,8 +3529,9 @@ impl OverlayUiState {
     ) {
         let s = scale.clamp(0.8, 3.0);
 
-        // 1. Boss `health_bars` (`STAT_HEALTH_BARS` / `CONFIG_HEALTH_BAR_NAME`, up to 2 bars).
-        let has_boss_bar = self.ext_hud.q2_health_bars.iter().any(|b| b.is_some());
+        // 1. Boss `health_bars` (`target_healthbar`) & `target_poi` compass: STRICTLY Rerelease-only!
+        let has_boss_bar =
+            self.ext_hud.is_rerelease && self.ext_hud.q2_health_bars.iter().any(|b| b.is_some());
         if has_boss_bar {
             let mut y = 24.0 * s;
             let bar_w = (w * 0.5).clamp(160.0, 480.0);
@@ -3253,40 +3580,66 @@ impl OverlayUiState {
                 y += bar_h * 2.5;
             }
         }
+        if self.ext_hud.is_rerelease {
+            if let Some(poi) = self.ext_hud.rerelease_poi_label.as_deref() {
+                let bearing = self
+                    .ext_hud
+                    .rerelease_poi_angle_deg
+                    .map(|deg| format!(" ({:.0} deg)", deg))
+                    .unwrap_or_default();
+                let label = format!("POI: {poi}{bearing}");
+                let px = (10.5 * s).clamp(10.0, 18.0);
+                let tw = OverlayBuilder::measure_text(body_font, px, &label);
+                Self::draw_hud_text_helper(
+                    ui,
+                    body_font,
+                    title_font,
+                    hud,
+                    (w - tw) * 0.5,
+                    10.0 * s,
+                    px,
+                    [0.95, 0.84, 0.36, 1.0],
+                    &label,
+                );
+            }
+        }
 
-        // 2. Centered `story` overlay (`CONFIG_STORY`).
-        if let Some(story) = self.ext_hud.q2_story_text.as_deref() {
-            if !story.is_empty() {
-                let px = (13.0 * s).clamp(11.0, 22.0);
-                let lines = wrap_words(story, 44);
-                let line_h = px * 1.4;
-                let total_h = lines.len() as f32 * line_h;
-                let mut sy = (h - total_h) * 0.5;
-                for line in &lines {
-                    let tw = OverlayBuilder::measure_text(body_font, px, line);
-                    Self::draw_hud_text_helper(
-                        ui,
-                        body_font,
-                        title_font,
-                        hud,
-                        (w - tw) * 0.5,
-                        sy,
-                        px,
-                        [1.0, 1.0, 1.0, 1.0],
-                        line,
-                    );
-                    sy += line_h;
+        // 2. Centered `story` overlay (`CONFIG_STORY`) — Rerelease-only.
+        if self.ext_hud.is_rerelease {
+            if let Some(story) = self.ext_hud.q2_story_text.as_deref() {
+                if !story.is_empty() {
+                    let px = (13.0 * s).clamp(11.0, 22.0);
+                    let lines = wrap_words(story, 44);
+                    let line_h = px * 1.4;
+                    let total_h = lines.len() as f32 * line_h;
+                    let mut sy = (h - total_h) * 0.5;
+                    for line in &lines {
+                        let tw = OverlayBuilder::measure_text(body_font, px, line);
+                        Self::draw_hud_text_helper(
+                            ui,
+                            body_font,
+                            title_font,
+                            hud,
+                            (w - tw) * 0.5,
+                            sy,
+                            px,
+                            [1.0, 1.0, 1.0, 1.0],
+                            line,
+                        );
+                        sy += line_h;
+                    }
                 }
             }
         }
 
-        // 3. Typewriter centerprint (`scr_printspeed = 0.04`s/char, `scr_centertime = 5.0`s).
+        // 3. `SCR_CenterPrint`: INSTANT in Classic Q1/Q2/Q3 (no Rerelease fade/typewriter bleed!);
+        //    typewriter (`scr_printspeed = 0.04`s/char) only when `is_rerelease` and `!centerprint_instant`.
         if let Some(cp) = self.ext_hud.centerprint_text.as_deref() {
-            if let Some(visible) = q2_typewriter_visible_chars(
-                cp,
-                self.ext_hud.centerprint_elapsed,
-                self.ext_hud.centerprint_instant,
-            ) {
+            let instant = self.ext_hud.centerprint_instant
+                || quake_core::seats_fx_hud::centerprint_is_instant(self.ext_hud.is_rerelease);
+            if let Some(visible) =
+                q2_typewriter_visible_chars(cp, self.ext_hud.centerprint_elapsed, instant)
+            {
                 let revealed: String = cp.chars().take(visible).collect();
                 let lines: Vec<&str> = revealed.lines().collect();
                 let px = (12.0 * s).clamp(10.0, 20.0);
@@ -3310,12 +3663,12 @@ impl OverlayUiState {
             }
         }
 
-        // 4. 19-row `CG_DrawInventory` (`DISPLAY_ITEMS = 19`, `cg_screen.cpp:1638-1713`).
+        // 4. Q2 `cl_inv.c` `CL_DrawInventory` (`17` rows in Classic Q2, `19` rows in Rerelease).
         if self.ext_hud.q2_inventory_open {
-            const DISPLAY_ITEMS: usize = 19;
+            let display_items: usize = if self.ext_hud.is_rerelease { 19 } else { 17 };
             let row_h = (11.0 * s).clamp(10.0, 20.0);
             let box_w = (256.0 * s).min(w - 32.0);
-            let box_h = (DISPLAY_ITEMS as f32 + 2.5) * row_h;
+            let box_h = (display_items as f32 + 2.5) * row_h;
             let x0 = ((w - box_w) * 0.5).round();
             let y0 = ((h - box_h) * 0.5).round();
             ui.fill_rect(x0, y0, box_w, box_h, [0.05, 0.06, 0.07, 0.90]);
@@ -3337,13 +3690,13 @@ impl OverlayUiState {
                 .ext_hud
                 .q2_inventory_selected
                 .min(items.len().saturating_sub(1));
-            let top = sel.saturating_sub(DISPLAY_ITEMS / 2);
+            let top = sel.saturating_sub(display_items / 2);
             let cursor_on = (((now_ms as u64) / 100) & 1) != 0;
             for (row_i, (item_idx, (name, qty))) in items
                 .iter()
                 .enumerate()
                 .skip(top)
-                .take(DISPLAY_ITEMS)
+                .take(display_items)
                 .enumerate()
             {
                 let ry = y0 + (row_i as f32 + 1.8) * row_h;
@@ -3437,7 +3790,7 @@ impl OverlayUiState {
     fn draw_q3_native_hud(
         &self,
         ui: &mut OverlayBuilder,
-        _assets: &OverlayAssets,
+        assets: &OverlayAssets,
         body_font: Option<&ProportionalFont>,
         title_font: Option<&ProportionalFont>,
         w: f32,
@@ -3445,6 +3798,10 @@ impl OverlayUiState {
         hud: &HudStats<'_>,
         now_ms: f64,
     ) -> f32 {
+        // Authentic `cg_draw.c`: hide bottom status bar while dead (`health <= 0`) or behind Tab scoreboard.
+        if hud.health <= 0 || self.ext_hud.scoreboard_open {
+            return h;
+        }
         let Some(nh) = hud.native_hud.filter(|n| n.q3_nums[0].is_some()) else {
             let (base_s, fx, fy) = fit_ui(w, h);
             let gs = self.ext_hud.hud_scale.clamp(0.5, 2.0);
@@ -3472,7 +3829,7 @@ impl OverlayUiState {
         let oy = (h - 480.0 * u).round();
         let blink = (((now_ms as u64) >> 8) & 1) != 0;
 
-        // 1. Ammo (`cg_draw.c` lines 600-629: `CG_DrawField(0, 432, 3, value)`, icon at `(102, 432)` 48x48)
+        // 1. Ammo (`cg_draw.c` lines 600-629: `CG_DrawField(0, 432, 3, value)`, icon at `(100, 432)` 48x48)
         if let Some(ammo_val) = hud.ammo {
             let ammo_col = if hud.firing {
                 q3_firing
@@ -3485,7 +3842,7 @@ impl OverlayUiState {
             if let Some(icon) = hud.ammo_icon.or(hud.weapon_icon) {
                 ui.draw_image(
                     &icon.image,
-                    ox + 102.0 * u,
+                    ox + 100.0 * u,
                     oy + 432.0 * u,
                     48.0 * u,
                     48.0 * u,
@@ -3494,7 +3851,7 @@ impl OverlayUiState {
             }
         }
 
-        // 2. Health (`cg_draw.c` lines 634-649: `CG_DrawField(185, 432, 3, value)` + Head at `(287, 480-size)`)
+        // 2. Health (`cg_draw.c` lines 634-649: `CG_DrawField(185, 432, 3, value)` + 3D Head at `(285, 480-size)`)
         let hp_col = if hud.health > 100 {
             q3_white
         } else if hud.health > 25 {
@@ -3521,10 +3878,20 @@ impl OverlayUiState {
             hp_col,
         );
         // Exact `CG_DrawStatusBarHead`: 60x60 base, stretches up to 1.5x during damage kick (`cg_draw.c` line 436)
+        // Prefer live 3D turntable portrait when available, falling back to `icon_default.tga`.
         let head_sz = 60.0 * (1.0 + hud.damage_flash.clamp(0.0, 1.0) * 0.5);
-        let head_x = 185.0 + 32.0 * 3.0 + 6.0 - (head_sz - 60.0) * 0.5;
+        let head_x = 285.0 - (head_sz - 60.0) * 0.5;
         let head_y = 480.0 - head_sz;
-        if let Some(head) = nh.q3_head.as_ref() {
+        if let Some(tt) = assets.turntable.as_ref().filter(|t| t.has_content()) {
+            ui.draw_image(
+                &tt.image,
+                ox + head_x * u,
+                oy + head_y * u,
+                head_sz * u,
+                head_sz * u,
+                [1.0; 4],
+            );
+        } else if let Some(head) = nh.q3_head.as_ref() {
             ui.draw_image(
                 &head.image,
                 ox + head_x * u,
@@ -3535,13 +3902,13 @@ impl OverlayUiState {
             );
         }
 
-        // 3. Armor (`cg_draw.c:655-665`): hidden when 0; 2D icon is ALWAYS `icons/iconr_yellow.tga`!
+        // 3. Armor (`cg_draw.c:655-665`): hidden when 0; 2D icon is ALWAYS `icons/iconr_yellow.tga` at `(470, 432)`!
         if hud.armor > 0 {
             Self::draw_q3_field(ui, nh, ox, oy, u, 370.0, 432.0, 3, hud.armor, q3_normal);
             if let Some(icon) = nh.q3_armor_yellow.as_ref() {
                 ui.draw_image(
                     &icon.image,
-                    ox + 472.0 * u,
+                    ox + 470.0 * u,
                     oy + 432.0 * u,
                     48.0 * u,
                     48.0 * u,
@@ -3557,7 +3924,7 @@ impl OverlayUiState {
         } else {
             (self.q3_weapon_select_until_ms - now_ms).max(0.0)
         };
-        let wy = 374.0;
+        let wy = 380.0;
         if remaining_ws_ms > 0.0 {
             let alpha = (remaining_ws_ms / 200.0).clamp(0.0, 1.0) as f32;
             let fade_white = [1.0, 1.0, 1.0, alpha];
@@ -3727,8 +4094,22 @@ impl OverlayUiState {
         };
         let is_ctf = self.ext_hud.match_rules.eq_ignore_ascii_case("ctf")
             || self.ext_hud.match_rules.eq_ignore_ascii_case("lmctf")
+            || self.ext_hud.match_rules.eq_ignore_ascii_case("oneflag")
             || self.ext_hud.carrying_flag.is_some();
         if is_ctf {
+            let b_flag = nh.q3_flags_blue[(self.ext_hud.q2_ctf_blue_flag_state as usize).min(2)]
+                .as_ref()
+                .or(nh.q3_flag_blue.as_ref());
+            if let Some(bf) = b_flag {
+                ui.draw_image(
+                    &bf.image,
+                    rx - cell_h,
+                    by - cell_h - 4.0 * u,
+                    cell_h,
+                    cell_h,
+                    [1.0; 4],
+                );
+            }
             draw_score_cell(
                 ui,
                 &mut rx,
@@ -3736,6 +4117,19 @@ impl OverlayUiState {
                 Some([0.0, 0.0, 1.0, 0.33]),
                 false,
             );
+            let r_flag = nh.q3_flags_red[(self.ext_hud.q2_ctf_red_flag_state as usize).min(2)]
+                .as_ref()
+                .or(nh.q3_flag_red.as_ref());
+            if let Some(rf) = r_flag {
+                ui.draw_image(
+                    &rf.image,
+                    rx - cell_h,
+                    by - cell_h - 4.0 * u,
+                    cell_h,
+                    cell_h,
+                    [1.0; 4],
+                );
+            }
             draw_score_cell(
                 ui,
                 &mut rx,
@@ -3743,23 +4137,115 @@ impl OverlayUiState {
                 Some([1.0, 0.0, 0.0, 0.33]),
                 true,
             );
-            draw_score_cell(ui, &mut rx, self.ext_hud.capture_limit.max(1), None, false);
+            if self.ext_hud.match_rules.eq_ignore_ascii_case("oneflag") {
+                if let Some(nf) = nh.q3_flag_neutral.as_ref() {
+                    ui.draw_image(
+                        &nf.image,
+                        rx - cell_h,
+                        by - cell_h - 4.0 * u,
+                        cell_h,
+                        cell_h,
+                        [1.0; 4],
+                    );
+                }
+            }
+            if self.ext_hud.capture_limit > 0 {
+                draw_score_cell(ui, &mut rx, self.ext_hud.capture_limit, None, false);
+            }
         } else {
-            // Exact Q3 FFA lower-right: `[fraglimit]` | `[leader]` | `[player]`
+            // Exact Q3 FFA lower-right two-box 1st/2nd score widget (`cg_draw.c:CG_DrawScores`); hide `frag_limit` when 0.
+            let box_state = quake_core::seats_fx_hud::q3_ffa_scorebox(
+                hud.kills,
+                self.ext_hud.q3_ffa_leader_score.max(self.ext_hud.red_score),
+                self.ext_hud.q3_ffa_second_score,
+                self.ext_hud.frag_limit,
+            );
             draw_score_cell(
                 ui,
                 &mut rx,
-                self.ext_hud.red_score,
-                Some([0.5, 0.5, 0.5, 0.33]),
-                false,
+                box_state.secondary_score,
+                Some(if box_state.player_is_first {
+                    [1.0, 0.0, 0.0, 0.33]
+                } else {
+                    [0.0, 0.0, 1.0, 0.33]
+                }),
+                !box_state.player_is_first,
             );
-            draw_score_cell(ui, &mut rx, hud.kills, Some([0.0, 0.0, 1.0, 0.33]), true);
-            let flim = if self.ext_hud.frag_limit > 0 {
-                self.ext_hud.frag_limit
-            } else {
-                hud.total_enemies.max(5)
-            };
-            draw_score_cell(ui, &mut rx, flim, None, false);
+            draw_score_cell(
+                ui,
+                &mut rx,
+                box_state.primary_score,
+                Some(if box_state.player_is_first {
+                    [0.0, 0.0, 1.0, 0.33]
+                } else {
+                    [1.0, 0.0, 0.0, 0.33]
+                }),
+                box_state.player_is_first,
+            );
+            if box_state.show_frag_limit {
+                draw_score_cell(ui, &mut rx, box_state.frag_limit, None, false);
+            }
+        }
+
+        // Holdable icon at `(592, 216)` and Team Arena persistent rune icon at `(592, 168)` (`cg_draw.c`).
+        if let Some(h_idx) = self.ext_hud.q3_ta_counters.active_holdable {
+            if let Some(hpic) = nh.q3_holdables.get(h_idx as usize).and_then(|o| o.as_ref()) {
+                ui.draw_image(
+                    &hpic.image,
+                    ox + 592.0 * u,
+                    oy + 216.0 * u,
+                    40.0 * u,
+                    40.0 * u,
+                    [1.0; 4],
+                );
+            }
+        }
+        if let Some(r_idx) = self.ext_hud.q3_ta_counters.active_ta_rune {
+            if let Some(rpic) = nh.q3_ta_runes.get(r_idx as usize).and_then(|o| o.as_ref()) {
+                ui.draw_image(
+                    &rpic.image,
+                    ox + 592.0 * u,
+                    oy + 168.0 * u,
+                    40.0 * u,
+                    40.0 * u,
+                    [1.0; 4],
+                );
+            }
+        }
+        // Team Arena Overload (Obelisk health) & Harvester (skull counters)
+        let ta = self.ext_hud.q3_ta_counters;
+        if ta.red_obelisk_health > 0 || ta.blue_obelisk_health > 0 {
+            let txt = format!(
+                "OBELISK R:{} B:{}",
+                ta.red_obelisk_health, ta.blue_obelisk_health
+            );
+            Self::draw_hud_text_helper(
+                ui,
+                body_font,
+                title_font,
+                hud,
+                ox + 420.0 * u,
+                oy + 10.0 * u,
+                10.0 * u,
+                q3_normal,
+                &txt,
+            );
+        } else if ta.red_skulls > 0 || ta.blue_skulls > 0 || ta.carried_skulls > 0 {
+            let txt = format!(
+                "SKULLS R:{} B:{} (CARRY {})",
+                ta.red_skulls, ta.blue_skulls, ta.carried_skulls
+            );
+            Self::draw_hud_text_helper(
+                ui,
+                body_font,
+                title_font,
+                hud,
+                ox + 380.0 * u,
+                oy + 10.0 * u,
+                10.0 * u,
+                q3_normal,
+                &txt,
+            );
         }
 
         // Exact `CG_DrawPowerups` (`cg_draw.c:1223-1325`): stack active powerup icons + 2-digit timers
@@ -4580,16 +5066,29 @@ impl OverlayUiState {
         // 2. Quake 2 unit-end (`p_hud.c:MoveClientToIntermission`) / Quake 3 scoreboard overlay:
         //    Rendered directly over the intermission camera with native bitmap font when available
         //    (no fake Par Time or "PRESS FIRE OR SPACE TO CONTINUE" prompt).
+        let fam = match self.ext_hud.map_family {
+            GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
+            GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
+            GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
+        };
+        let show_par = quake_core::seats_fx_hud::should_show_par_time(
+            fam,
+            self.ext_hud.is_rerelease,
+            (inter.par_secs > 0.0).then_some(inter.par_secs),
+        );
         let u = (w / 320.0).min(h / 240.0).floor().max(1.0);
         if let Some(font) = hud.hud_font {
             let x0 = ((w - 320.0 * u) * 0.5).round();
             let y0 = ((h - 200.0 * u) * 0.5).round();
-            let lines = [
+            let mut lines = vec![
                 inter.map.to_ascii_uppercase(),
                 format!("KILLS    {:3}/{:3}", inter.kills, inter.total_kills),
                 format!("SECRETS  {:3}/{:3}", inter.secrets, inter.total_secrets),
                 format!("TIME       {}", format_mm_ss(inter.elapsed_secs)),
             ];
+            if show_par {
+                lines.push(format!("PAR        {}", format_mm_ss(inter.par_secs)));
+            }
             for (i, line) in lines.iter().enumerate() {
                 let lx = x0 + ((320.0 - line.len() as f32 * 8.0) * 0.5).max(16.0) * u;
                 let ly = y0 + (48.0 + i as f32 * 24.0) * u;
@@ -4613,7 +5112,7 @@ impl OverlayUiState {
             true,
             &inter.map,
         );
-        let rows = [
+        let mut rows = vec![
             ("KILLS", format!("{} / {}", inter.kills, inter.total_kills)),
             (
                 "SECRETS",
@@ -4621,6 +5120,9 @@ impl OverlayUiState {
             ),
             ("TIME", format_mm_ss(inter.elapsed_secs)),
         ];
+        if show_par {
+            rows.push(("PAR", format_mm_ss(inter.par_secs)));
+        }
         let mut ry = y0 + 44.0 * scale;
         for (lbl, val) in rows {
             ui.draw_text(
@@ -4650,6 +5152,7 @@ impl OverlayUiState {
     fn draw_finale_text(
         &self,
         ui: &mut OverlayBuilder,
+        hud: &HudStats<'_>,
         body_font: Option<&ProportionalFont>,
         title_font: Option<&ProportionalFont>,
         w: f32,
@@ -4659,35 +5162,38 @@ impl OverlayUiState {
         elapsed: f32,
         now_ms: f64,
     ) {
-        ui.fill_rect(0.0, 0.0, w, h, [0.03, 0.025, 0.02, 0.88]);
+        ui.fill_rect(0.0, 0.0, w, h, [0.03, 0.025, 0.02, 0.90]);
         let box_w = (480.0 * scale).min(w - 36.0);
         let box_h = (320.0 * scale).min(h - 36.0);
         let x0 = ((w - box_w) * 0.5).round();
         let y0 = ((h - box_h) * 0.5).round();
 
-        // Dark parchment / bronze classic Quake finale frame
+        // Dark parchment / bronze classic Quake `SCR_DrawFinale` frame (`10 chars/sec` typewriter).
         ui.fill_rect(x0, y0, box_w, box_h, [0.11, 0.09, 0.07, 0.96]);
         ui.fill_rect(x0, y0, box_w, 2.0, [0.74, 0.54, 0.28, 0.95]);
         ui.fill_rect(x0, y0 + box_h - 2.0, box_w, 2.0, [0.74, 0.54, 0.28, 0.95]);
 
-        let chars_shown = ((elapsed.max(0.0) * 28.0) as usize).min(text.chars().count());
-        let revealed: String = text.chars().take(chars_shown).collect();
-        let lines = wrap_words(&revealed, 48);
+        let revealed = quake_core::seats_fx_hud::finale_visible_prefix(text, elapsed);
+        let lines = wrap_words(revealed, 42);
         let fpx = (13.0 * scale).clamp(11.0, 20.0);
         let line_h = fpx * 1.45;
         let max_lines = ((box_h - 68.0 * scale) / line_h).max(1.0) as usize;
         for (i, line) in lines.iter().take(max_lines).enumerate() {
-            ui.draw_text(
+            Self::draw_hud_text_helper(
+                ui,
                 body_font,
+                title_font,
+                hud,
                 x0 + 24.0 * scale,
                 y0 + 24.0 * scale + i as f32 * line_h,
                 fpx,
                 [0.95, 0.90, 0.78, 1.0],
-                true,
                 line,
             );
         }
-        if chars_shown >= text.chars().count() {
+        if revealed.len() >= text.len()
+            && quake_core::seats_fx_hud::can_dismiss_intermission(elapsed)
+        {
             let pulse = 0.65 + 0.35 * ((now_ms / 420.0).sin() as f32);
             let cont = "PRESS SPACE TO CONTINUE";
             let cw = OverlayBuilder::measure_text(title_font, fpx, cont);
@@ -4725,6 +5231,18 @@ impl OverlayUiState {
         } else {
             hud.renderer_label
         };
+        let mut flags = Vec::new();
+        if hud.god {
+            flags.push("GOD");
+        }
+        if hud.noclip {
+            flags.push("NOCLIP");
+        }
+        let flag_suffix = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join("+"))
+        };
         let lines = [
             format!("FPS: {fps:>5.1}  ({frame_ms:>4.1} ms)"),
             format!(
@@ -4732,8 +5250,11 @@ impl OverlayUiState {
                 p.gp_ms, p.vis_ms, p.draw_ms
             ),
             format!("BATCHES: {}   TRIS: {}", p.batches, p.tris),
-            format!("ENTITIES: {}   TICK: {:.0} Hz", p.entities, p.tick_hz),
-            format!("RENDERER: {renderer}"),
+            format!(
+                "ENTITIES: {}   PEERS: {}   TICK: {:.0} Hz",
+                p.entities, hud.remote_peers, p.tick_hz
+            ),
+            format!("{} | {}{flag_suffix}", hud.product, renderer),
         ];
         let font_px = 11.5f32;
         let line_h = 15.0f32;

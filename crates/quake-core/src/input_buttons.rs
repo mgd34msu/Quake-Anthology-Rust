@@ -145,3 +145,119 @@ impl InputButton {
         self.impulse_up = false;
     }
 }
+
+/// Authentic `WinQuake/cl_input.c` `kbutton_t` with `down[2]` dual-key hold semantics:
+/// holding two keys bound to the same `+action` and releasing one keeps the action held!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KButton {
+    /// Two key slots (`kbutton_t::down[2]`). `0` denotes an empty slot.
+    pub down: [i32; 2],
+    /// Timestamp (ms) when the action transitioned from up to down.
+    pub downtime: u32,
+    /// Accumulated held milliseconds within the current frame.
+    pub msec: u32,
+    /// Bit 0 = currently held, bit 1 = impulse down this frame, bit 2 = impulse up this frame.
+    pub state: u8,
+}
+
+impl KButton {
+    pub const fn new() -> Self {
+        Self {
+            down: [0, 0],
+            downtime: 0,
+            msec: 0,
+            state: 0,
+        }
+    }
+
+    pub fn is_down(&self) -> bool {
+        (self.state & 1) != 0
+    }
+
+    /// `KeyDown` in `WinQuake/cl_input.c`: registers `key` in `down[0]` or `down[1]`.
+    pub fn key_down(&mut self, key: i32, time_ms: u32) {
+        let k = if key == 0 { -1 } else { key };
+        if k == self.down[0] || k == self.down[1] {
+            return;
+        }
+        if self.down[0] == 0 {
+            self.down[0] = k;
+        } else if self.down[1] == 0 {
+            self.down[1] = k;
+        } else {
+            return;
+        }
+        if (self.state & 1) != 0 {
+            return;
+        }
+        self.downtime = time_ms;
+        self.state |= 1 + 2;
+    }
+
+    /// `KeyUp` in `WinQuake/cl_input.c`: clears `key` from `down[0]`/`down[1]`;
+    /// if the other key is STILL held, the button remains held!
+    pub fn key_up(&mut self, key: i32, time_ms: u32) {
+        if key == 0 {
+            self.down[0] = 0;
+            self.down[1] = 0;
+            self.state = 4;
+            return;
+        }
+        if self.down[0] == key {
+            self.down[0] = 0;
+        } else if self.down[1] == key {
+            self.down[1] = 0;
+        } else {
+            return;
+        }
+        if self.down[0] != 0 || self.down[1] != 0 {
+            // Another bound key is still held down!
+            return;
+        }
+        if (self.state & 1) == 0 {
+            return;
+        }
+        if time_ms > self.downtime {
+            self.msec = self.msec.saturating_add(time_ms - self.downtime);
+        }
+        self.state &= !1;
+        self.state |= 4;
+    }
+
+    /// `CL_KeyState` in `WinQuake/cl_input.c`: returns the fraction `[0.0, 1.0]`
+    /// of the frame the button was held, then clears impulse bits.
+    pub fn key_state_q1(&mut self) -> f32 {
+        let impulse_down = (self.state & 2) != 0;
+        let impulse_up = (self.state & 4) != 0;
+        let down = (self.state & 1) != 0;
+        let val = if impulse_down && !impulse_up {
+            if down {
+                0.5
+            } else {
+                0.0
+            }
+        } else if impulse_up && !impulse_down {
+            0.0
+        } else if !impulse_down && !impulse_up {
+            if down {
+                1.0
+            } else {
+                0.0
+            }
+        } else if down {
+            0.75
+        } else {
+            0.25
+        };
+        self.state &= 1;
+        self.msec = 0;
+        val
+    }
+
+    pub fn clear(&mut self) {
+        self.down = [0, 0];
+        self.downtime = 0;
+        self.msec = 0;
+        self.state = 0;
+    }
+}

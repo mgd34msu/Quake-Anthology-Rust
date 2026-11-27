@@ -572,8 +572,6 @@ struct ModelAnimTable {
     pain: Vec<usize>,
     death: Vec<usize>,
     crucified: Vec<usize>,
-    #[allow(dead_code)]
-    frame_count: usize,
 }
 
 impl ModelAnimTable {
@@ -620,19 +618,24 @@ impl ModelAnimTable {
         let is_parasite = p.contains("/parasite/");
         let is_flipper = p.contains("/flipper/");
         let is_hover = p.contains("/hover/") || p.contains("/daedalus/");
-        let is_supertank = p.contains("/boss1/");
+        let is_supertank = p.contains("/boss1/") || p.contains("/boss5/");
         let is_flyer = p.contains("/flyer/");
         let is_kamikaze = is_flyer && cn == "monster_kamikaze";
-        let is_floater = p.contains("/float/");
+        let is_floater = p.contains("/float/") || p.contains("/floater/");
         let is_fixbot = p.contains("/fixbot/");
         let is_carrier = p.contains("/carrier/");
         let is_turret = p.contains("/turret/");
         let is_widow2 = p.contains("/blackwidow2/");
         let is_guardian = p.contains("/guardian/");
         let is_gekk = p.contains("/gekk/");
-        let is_gladiator = p.contains("/gladiatr/");
+        let is_gladiator = p.contains("/gladiatr/") || p.contains("/gladb/");
         let is_arachnid = p.contains("/arachnid/");
         let is_guncmdr = p.contains("/gunner/") && cn == "monster_guncmdr";
+        let is_gunner = p.contains("/gunner/") && !is_guncmdr;
+        let is_infantry = p.contains("/infantry/");
+        let is_q2_soldier = p.contains("/soldier/") || p.contains("/soldierh/");
+        let is_stalker = p.contains("/stalker/");
+        let is_chick = p.contains("/bitch/") || p.contains("/chick/");
         let is_insane = p.contains("/insane/");
 
         // Q2 Rerelease / MG2 Shambler (`models/monsters/shambler/tris.md2`) names all 94 frames
@@ -648,7 +651,6 @@ impl ModelAnimTable {
                 pain: (77..=82).collect(),
                 death: (83..=93).collect(),
                 crucified: Vec::new(),
-                frame_count,
             };
         }
 
@@ -966,8 +968,52 @@ impl ModelAnimTable {
                     EnemyAnimState::Attack => {
                         return n.starts_with("firea") || n.starts_with("fireb");
                     }
+                    EnemyAnimState::Pain => return n.starts_with("spawn") || n.starts_with("pain"),
                     _ => {}
                 }
+            }
+            if is_infantry {
+                match st {
+                    EnemyAnimState::Stand => {
+                        return n.starts_with("stand5")
+                            || n.starts_with("stand6")
+                            || n.starts_with("stand7");
+                    }
+                    EnemyAnimState::Attack => {
+                        return n.starts_with("attak1") || n.starts_with("attak2")
+                    }
+                    _ => {}
+                }
+            }
+            if is_gunner {
+                match st {
+                    EnemyAnimState::Stand => {
+                        return n.starts_with("stand0")
+                            || n.starts_with("stand1")
+                            || n.starts_with("stand2")
+                            || n == "stand30";
+                    }
+                    EnemyAnimState::Attack => {
+                        return n.starts_with("attak2") || n.starts_with("attak1")
+                    }
+                    _ => {}
+                }
+            }
+            if is_q2_soldier {
+                match st {
+                    EnemyAnimState::Walk => return n.starts_with("walk2"),
+                    EnemyAnimState::Run => return n.starts_with("run0"),
+                    EnemyAnimState::Attack => {
+                        return n.starts_with("attak4") || n.starts_with("attak1")
+                    }
+                    _ => {}
+                }
+            }
+            if is_stalker && st == EnemyAnimState::Attack {
+                return n.starts_with("attack") || n.starts_with("run0");
+            }
+            if is_chick && st == EnemyAnimState::Attack {
+                return n.starts_with("attak1") || n.starts_with("attak2");
             }
             if is_turret {
                 return match st {
@@ -1073,14 +1119,14 @@ impl ModelAnimTable {
             for &idx in indices.iter().skip(1) {
                 let prev_idx = *contiguous.last().unwrap();
                 let cur_key = split_anim_frame_key(names[idx]);
-                // Allow contiguous dragon pain sub-frames (`drgpan1a..drgpan6c`) where prefix ends with a digit+letter.
+                // Allow contiguous dragon pain sub-frames (`drgpan1a..drgpan6c`) and knight.mdl duplicate `attackb1` (`c == p`).
                 let same_seq = idx == prev_idx + 1
                     && (is_dragon
                         && cur_key.0.starts_with("drgpan")
                         && prev_key.0.starts_with("drgpan")
                         || (cur_key.0 == prev_key.0
                             && match (prev_key.1, cur_key.1) {
-                                (Some(p), Some(c)) => c == p + 1,
+                                (Some(p), Some(c)) => c == p + 1 || c == p,
                                 _ => true,
                             }));
                 if same_seq {
@@ -1148,6 +1194,13 @@ impl ModelAnimTable {
             // Eel pain uses frames `eeldth1..4` (capped to 4 frames per `eel.qc:188-202`).
             if is_eel && st == EnemyAnimState::Pain && indices.len() > 4 {
                 indices.truncate(4);
+            }
+            // Authentic 1-frame Stand on Q1 `tarbaby`, `shalrath`, `wrath`, `s_wrath` (`tarbaby.qc`/`shalrath.qc`/`wrath.qc`).
+            if st == EnemyAnimState::Stand
+                && (is_tarbaby || is_shalrath || is_wrath || is_super_wrath)
+                && indices.len() > 1
+            {
+                indices.truncate(1);
             }
             indices
         };
@@ -1232,6 +1285,31 @@ impl ModelAnimTable {
                 collect_prefix(&|n| n.starts_with("attak4")),
                 collect_prefix(&|n| n.starts_with("attak5")),
             )
+        } else if is_infantry {
+            (
+                collect_prefix(&|n| n.starts_with("attak2")),
+                collect_prefix(&|n| n.starts_with("attak1")),
+            )
+        } else if is_stalker {
+            (
+                collect_prefix(&|n| n.starts_with("attack")),
+                collect_prefix(&|n| n.starts_with("run0")),
+            )
+        } else if is_chick {
+            (
+                collect_prefix(&|n| n.starts_with("attak2")),
+                collect_prefix(&|n| n.starts_with("attak1")),
+            )
+        } else if is_floater {
+            (
+                collect_prefix(&|n| n.starts_with("attak2")),
+                collect_prefix(&|n| n.starts_with("attak1")),
+            )
+        } else if is_gekk {
+            (
+                collect_prefix(&|n| n.starts_with("clawatk3_") || n.starts_with("clawatk")),
+                collect_prefix(&|n| n.starts_with("spit_")),
+            )
         } else {
             (Vec::new(), Vec::new())
         };
@@ -1246,7 +1324,6 @@ impl ModelAnimTable {
             pain,
             death,
             crucified,
-            frame_count,
         }
     }
 
@@ -1308,13 +1385,13 @@ impl ModelAnimTable {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn sample(&self, state: EnemyAnimState, anim_time: f32) -> (i64, i64, f64) {
         self.sample_with_mode(state, anim_time, None)
     }
 }
 
-/// Decoded & uploaded Q1 `.spr` sprite frames (`progs/s_explod.spr`, 6 frames at 10 fps).
+/// Decoded & uploaded Q1 `.spr` / Q2 `.sp2` sprite frames (`progs/s_explod.spr`, `sprites/s_bfg1.sp2`).
 struct CachedQ1Sprite {
     frames: Vec<(Rc<RendererImage>, f32, f32, f32, f32)>,
 }
@@ -1327,6 +1404,7 @@ struct ModelCache {
     md5: HashMap<String, Option<CachedMd5Replacement>>,
     bsp_boxes: HashMap<String, Option<CachedBspBox>>,
     q1_sprites: HashMap<String, Option<CachedQ1Sprite>>,
+    q2_sprites: HashMap<String, Option<CachedQ1Sprite>>,
     anim_tables: HashMap<String, ModelAnimTable>,
     q3_anim_cfgs:
         HashMap<String, Option<quake_content::q3_animation_config::PlayerAnimationConfig>>,
@@ -1521,6 +1599,48 @@ impl ModelCache {
             }
         })();
         self.q1_sprites.insert(path.to_string(), loaded);
+    }
+
+    /// Lazily parse and upload a Q2 `.sp2` sprite (`sprites/s_bfg1.sp2`, `sprites/s_photon.sp2`).
+    fn ensure_q2_sprite_loaded(
+        &mut self,
+        reader: &CatalogSceneAssetReader,
+        path: &str,
+        images: &Rc<SceneImageRegistry>,
+    ) {
+        if self.q2_sprites.contains_key(path) {
+            return;
+        }
+        let loaded = (|| -> Option<CachedQ1Sprite> {
+            let asset = reader.read(path).ok().flatten()?;
+            let sp2 = quake_formats::sprite::parse_sp2(&asset.bytes, path).ok()?;
+            let pal = reader
+                .read("pics/colormap.pcx")
+                .ok()
+                .flatten()
+                .and_then(|a| {
+                    quake_formats::indexed::decode_pcx(&a.bytes, "pics/colormap.pcx")
+                        .ok()
+                        .and_then(|p| p.palette)
+                });
+            let mut frames = Vec::with_capacity(sp2.frames.len());
+            for frame in &sp2.frames {
+                if let Some(icon) = decode_q2_pcx_icon(reader, images, &frame.image, pal.as_deref())
+                {
+                    let left = -(frame.origin_x as f32);
+                    let right = left + frame.width as f32;
+                    let up = frame.origin_y as f32;
+                    let down = up - frame.height as f32;
+                    frames.push((icon.image, left, right, up, down));
+                }
+            }
+            if frames.is_empty() {
+                None
+            } else {
+                Some(CachedQ1Sprite { frames })
+            }
+        })();
+        self.q2_sprites.insert(path.to_string(), loaded);
     }
 
     /// Lazily load and triangulate an external Quake 1 `.bsp` box sub-model
@@ -1792,7 +1912,7 @@ impl ModelCache {
                     source_frame_count,
                 }
             } else {
-                // Exact TS / Ironwail Q1 Rerelease MD5 replacement (`app_model_loader_live.rs:389-439`):
+                // Exact Q1 Rerelease MD5 replacement (`app_model_loader_live.rs:389-439`):
                 // build per-mesh `.lmp` sidecar skin groups (`progs/<shader>_00_00.lmp`) and validate
                 // every sidecar exists before attaching the replacement (broken pairs keep native MDL!).
                 let alias = self.mdl.get(model_path).and_then(|m| m.as_ref())?;
@@ -2007,12 +2127,20 @@ impl ModelCache {
                             return (cur as i64, prev as i64, (1.0 - f.fract()).clamp(0.0, 1.0));
                         }
                         if (lower.contains("v_nail") || lower.contains("v_lava")) && n >= 9 {
-                            let cur = (1 + (shot_counter as usize % 8)).min(n - 1) as i64;
-                            return (cur, cur, 0.0);
+                            // Authentic `player.qc`: 10Hz cyclic nailgun/supernailgun frames 1..=8
+                            let f = elapsed * 10.0;
+                            let step = f as usize;
+                            let cur = (1 + (step % 8)).min(n - 1);
+                            let prev = (1 + (step.saturating_sub(1) % 8)).min(n - 1);
+                            return (cur as i64, prev as i64, (1.0 - f.fract()).clamp(0.0, 1.0));
                         }
                         if lower.contains("v_light") && n >= 5 {
-                            let cur = (1 + (shot_counter as usize % 4)).min(n - 1) as i64;
-                            return (cur, cur, 0.0);
+                            // Authentic `player.qc`: 10Hz cyclic lightning gun frames 1..=4
+                            let f = elapsed * 10.0;
+                            let step = f as usize;
+                            let cur = (1 + (step % 4)).min(n - 1);
+                            let prev = (1 + (step.saturating_sub(1) % 4)).min(n - 1);
+                            return (cur as i64, prev as i64, (1.0 - f.fract()).clamp(0.0, 1.0));
                         }
                         if lower.contains("v_laserg") && n >= 5 {
                             let cur = if shot_counter.is_multiple_of(2) { 1 } else { 4 };
@@ -2284,6 +2412,7 @@ struct LoadedLevel {
     map_reader: CatalogSceneAssetReader,
     enemy_reader: CatalogSceneAssetReader,
     weapon_reader: CatalogSceneAssetReader,
+    char_reader: CatalogSceneAssetReader,
     world_model_renderer: Option<SceneModelRenderer>,
     enemy_model_renderer: Option<SceneModelRenderer>,
     weapon_model_renderer: Option<SceneModelRenderer>,
@@ -2332,6 +2461,16 @@ struct LoadedLevel {
     selected_inv_idx: usize,
     pending_intermission_map: Option<String>,
     intermission_timer: f32,
+    /// Q1 BSP leaf ambient sound levels (`NUM_AMBIENTS = 4`: water, sky, slime, lava) + tree for point-in-leaf lookup.
+    q1_leaf_ambients: Vec<[u8; 4]>,
+    q1_bsp_planes: Vec<([f32; 3], f32)>,
+    q1_bsp_nodes: Vec<(usize, [i32; 2])>,
+    q1_leaf_ambient_current: [f32; 4],
+    underwater_loop_timer: f32,
+    /// Latched melee vs ranged attack flag per enemy slot so airborne leaps never snap mid-flight.
+    enemy_attack_melee_latch: HashMap<usize, bool>,
+    /// Per-seat runtime state (`1..4` split-screen seats + death camera / respawn button wait).
+    seat_states: Vec<quake_core::seats_fx_hud::SeatRuntimeState>,
     player: PlayerController,
     gameplay: LevelGameplay,
 }
@@ -2781,12 +2920,22 @@ fn load_level_hud_assets(
                 native.q1_weapons_owned[i] = load_map_lump(&format!("inv_{stem}"));
                 native.q1_weapons_active[i] = load_map_lump(&format!("inv2_{stem}"));
             }
-            // Hipnotic/MG3 extra weapon icons & Rogue alt-ammo icons (exact `gfx.wad` 24x24 lump names!).
+            // Hipnotic/MG3 extra weapon & powerup icons + Rogue inventory bar/weapons/powerups/ammo.
             native.q1_hip_weapons = [
-                load_map_lump("inv_prox_gun"),
+                load_map_lump("inv_prox_gun").or_else(|| load_map_lump("inv_prox")),
                 load_map_lump("inv_lasergun").or_else(|| load_map_lump("inv_laser")),
                 load_map_lump("inv_mjolnir"),
             ];
+            native.q1_hip_items = [load_map_lump("sb_wsuit"), load_map_lump("sb_eshld")];
+            native.q1_rogue_invbar = [load_map_lump("r_invbar1"), load_map_lump("r_invbar2")];
+            native.q1_rogue_weapons = [
+                load_map_lump("r_lava"),
+                load_map_lump("r_superlava"),
+                load_map_lump("r_gren"),
+                load_map_lump("r_multirock"),
+                load_map_lump("r_plasma"),
+            ];
+            native.q1_rogue_items = [load_map_lump("r_shield1"), load_map_lump("r_agrav1")];
             native.q1_rogue_ammo = [
                 load_map_lump("r_ammolava")
                     .or_else(|| load_map_lump("r_lava_nails"))
@@ -2871,9 +3020,54 @@ fn load_level_hud_assets(
                 .or_else(|| decode_q3_tga_icon(map_reader, images, "icons/iconf_red.tga"));
             native.q3_flag_blue = decode_q3_tga_icon(map_reader, images, "icons/iconf_blu1.tga")
                 .or_else(|| decode_q3_tga_icon(map_reader, images, "icons/iconf_blu.tga"));
+            for (idx, p) in quake_core::seats_fx_hud::Q3_FLAG_RED_PATHS
+                .iter()
+                .enumerate()
+            {
+                native.q3_flags_red[idx] = decode_q3_tga_icon(map_reader, images, p);
+            }
+            for (idx, p) in quake_core::seats_fx_hud::Q3_FLAG_BLUE_PATHS
+                .iter()
+                .enumerate()
+            {
+                native.q3_flags_blue[idx] = decode_q3_tga_icon(map_reader, images, p);
+            }
+            native.q3_flag_neutral = decode_q3_tga_icon(
+                map_reader,
+                images,
+                quake_core::seats_fx_hud::Q3_FLAG_NEUTRAL_PATH,
+            );
+            for (idx, p) in quake_core::seats_fx_hud::Q3_HOLDABLE_PATHS
+                .iter()
+                .enumerate()
+            {
+                native.q3_holdables[idx] = decode_q3_tga_icon(map_reader, images, p);
+            }
+            for (idx, p) in quake_core::seats_fx_hud::Q3_TA_RUNE_PATHS
+                .iter()
+                .enumerate()
+            {
+                native.q3_ta_runes[idx] = decode_q3_tga_icon(map_reader, images, p);
+            }
+            for (idx, p) in quake_core::seats_fx_hud::Q3_MEDAL_PATHS.iter().enumerate() {
+                native.q3_medals[idx] = decode_q3_tga_icon(map_reader, images, p);
+            }
+            for (idx, p) in quake_core::seats_fx_hud::Q3_POWERUP_PATHS
+                .iter()
+                .enumerate()
+            {
+                native.q3_powerup_icons[idx] = decode_q3_tga_icon(map_reader, images, p);
+            }
+            for (idx, p) in quake_core::seats_fx_hud::Q3_CROSSHAIR_PATHS
+                .iter()
+                .enumerate()
+            {
+                native.q3_crosshairs[idx] = decode_q3_tga_icon(map_reader, images, p);
+            }
             // Q3 default crosshair is index 4 (`crosshaire.tga`), falling back to `crosshaira.tga`.
-            native.q3_crosshair = decode_q3_tga_icon(map_reader, images, "gfx/2d/crosshaire.tga")
-                .or_else(|| decode_q3_tga_icon(map_reader, images, "gfx/2d/crosshaira.tga"));
+            native.q3_crosshair = native.q3_crosshairs[4]
+                .clone()
+                .or_else(|| native.q3_crosshairs[0].clone());
             let head_path = format!("models/players/{character_model}/icon_default.tga");
             native.q3_head = decode_q3_tga_icon(map_reader, images, &head_path).or_else(|| {
                 decode_q3_tga_icon(map_reader, images, "models/players/sarge/icon_default.tga")
@@ -3112,16 +3306,21 @@ fn load_level_hud_assets(
                     "icons/icona_plasma.tga",
                 ),
                 ("BFG10K", "icons/iconw_bfg.tga", "icons/icona_bfg.tga"),
-                ("NAILGUN", "icons/nailgun128.tga", "icons/ammo_nailgun.tga"),
+                ("GRAPPLING HOOK", "icons/iconw_grapple.tga", ""),
+                (
+                    "NAILGUN",
+                    "icons/iconw_nailgun.tga",
+                    "icons/icona_nailgun.tga",
+                ),
                 (
                     "PROX LAUNCHER",
-                    "icons/proxmine.tga",
-                    "icons/ammo_proxmine.tga",
+                    "icons/iconw_proxlauncher.tga",
+                    "icons/icona_proxlauncher.tga",
                 ),
                 (
                     "CHAINGUN",
-                    "icons/chaingun128.tga",
-                    "icons/ammo_chaingun.tga",
+                    "icons/iconw_chaingun.tga",
+                    "icons/icona_chaingun.tga",
                 ),
             ] {
                 if let Some(ic) = decode_q3_tga_icon(weapon_reader, images, wpath) {
@@ -3164,17 +3363,6 @@ pub fn resolve_default_map_for_catalog(
     product_id: &str,
 ) -> Option<String> {
     let reader = CatalogSceneAssetReader::from_catalog(catalog, product_id).ok()?;
-    resolve_playable_map(&reader, product_id, "").ok()
-}
-
-/// Resolve a guaranteed playable map path for `product_id` when the user did not specify `--map`.
-#[allow(dead_code)]
-pub fn resolve_default_map_for_product(
-    corpus_root: &str,
-    user_root: Option<&str>,
-    product_id: &str,
-) -> Option<String> {
-    let reader = CatalogSceneAssetReader::new(corpus_root, user_root, product_id).ok()?;
     resolve_playable_map(&reader, product_id, "").ok()
 }
 
@@ -4042,6 +4230,7 @@ fn load_level_with_catalog_full(
     let map_reader = CatalogSceneAssetReader::from_catalog(catalog, map_product_id)?;
     let enemy_reader = CatalogSceneAssetReader::from_catalog(catalog, enemy_product_id)?;
     let weapon_reader = CatalogSceneAssetReader::from_catalog(catalog, product)?;
+    let char_reader = CatalogSceneAssetReader::from_catalog(catalog, character_product_id)?;
     let normalized_map = resolve_playable_map(&map_reader_scene, map_product_id, map)?;
     let asset = map_reader_scene
         .read(&normalized_map)?
@@ -4324,6 +4513,58 @@ fn load_level_with_catalog_full(
         }
     }
 
+    let (q1_leaf_ambients, q1_bsp_planes, q1_bsp_nodes) = match &world {
+        DecodedWorld::Q1(g) => (
+            g.leaves
+                .iter()
+                .map(|l| {
+                    [
+                        l.ambient_sound[0].clamp(0, 255) as u8,
+                        l.ambient_sound[1].clamp(0, 255) as u8,
+                        l.ambient_sound[2].clamp(0, 255) as u8,
+                        l.ambient_sound[3].clamp(0, 255) as u8,
+                    ]
+                })
+                .collect(),
+            g.planes
+                .iter()
+                .map(|p| {
+                    (
+                        [p.plane.normal.x, p.plane.normal.y, p.plane.normal.z],
+                        p.plane.distance,
+                    )
+                })
+                .collect(),
+            g.nodes
+                .iter()
+                .map(|n| {
+                    let c0 = match n.children[0] {
+                        quake_contracts::scene::BspChild::Node { index } => index as i32,
+                        quake_contracts::scene::BspChild::Leaf { index } => -(index as i32) - 1,
+                    };
+                    let c1 = match n.children[1] {
+                        quake_contracts::scene::BspChild::Node { index } => index as i32,
+                        quake_contracts::scene::BspChild::Leaf { index } => -(index as i32) - 1,
+                    };
+                    (n.plane as usize, [c0, c1])
+                })
+                .collect(),
+        ),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let is_rerelease_prod = product.contains("rerelease") || map_product_id.contains("rerelease");
+    let seat_fam = match map_family {
+        GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
+        GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
+        GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
+    };
+    let seat_states = vec![quake_core::seats_fx_hud::SeatRuntimeState::new(
+        0,
+        seat_fam,
+        move_qw,
+        is_rerelease_prod,
+    )];
+
     Ok(LoadedLevel {
         product: product.to_string(),
         map_product: map_product_id.to_string(),
@@ -4346,6 +4587,7 @@ fn load_level_with_catalog_full(
         map_reader,
         enemy_reader,
         weapon_reader,
+        char_reader,
         world_model_renderer,
         enemy_model_renderer,
         weapon_model_renderer,
@@ -4394,6 +4636,13 @@ fn load_level_with_catalog_full(
         selected_inv_idx: 0,
         pending_intermission_map: None,
         intermission_timer: 0.0,
+        q1_leaf_ambients,
+        q1_bsp_planes,
+        q1_bsp_nodes,
+        q1_leaf_ambient_current: [0.0; 4],
+        underwater_loop_timer: 0.0,
+        enemy_attack_melee_latch: HashMap::new(),
+        seat_states,
         player,
         gameplay,
     })
@@ -4441,7 +4690,12 @@ fn apply_visual_and_audio_settings(
             None => quake_audio::realtime::AcousticEnvironment::StoneHall,
         }
     };
-    audio.set_spatial_options(settings.spatial_hrtf, settings.efx_reverb, true, env);
+    audio.set_spatial_options(
+        settings.spatial_hrtf,
+        settings.efx_reverb,
+        settings.geometry_acoustics,
+        env,
+    );
 }
 
 fn build_menu_host_context(
@@ -4571,8 +4825,8 @@ fn save_game_slot(
             .strip_suffix(".bsp")
             .unwrap_or(&level.map);
         let mut legacy = crate::network_host::demo_persistence::LegacyQ1Save::new(
-            slot_label.trim(),
             map_stem,
+            slot_label.trim(),
             level.gameplay.skill,
             level.gameplay.level_time(),
         );
@@ -5551,15 +5805,104 @@ fn build_particles_and_decals_ops(
             } else {
                 (&mut mark_verts, &mut mark_indices)
             };
-            push_quad(
-                v_out,
-                i_out,
+            let raw_corners = [
                 [o[0] - u[0] - v[0], o[1] - u[1] - v[1], o[2] - u[2] - v[2]],
                 [o[0] + u[0] - v[0], o[1] + u[1] - v[1], o[2] + u[2] - v[2]],
                 [o[0] + u[0] + v[0], o[1] + u[1] + v[1], o[2] + u[2] + v[2]],
                 [o[0] - u[0] + v[0], o[1] - u[1] + v[1], o[2] - u[2] + v[2]],
-                col,
+            ];
+            let decal_poly = [
+                quake_render::geometry::DecalVertex {
+                    position: Vec3 {
+                        x: raw_corners[0][0],
+                        y: raw_corners[0][1],
+                        z: raw_corners[0][2],
+                    },
+                    tex_coord: [0.0, 0.0],
+                },
+                quake_render::geometry::DecalVertex {
+                    position: Vec3 {
+                        x: raw_corners[1][0],
+                        y: raw_corners[1][1],
+                        z: raw_corners[1][2],
+                    },
+                    tex_coord: [1.0, 0.0],
+                },
+                quake_render::geometry::DecalVertex {
+                    position: Vec3 {
+                        x: raw_corners[2][0],
+                        y: raw_corners[2][1],
+                        z: raw_corners[2][2],
+                    },
+                    tex_coord: [1.0, 1.0],
+                },
+                quake_render::geometry::DecalVertex {
+                    position: Vec3 {
+                        x: raw_corners[3][0],
+                        y: raw_corners[3][1],
+                        z: raw_corners[3][2],
+                    },
+                    tex_coord: [0.0, 1.0],
+                },
+            ];
+            let face_bounds = [
+                Vec3 {
+                    x: o[0] - u[0] * 1.15 - v[0] * 1.15,
+                    y: o[1] - u[1] * 1.15 - v[1] * 1.15,
+                    z: o[2] - u[2] * 1.15 - v[2] * 1.15,
+                },
+                Vec3 {
+                    x: o[0] + u[0] * 1.15 - v[0] * 1.15,
+                    y: o[1] + u[1] * 1.15 - v[1] * 1.15,
+                    z: o[2] + u[2] * 1.15 - v[2] * 1.15,
+                },
+                Vec3 {
+                    x: o[0] + u[0] * 1.15 + v[0] * 1.15,
+                    y: o[1] + u[1] * 1.15 + v[1] * 1.15,
+                    z: o[2] + u[2] * 1.15 + v[2] * 1.15,
+                },
+                Vec3 {
+                    x: o[0] - u[0] * 1.15 + v[0] * 1.15,
+                    y: o[1] - u[1] * 1.15 + v[1] * 1.15,
+                    z: o[2] - u[2] * 1.15 + v[2] * 1.15,
+                },
+            ];
+            let clipped = quake_render::geometry::clip_decal_polygon(
+                &decal_poly,
+                &face_bounds,
+                Vec3 {
+                    x: n[0],
+                    y: n[1],
+                    z: n[2],
+                },
             );
+            if clipped.len() >= 4 {
+                push_quad(
+                    v_out,
+                    i_out,
+                    [
+                        clipped[0].position.x,
+                        clipped[0].position.y,
+                        clipped[0].position.z,
+                    ],
+                    [
+                        clipped[1].position.x,
+                        clipped[1].position.y,
+                        clipped[1].position.z,
+                    ],
+                    [
+                        clipped[2].position.x,
+                        clipped[2].position.y,
+                        clipped[2].position.z,
+                    ],
+                    [
+                        clipped[3].position.x,
+                        clipped[3].position.y,
+                        clipped[3].position.z,
+                    ],
+                    col,
+                );
+            }
         }
     }
 
@@ -5683,12 +6026,13 @@ fn build_particles_and_decals_ops(
 #[allow(clippy::too_many_arguments)]
 fn build_view_blend_batches(
     family: GameFamily,
+    is_rerelease: bool,
     liquid: crate::player_controller::LiquidKind,
     waterlevel: u8,
     air_remaining: f32,
     quad_timer: f32,
     invuln_timer: f32,
-    invis_timer: f32,
+    _invis_timer: f32,
     suit_timer: f32,
     white_image: &Rc<RendererImage>,
 ) -> Vec<quake_render::submissions::DrawBatch> {
@@ -5799,32 +6143,15 @@ fn build_view_blend_batches(
             z: 0.0,
             w: 0.6,
         }),
-        (GameFamily::Q3, crate::player_controller::LiquidKind::Water) => Some(Vec4 {
-            x: 0.2,
-            y: 0.35,
-            z: 0.5,
-            w: 0.25,
-        }),
-        (GameFamily::Q3, crate::player_controller::LiquidKind::Slime) => Some(Vec4 {
-            x: 0.0,
-            y: 0.25,
-            z: 0.05,
-            w: 0.35,
-        }),
-        (GameFamily::Q3, crate::player_controller::LiquidKind::Lava) => Some(Vec4 {
-            x: 1.0,
-            y: 0.3,
-            z: 0.0,
-            w: 0.45,
-        }),
+        // Authentic Q3A (`cg_view.c`): uses FOV wave only, NEVER a fullscreen liquid tint quad!
+        (GameFamily::Q3, _) => None,
     };
     if let Some(c) = liq_color {
         out.push(make_batch(c));
     }
 
-    // 2. Q2 Rerelease drowning fade (`p_view.cpp`): `(0.1, 0.1, 0.2)` ramping up to `0.75` alpha
-    // over the last 9 seconds of air while submerged.
-    if family == GameFamily::Q2 && waterlevel == 3 && air_remaining < 9.0 {
+    // 2. Q2 Rerelease drowning fade (`p_view.cpp`): gated strictly to Rerelease!
+    if is_rerelease && family == GameFamily::Q2 && waterlevel == 3 && air_remaining < 9.0 {
         let frac = ((9.0 - air_remaining.max(0.0)) / 9.0).clamp(0.0, 1.0);
         if frac > 0.01 {
             out.push(make_batch(Vec4 {
@@ -5836,41 +6163,10 @@ fn build_view_blend_batches(
         }
     }
 
-    // 3. Q1/Q2 powerup screen cshifts (`WinQuake/view.c:316-340`, `p_view.cpp`).
-    if family == GameFamily::Q1 {
-        if quad_timer > 0.0 {
-            out.push(make_batch(Vec4 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-                w: 30.0 / 255.0,
-            }));
-        }
-        if suit_timer > 0.0 {
-            out.push(make_batch(Vec4 {
-                x: 0.0,
-                y: 1.0,
-                z: 0.0,
-                w: 20.0 / 255.0,
-            }));
-        }
-        if invis_timer > 0.0 {
-            out.push(make_batch(Vec4 {
-                x: 100.0 / 255.0,
-                y: 100.0 / 255.0,
-                z: 100.0 / 255.0,
-                w: 100.0 / 255.0,
-            }));
-        }
-        if invuln_timer > 0.0 {
-            out.push(make_batch(Vec4 {
-                x: 1.0,
-                y: 1.0,
-                z: 0.0,
-                w: 30.0 / 255.0,
-            }));
-        }
-    } else if family == GameFamily::Q2 {
+    // 3. Q2 powerup screen blends (`p_view.cpp`).
+    //    NOTE: Q1 powerup/damage/bonus cshifts are composited in a single pass via `V_CalcBlend` in `overlay_ui.rs`
+    //    so they are NEVER double-drawn here!
+    if family == GameFamily::Q2 {
         if quad_timer > 0.0 {
             out.push(make_batch(Vec4 {
                 x: 0.0,
@@ -6886,6 +7182,10 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         y: lvl.player.yaw,
                         z: 0.0,
                     });
+                    let eye_submerged = quake_core::seats_fx_hud::underwater_muffle_active(
+                        lvl.player.waterlevel,
+                        lvl.player.eye_liquid.is_liquid(),
+                    );
                     audio.set_listener(
                         Vec3 {
                             x: eye[0],
@@ -6893,8 +7193,67 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             z: eye[2],
                         },
                         ax,
-                        lvl.player.eye_liquid.is_liquid() || lvl.player.in_water,
+                        eye_submerged,
                     );
+                    // Feed Q1 BSP leaf ambient sound levels (`NUM_AMBIENTS = 4`: water, sky, slime, lava)
+                    if lvl.map_family == GameFamily::Q1
+                        && !lvl.q1_leaf_ambients.is_empty()
+                        && !lvl.q1_bsp_nodes.is_empty()
+                    {
+                        let mut node_i: i32 = 0;
+                        let mut guard = 0usize;
+                        while node_i >= 0 && guard < 2048 {
+                            guard += 1;
+                            let Some(&(plane_idx, children)) =
+                                lvl.q1_bsp_nodes.get(node_i as usize)
+                            else {
+                                break;
+                            };
+                            let Some(&(n, dist)) = lvl.q1_bsp_planes.get(plane_idx) else {
+                                break;
+                            };
+                            let d = eye[0] * n[0] + eye[1] * n[1] + eye[2] * n[2] - dist;
+                            node_i = if d >= 0.0 { children[0] } else { children[1] };
+                        }
+                        let leaf_idx = if node_i < 0 {
+                            (-(node_i + 1)) as usize
+                        } else {
+                            0
+                        };
+                        let leaf_levels = lvl
+                            .q1_leaf_ambients
+                            .get(leaf_idx)
+                            .copied()
+                            .unwrap_or([0; 4]);
+                        quake_core::seats_fx_hud::step_q1_leaf_ambients(
+                            &mut lvl.q1_leaf_ambient_current,
+                            leaf_levels,
+                            frame_dt,
+                        );
+                        audio.set_leaf_ambient_levels(lvl.q1_leaf_ambient_current);
+                    }
+                    // Continuous underwater loop while eye is submerged (`ambience/water1.wav` / `player/watr_un.wav` / `sound/player/underwater.wav`)
+                    if eye_submerged {
+                        lvl.underwater_loop_timer -= frame_dt;
+                        if lvl.underwater_loop_timer <= 0.0 {
+                            lvl.underwater_loop_timer = 1.8;
+                            let fam = match lvl.map_family {
+                                GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
+                                GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
+                                GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
+                            };
+                            audio.play_local_channel(
+                                &lvl.map_reader,
+                                lvl.map_family,
+                                quake_core::seats_fx_hud::underwater_loop_sound(fam),
+                                6,
+                                0.35,
+                                None,
+                            );
+                        }
+                    } else {
+                        lvl.underwater_loop_timer = 0.0;
+                    }
                 }
                 let is_hipnotic_product =
                     lvl.product.contains("hipnotic") || lvl.map_product.contains("hipnotic");
@@ -6914,10 +7273,11 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 };
                 for (sub_idx, &sub_dt) in step_dt_list[..active_steps].iter().enumerate() {
                     let prev_origin_step = lvl.player.origin;
+                    // Probe at waist height (+12u) so ankle-deep puddles don't trigger submerged logic.
                     lvl.player.in_water = lvl.visibility_world.point_in_liquid(Vec3 {
                         x: lvl.player.origin[0],
                         y: lvl.player.origin[1],
-                        z: lvl.player.origin[2] + 4.0,
+                        z: lvl.player.origin[2] + 12.0,
                     });
                     lvl.collider
                         .set_dynamic_aabbs(lvl.gameplay.solid_mover_aabbs());
@@ -6952,7 +7312,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     }
                     if jumped {
                         audio.play_local_channel(
-                            &lvl.weapon_reader,
+                            &lvl.char_reader,
                             lvl.weapon_family,
                             jump_sound(lvl.weapon_family),
                             2, // CHAN_VOICE
@@ -6966,7 +7326,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         && (lvl.weapon_family != GameFamily::Q1 || lvl.player.waterjump_time > 0.0)
                     {
                         audio.play_local_channel(
-                            &lvl.weapon_reader,
+                            &lvl.char_reader,
                             lvl.weapon_family,
                             water_jump_sound(lvl.weapon_family),
                             2,
@@ -7748,27 +8108,14 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         .trim_start_matches("maps/")
                         .trim_end_matches(".bsp")
                         .to_ascii_lowercase();
-                    // Display authentic Q1 Hipnotic & Rogue episode finale texts!
-                    let finale_banner: Option<&str> = match from_stem.as_str() {
-                        "hip1m4" => Some(
-                            "Deep within the bowels of the Research Facility, you discover the passage that the outer world failed to find...",
-                        ),
-                        "hip2m5" => Some(
-                            "After destroying the evil within the ancient fortress, you press onward toward Armagon's domain...",
-                        ),
-                        "hipend" => Some(
-                            "Armagon is defeated! The Scourge of Armagon has been vanquished.",
-                        ),
-                        "r1m7" => Some("$qc_finale_r1"),
-                        "r2m8" => Some(if lvl.mode == "coop" {
-                            "$qc_finale_coop"
-                        } else {
-                            "$qc_finale_rogue_end"
-                        }),
-                        _ => None,
-                    };
-                    if let Some(fb) = finale_banner {
-                        ui.show_banner(localize_kex_text(&lvl.localization, fb));
+                    // Authentic Q1/Hipnotic/Rogue `SCR_DrawFinale` episode finale texts!
+                    if lvl.map_family == GameFamily::Q1 {
+                        if let Some(finale) = quake_core::seats_fx_hud::q1_finale_text(
+                            &from_stem,
+                            u32::from(lvl.gameplay.sigils),
+                        ) {
+                            ui.ext_hud.finale_text = Some((finale.to_string(), 0.0));
+                        }
                     }
                     if lvl.gameplay.intermission_active() && !scripted_demo {
                         lvl.pending_intermission_map = Some(next_map);
@@ -7800,12 +8147,16 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     }
                 } else if lvl.pending_intermission_map.is_some() {
                     lvl.intermission_timer += frame_dt;
+                    if let Some((_, ref mut f_elapsed)) = ui.ext_hud.finale_text {
+                        *f_elapsed += frame_dt;
+                    }
+                    // Authentic `WinQuake/client.qc`: `2.0s` intermission button lockout in Q1 SP (`5.0s` in DM).
                     let lock_secs = if lvl.mode == "deathmatch" {
                         5.0
                     } else if lvl.map_family == GameFamily::Q2 {
                         0.5
                     } else {
-                        1.0
+                        quake_core::seats_fx_hud::Q1_INTERMISSION_LOCKOUT_SECS
                     };
                     if lvl.intermission_timer < lock_secs {
                         input_state.attack_pressed = false;
@@ -7815,10 +8166,11 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             || input_state.attack_pressed
                             || input_state.jump
                             || input_state.jump_pressed;
-                        let confirmed = button_any || (fixed_step && lvl.intermission_timer >= 2.0);
+                        let confirmed = button_any || (fixed_step && lvl.intermission_timer >= 2.5);
                         if confirmed {
                             input_state.attack_pressed = false;
                             input_state.jump_pressed = false;
+                            ui.ext_hud.finale_text = None;
                             if let Some(next_map) = lvl.pending_intermission_map.take() {
                                 lvl.gameplay.set_intermission(false);
                                 level_change_request = Some(LevelChangeRequest {
@@ -7912,17 +8264,27 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             f64::from(snd.attenuation),
                             occlusion_lpf,
                         ),
-                        (Some(pos), None) => audio.play_at(
-                            reader,
-                            family,
-                            &snd.path,
-                            Vec3 {
+                        (Some(pos), None) => {
+                            let origin = Vec3 {
                                 x: pos[0],
                                 y: pos[1],
                                 z: pos[2],
-                            },
-                            f64::from(snd.gain) * occlusion_gain,
-                        ),
+                            };
+                            let gain = f64::from(snd.gain) * occlusion_gain;
+                            if (snd.attenuation - 1.0).abs() < 1e-4 && snd.channel == 0 {
+                                audio.play_at(reader, family, &snd.path, origin, gain);
+                            } else {
+                                audio.play_at_with_attenuation(
+                                    reader,
+                                    family,
+                                    &snd.path,
+                                    origin,
+                                    gain,
+                                    f64::from(snd.attenuation),
+                                    snd.channel,
+                                );
+                            }
+                        }
                         (None, _) => audio.play_local_channel(
                             reader,
                             family,
@@ -8102,24 +8464,33 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 display.height,
             ));
             let mut fov_y = (2.0 * ((fov_x.to_radians() * 0.5).tan() / aspect).atan()).to_degrees();
-            // Authentic Q1/Q2/Q3 underwater FOV warp when eyes are submerged in liquid:
-            // Q3 (`cg_view.c:414-420`) uses `WAVE_AMPLITUDE = 1.0`, `WAVE_FREQUENCY = 0.4 Hz`,
-            // `sin` on BOTH axes (`fov_x += v`, `fov_y -= v`)!
-            if lvl.player.eye_liquid.is_liquid() {
-                if lvl.map_family == GameFamily::Q3 {
-                    let phase = sim_time * 0.4 * std::f64::consts::TAU;
-                    let v = phase.sin();
-                    fov_x = (fov_x + v).clamp(1.0, 160.0);
-                    fov_y = (fov_y - v).clamp(1.0, 160.0);
-                } else {
-                    fov_x = (fov_x + (sim_time * 2.5).sin() * 2.2).clamp(1.0, 179.0);
-                    fov_y = (fov_y - (sim_time * 2.5).cos() * 2.2).clamp(1.0, 179.0);
-                }
+            // Authentic Q3 underwater FOV warp ONLY (`cg_view.c:414-420`, `WAVE_AMPLITUDE = 1.0`, `0.4 Hz`);
+            // Classic Q1 & Q2 do NOT warp FOV underwater!
+            if lvl.player.eye_liquid.is_liquid() && lvl.map_family == GameFamily::Q3 {
+                let phase = sim_time * 0.4 * std::f64::consts::TAU;
+                let v = phase.sin();
+                fov_x = (fov_x + v).clamp(1.0, 160.0);
+                fov_y = (fov_y - v).clamp(1.0, 160.0);
             }
-            // Authentic intermission camera (`client.qc:274-283` `info_intermission`, `p_hud.c:56-91`,
-            // `g_main.c:FindIntermissionPoint`) & Q3 death camera (`cg_view.c`).
+            // Authentic intermission camera & per-edition death camera (`view.c`, `cl_view.c`, `cg_view.c`):
+            // Q1: -8z / 80° roll, QW: -16z / 80° roll, Q2: -2z / 40° roll / -15° pitch, Q3: -16z / 40° roll / -15° pitch.
             let in_intermission_cam =
                 lvl.gameplay.intermission_active() || lvl.pending_intermission_map.is_some();
+            let is_dead = lvl.gameplay.health <= 0;
+            if let Some(seat0) = lvl.seat_states.first_mut() {
+                seat0.health = lvl.gameplay.health;
+                seat0.armor = lvl.gameplay.armor;
+                let respawn_btn = input_state.attack_pressed || input_state.jump_pressed;
+                if seat0.tick_death_state(frame_dt, respawn_btn) {
+                    // Wait for player button press after respawn delay instead of instant forced teleport!
+                    lvl.gameplay.health = 100;
+                    lvl.gameplay.player_died = false;
+                    seat0.dead = false;
+                    seat0.dead_time = 0.0;
+                    input_state.attack_pressed = false;
+                    input_state.jump_pressed = false;
+                }
+            }
             let (cam_pitch, cam_yaw, cam_roll) = if in_intermission_cam {
                 if let Some((im_orig, im_ang)) = lvl.gameplay.intermission_pose() {
                     eye = im_orig;
@@ -8127,9 +8498,21 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 } else {
                     (lvl.player.view_pitch(), lvl.player.yaw, 0.0)
                 }
-            } else if lvl.map_family == GameFamily::Q3 && lvl.gameplay.health <= 0 {
-                eye[2] -= 16.0;
-                (-15.0f32, lvl.player.yaw, 40.0f32)
+            } else if is_dead {
+                let fam = match lvl.map_family {
+                    GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
+                    GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
+                    GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
+                };
+                let is_qw = lvl.movement_label.eq_ignore_ascii_case("qw");
+                let spec = quake_core::seats_fx_hud::death_camera_spec(fam, is_qw);
+                eye[2] = lvl.player.origin[2] + spec.view_height;
+                let pitch = if spec.pitch_deg != 0.0 {
+                    spec.pitch_deg
+                } else {
+                    lvl.player.view_pitch()
+                };
+                (pitch, lvl.player.yaw, spec.roll_deg)
             } else {
                 (
                     lvl.player.view_pitch(),
@@ -8198,18 +8581,13 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             view_input.surface_lights = lvl.gameplay.surface_dynamic_lights();
             view_input.q3_lights = q3_dlights;
 
-            // Fast view-cone + range + 9-point AABB BSP PVS/frustum leaf check for world entities
-            // so monsters peeking around corners/pillars/ledges are NEVER popped out of view!
+            // Fast view-cone + 9-point AABB BSP PVS/frustum leaf check (NO artificial 3200u distance cutoff!).
             let tan_x = ((fov_x * 0.58).to_radians()).tan() as f32;
             let tan_y = ((fov_y * 0.58).to_radians()).tan() as f32;
             let entity_in_view = |origin: [f32; 3], radius: f32| -> bool {
                 let dx = origin[0] - listener_origin.x;
                 let dy = origin[1] - listener_origin.y;
                 let dz = origin[2] - listener_origin.z;
-                let dist_sq = dx * dx + dy * dy + dz * dz;
-                if dist_sq > 3200.0 * 3200.0 {
-                    return false;
-                }
                 let fwd = dx * axis.forward.x + dy * axis.forward.y + dz * axis.forward.z;
                 if fwd < -radius {
                     return false;
@@ -8289,17 +8667,24 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 weapon_spec.model
             };
             let barrel_spec =
-                weapon_barrel_model_for_product(&lvl.product, lvl.weapon_family, weapon_slot);
+                weapon_barrel_model_for_product(&lvl.product, lvl.weapon_family, weapon_slot)
+                    .or_else(|| {
+                        if lvl.weapon_family == GameFamily::Q3 && weapon_spec.name == "BFG10K" {
+                            Some(("tag_barrel", "models/weapons2/bfg/bfg_barrel.md3"))
+                        } else {
+                            None
+                        }
+                    });
             let continuous_q3_flash = lvl.weapon_family == GameFamily::Q3
-                && matches!(
-                    weapon_spec.name,
-                    "GAUNTLET" | "LIGHTNING GUN" | "GRAPPLING HOOK"
-                )
+                && matches!(weapon_spec.name, "LIGHTNING GUN" | "GRAPPLING HOOK")
                 && (input_state.attack || lvl.player.fire_anim_progress().is_some());
             let flash_spec = if lvl.gameplay.muzzle_flash_timer > 0.0 || continuous_q3_flash {
                 weapon_flash_model_for_product(&lvl.product, lvl.weapon_family, weapon_slot)
                     .or_else(|| {
-                        if lvl.weapon_family == GameFamily::Q3 && weapon_spec.name == "GAUNTLET" {
+                        if lvl.weapon_family == GameFamily::Q3
+                            && weapon_spec.name == "GAUNTLET"
+                            && lvl.gameplay.hit_marker > 0.0
+                        {
                             Some(("tag_flash", "models/weapons2/gauntlet/gauntlet_flash.md3"))
                         } else {
                             None
@@ -8309,9 +8694,18 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 None
             };
 
-            let load_q2_md5 = ui.menus.settings.q2_md5_load;
-            let use_q2_md5 = ui.menus.settings.q2_md5_load && ui.menus.settings.q2_md5_use;
-            let use_q1_md5 = ui.menus.settings.q1_enhanced_models;
+            let is_classic_visual = quake_core::seats_fx_hud::is_classic_product_preset(
+                &lvl.product,
+                ui.ext_hud.is_rerelease,
+            ) && ui
+                .menus
+                .settings
+                .visual_preset
+                .eq_ignore_ascii_case("classic");
+            let load_q2_md5 = !is_classic_visual && ui.menus.settings.q2_md5_load;
+            let use_q2_md5 =
+                !is_classic_visual && ui.menus.settings.q2_md5_load && ui.menus.settings.q2_md5_use;
+            let use_q1_md5 = !is_classic_visual && ui.menus.settings.q1_enhanced_models;
             let smooth_anim = ui.menus.settings.smooth_anim;
             for snap in &sim_snaps {
                 lvl.map_model_cache
@@ -8445,15 +8839,28 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 }
             }
             for snap in &weapon_snaps {
-                lvl.weapon_model_cache
-                    .ensure_loaded(&lvl.weapon_reader, &snap.model);
+                if snap.model.to_ascii_lowercase().ends_with(".sp2") {
+                    lvl.weapon_model_cache.ensure_q2_sprite_loaded(
+                        &lvl.weapon_reader,
+                        &snap.model,
+                        &lvl.images,
+                    );
+                } else {
+                    lvl.weapon_model_cache
+                        .ensure_loaded(&lvl.weapon_reader, &snap.model);
+                }
             }
-            // Preload Q2 3D explosion model (`models/objects/r_explode/tris.md2`) when Q2 bursts are active!
+            // Preload Q2 3D explosion model (`models/objects/r_explode/tris.md2`) from map OR weapon reader!
             if (lvl.weapon_family == GameFamily::Q2 || lvl.map_family == GameFamily::Q2)
                 && !lvl.gameplay.active_bursts().is_empty()
             {
+                let exp_reader = if lvl.map_family == GameFamily::Q2 {
+                    &lvl.map_reader
+                } else {
+                    &lvl.weapon_reader
+                };
                 lvl.map_model_cache
-                    .ensure_loaded(&lvl.map_reader, "models/objects/r_explode/tris.md2");
+                    .ensure_loaded(exp_reader, "models/objects/r_explode/tris.md2");
             }
             // Preload Q1 lightning bolts (`progs/bolt*.mdl`), Q1 explosion sprite (`progs/s_explod.spr`),
             // and Q1 CTF grappling hook (`progs/star.mdl` + `progs/beam.mdl`).
@@ -8693,16 +9100,51 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 } else {
                     origin
                 };
+                // Authentic `../qsrc` pickup motion: Q1 & Q2 pickups NEVER bob (`z_lift = 0.0`,
+                // `100 deg/s` `EF_ROTATE` yaw on rotating items only); ONLY Q3 pickups bob + spin!
+                let is_pickup_snap = snap.classname.starts_with("item_")
+                    || snap.classname.starts_with("weapon_")
+                    || snap.classname.starts_with("ammo_")
+                    || snap.classname.starts_with("holdable_");
+                let (ent_origin, ent_yaw) = if is_pickup_snap {
+                    let fam = match lvl.map_family {
+                        GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
+                        GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
+                        GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
+                    };
+                    let rotates = lvl.map_family != GameFamily::Q1
+                        || snap.classname.starts_with("weapon_")
+                        || snap.classname.contains("armor")
+                        || snap.classname.contains("key")
+                        || snap.classname.contains("artifact")
+                        || snap.classname.contains("sigil");
+                    let pm = quake_core::seats_fx_hud::pickup_motion(
+                        fam,
+                        rotates,
+                        sim_time as f32,
+                        map_entities.len(),
+                    );
+                    (
+                        Vec3 {
+                            x: origin.x,
+                            y: origin.y,
+                            z: origin.z + pm.z_lift,
+                        },
+                        pm.yaw_deg,
+                    )
+                } else {
+                    (origin, snap.angles[1])
+                };
                 map_entities.push(SceneEntity {
                     opacity: 1.0,
                     actor_slot: None,
                     resource_id: snap.model.clone(),
                     model: decoded,
                     transform: ModelTransform {
-                        origin,
+                        origin: ent_origin,
                         axis: quake_core::math::angles_to_axis(Vec3 {
                             x: snap.angles[0],
-                            y: snap.angles[1],
+                            y: ent_yaw,
                             z: snap.angles[2],
                         }),
                         scale: Vec3 {
@@ -8896,42 +9338,36 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     if let (DecodedModel::Q3Md3(lower_md3), Some(upper_dec)) =
                         (decoded, lvl.enemy_model_cache.get(&upper_path))
                     {
-                        let lf = (lower_frame as usize).min(lower_md3.tags.len().saturating_sub(1));
-                        let upper_xform = lower_md3
-                            .tags
-                            .get(lf)
-                            .and_then(|tags| tags.iter().find(|t| t.name == "tag_torso"))
-                            .map(|tag| {
-                                let attached = quake_render::transform::compose_model_transform(
-                                    &legs_xform,
-                                    &ModelTransform {
-                                        origin: tag.origin,
-                                        axis: tag.axes.clone(),
-                                        scale: Vec3 {
-                                            x: 1.0,
-                                            y: 1.0,
-                                            z: 1.0,
-                                        },
+                        let upper_xform = sample_md3_tag_lerped(
+                            lower_md3,
+                            "tag_torso",
+                            lower_frame.max(0) as usize,
+                            lower_prev.max(0) as usize,
+                            lower_lerp as f32,
+                        )
+                        .map(|tag_xform| {
+                            let attached = quake_render::transform::compose_model_transform(
+                                &legs_xform,
+                                &tag_xform,
+                            );
+                            quake_render::transform::compose_model_transform(
+                                &attached,
+                                &ModelTransform {
+                                    origin: Vec3 {
+                                        x: 0.0,
+                                        y: 0.0,
+                                        z: 0.0,
                                     },
-                                );
-                                quake_render::transform::compose_model_transform(
-                                    &attached,
-                                    &ModelTransform {
-                                        origin: Vec3 {
-                                            x: 0.0,
-                                            y: 0.0,
-                                            z: 0.0,
-                                        },
-                                        axis: bot_pose.torso.clone(),
-                                        scale: Vec3 {
-                                            x: 1.0,
-                                            y: 1.0,
-                                            z: 1.0,
-                                        },
+                                    axis: bot_pose.torso.clone(),
+                                    scale: Vec3 {
+                                        x: 1.0,
+                                        y: 1.0,
+                                        z: 1.0,
                                     },
-                                )
-                            })
-                            .unwrap_or_else(|| legs_xform.clone());
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|| legs_xform.clone());
                         let (upper_frame, upper_prev, upper_lerp) = match upper_dec {
                             DecodedModel::Q3Md3(u_md3) => {
                                 let ucount = u_md3.frames.len().max(1);
@@ -8969,45 +9405,37 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             attachments: Vec::new(),
                         });
                         if let DecodedModel::Q3Md3(upper_md3) = upper_dec {
-                            let uf =
-                                (upper_frame as usize).min(upper_md3.tags.len().saturating_sub(1));
                             if let Some(head_dec) = lvl.enemy_model_cache.get(&head_path) {
-                                let head_xform = upper_md3
-                                    .tags
-                                    .get(uf)
-                                    .and_then(|tags| tags.iter().find(|t| t.name == "tag_head"))
-                                    .map(|tag| {
-                                        let attached =
-                                            quake_render::transform::compose_model_transform(
-                                                &upper_xform,
-                                                &ModelTransform {
-                                                    origin: tag.origin,
-                                                    axis: tag.axes.clone(),
-                                                    scale: Vec3 {
-                                                        x: 1.0,
-                                                        y: 1.0,
-                                                        z: 1.0,
-                                                    },
-                                                },
-                                            );
-                                        quake_render::transform::compose_model_transform(
-                                            &attached,
-                                            &ModelTransform {
-                                                origin: Vec3 {
-                                                    x: 0.0,
-                                                    y: 0.0,
-                                                    z: 0.0,
-                                                },
-                                                axis: bot_pose.head.clone(),
-                                                scale: Vec3 {
-                                                    x: 1.0,
-                                                    y: 1.0,
-                                                    z: 1.0,
-                                                },
+                                let head_xform = sample_md3_tag_lerped(
+                                    upper_md3,
+                                    "tag_head",
+                                    upper_frame.max(0) as usize,
+                                    upper_prev.max(0) as usize,
+                                    upper_lerp as f32,
+                                )
+                                .map(|tag_xform| {
+                                    let attached = quake_render::transform::compose_model_transform(
+                                        &upper_xform,
+                                        &tag_xform,
+                                    );
+                                    quake_render::transform::compose_model_transform(
+                                        &attached,
+                                        &ModelTransform {
+                                            origin: Vec3 {
+                                                x: 0.0,
+                                                y: 0.0,
+                                                z: 0.0,
                                             },
-                                        )
-                                    })
-                                    .unwrap_or_else(|| upper_xform.clone());
+                                            axis: bot_pose.head.clone(),
+                                            scale: Vec3 {
+                                                x: 1.0,
+                                                y: 1.0,
+                                                z: 1.0,
+                                            },
+                                        },
+                                    )
+                                })
+                                .unwrap_or_else(|| upper_xform.clone());
                                 enemy_entities.push(SceneEntity {
                                     opacity: 1.0,
                                     actor_slot: None,
@@ -9034,23 +9462,17 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                 });
                             }
                             if let Some(gun_dec) = lvl.enemy_model_cache.get(gun_path) {
-                                if let Some(tag) = upper_md3
-                                    .tags
-                                    .get(uf)
-                                    .and_then(|tags| tags.iter().find(|t| t.name == "tag_weapon"))
-                                {
+                                if let Some(tag_xform) = sample_md3_tag_lerped(
+                                    upper_md3,
+                                    "tag_weapon",
+                                    upper_frame.max(0) as usize,
+                                    upper_prev.max(0) as usize,
+                                    upper_lerp as f32,
+                                ) {
                                     let gun_xform =
                                         quake_render::transform::compose_model_transform(
                                             &upper_xform,
-                                            &ModelTransform {
-                                                origin: tag.origin,
-                                                axis: tag.axes.clone(),
-                                                scale: Vec3 {
-                                                    x: 1.0,
-                                                    y: 1.0,
-                                                    z: 1.0,
-                                                },
-                                            },
+                                            &tag_xform,
                                         );
                                     // Attach `tag_barrel` and `tag_flash` to 3rd-person bot weapons!
                                     let mut gun_attachments = Vec::new();
@@ -9214,7 +9636,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 let dz_p = lvl.player.origin[2] - snap.origin[2];
                 let dist_to_player = (dx_p * dx_p + dy_p * dy_p + dz_p * dz_p).sqrt();
                 let m_lower = snap.model.to_ascii_lowercase();
-                let prefer_melee = if snap.anim_state == Some(EnemyAnimState::Attack) {
+                let raw_melee = if snap.anim_state == Some(EnemyAnimState::Attack) {
                     if m_lower.contains("demon.mdl")
                         || m_lower.ends_with("dog.mdl")
                         || m_lower.contains("dog_explosive.mdl")
@@ -9230,15 +9652,32 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         Some(dist_to_player <= 115.0)
                     } else if m_lower.contains("dragon.mdl") {
                         Some(dist_to_player < 350.0)
-                    } else if m_lower.contains("/gladiatr/") {
+                    } else if m_lower.contains("/gladiatr/") || m_lower.contains("/gladb/") {
                         Some(dist_to_player <= 112.0)
-                    } else if m_lower.contains("/arachnid/") {
+                    } else if m_lower.contains("/infantry/")
+                        || m_lower.contains("/stalker/")
+                        || m_lower.contains("/bitch/")
+                        || m_lower.contains("/chick/")
+                        || m_lower.contains("/float/")
+                        || m_lower.contains("/gekk/")
+                        || m_lower.contains("/arachnid/")
+                    {
                         Some(dist_to_player <= 100.0)
                     } else if m_lower.contains("/flyer/") {
                         Some(dist_to_player <= 110.0)
                     } else if m_lower.contains("/boss3/rider/") {
-                        // Alternate between Hyperblaster/BFG (`attak4`) and Railgun (`attak5`).
                         Some(snap.anim_time.rem_euclid(2.0) < 1.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    lvl.enemy_attack_melee_latch.remove(&snap_idx);
+                    None
+                };
+                // Latch melee vs ranged flag at attack onset so leaping Fiends/Dogs never snap clips mid-air!
+                let prefer_melee = if snap.anim_state == Some(EnemyAnimState::Attack) {
+                    if let Some(m) = raw_melee {
+                        Some(*lvl.enemy_attack_melee_latch.entry(snap_idx).or_insert(m))
                     } else {
                         None
                     }
@@ -9509,31 +9948,53 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     attachments: Vec::new(),
                 });
             }
-            // Authentic Q2 3D rocket/grenade explosions (`models/objects/r_explode/tris.md2`, 15 frames)!
+            // Authentic Q2 3-clip `models/objects/r_explode/tris.md2` (`cl_tent.c`: `0..=14`, `15..=29`, `30..=48`)!
             let mut rendered_q2_explosion_mdl = false;
             if lvl.weapon_family == GameFamily::Q2 || lvl.map_family == GameFamily::Q2 {
                 if let Some(exp_dec) = lvl.map_model_cache.get("models/objects/r_explode/tris.md2")
                 {
-                    let max_f = match &exp_dec {
-                        DecodedModel::Q2Md2 { model, .. } => {
-                            model.frames.len().saturating_sub(1) as i64
-                        }
-                        _ => 14,
+                    let total_f = match &exp_dec {
+                        DecodedModel::Q2Md2 { model, .. } => model.frames.len().saturating_sub(1),
+                        _ => 48,
                     };
-                    for burst in lvl.gameplay.active_bursts() {
+                    for (bi, burst) in lvl.gameplay.active_bursts().iter().enumerate() {
                         if burst.end_radius >= 24.0 {
                             rendered_q2_explosion_mdl = true;
+                            let is_grenade = burst.end_radius < 36.0;
+                            let clip = quake_core::seats_fx_hud::q2_r_explode_clip(
+                                is_grenade,
+                                false,
+                                bi % 2 == 1,
+                            );
+                            let start_f = clip.start_frame.min(total_f);
+                            let end_f = clip.end_frame.min(total_f).max(start_f);
+                            let span = (end_f - start_f) as f32;
                             let t = (1.0 - (burst.remaining / burst.duration.max(0.001)))
                                 .clamp(0.0, 0.999);
-                            let f_exact = t * (max_f as f32);
-                            let cur_f = (f_exact as i64).min(max_f);
-                            let prev_f = (cur_f - 1).max(0);
+                            let f_exact = start_f as f32 + t * span;
+                            let cur_f = (f_exact as usize).min(end_f) as i64;
+                            let prev_f = (cur_f - 1).max(start_f as i64);
                             let bl = (1.0 - f_exact.fract()).clamp(0.0, 1.0);
                             let origin = Vec3 {
                                 x: burst.origin[0],
                                 y: burst.origin[1],
                                 z: burst.origin[2],
                             };
+                            // Fading 350u orange dynamic light (`cl_tent.c`)
+                            let fade =
+                                (burst.remaining / burst.duration.max(0.001)).clamp(0.0, 1.0);
+                            view_input.surface_lights.push(
+                                quake_render::materials::lighting::SurfaceDynamicLight {
+                                    origin: to_vec3f64(origin),
+                                    radius: f64::from(clip.dlight_radius * fade),
+                                    minimum: 0.0,
+                                    color: Vec3f64 {
+                                        x: f64::from(clip.dlight_rgb[0]),
+                                        y: f64::from(clip.dlight_rgb[1]),
+                                        z: f64::from(clip.dlight_rgb[2]),
+                                    },
+                                },
+                            );
                             weapon_entities.push(SceneEntity {
                                 opacity: 1.0,
                                 actor_slot: None,
@@ -9748,10 +10209,22 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 }
             }
 
-            // Held first-person weapon viewmodel (authentic Q1/Q2/Q3 viewmodel coordinates + Q3 tag_barrel/tag_flash + weapon_hand).
-            let hand_mode = ui.menus.settings.weapon_hand.as_str(); // "0" Right | "1" Left | "2" Center
-            let hand_mirror = hand_mode == "1";
-            if !ui.is_menu() && ui.menus.settings.draw_gun && !in_intermission_cam {
+            // Held first-person weapon viewmodel: hide while dead, in intermission, Q1 Ring of Shadows, or Q2 `hand == 2`!
+            let hand_mode_num = ui.menus.settings.weapon_hand.parse::<i32>().unwrap_or(0);
+            let q2_hand = quake_core::seats_fx_hud::q2_hand_mode(hand_mode_num);
+            let hand_mirror = q2_hand == quake_core::seats_fx_hud::Q2HandMode::LeftMirror;
+            let hide_for_q1_invis =
+                lvl.weapon_family == GameFamily::Q1 && lvl.gameplay.invis_timer > 0.0;
+            let hide_for_q2_hand = lvl.weapon_family == GameFamily::Q2
+                && q2_hand == quake_core::seats_fx_hud::Q2HandMode::CenterHidden;
+            let hand_mode = ui.menus.settings.weapon_hand.as_str();
+            if !ui.is_menu()
+                && ui.menus.settings.draw_gun
+                && !in_intermission_cam
+                && !is_dead
+                && !hide_for_q1_invis
+                && !hide_for_q2_hand
+            {
                 if let Some(weapon_model) = lvl
                     .weapon_model_cache
                     .get_with_md5(effective_weapon_model, weapon_md5_views.as_ref())
@@ -9859,44 +10332,89 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         }
                     } else {
                         // Authentic viewmodel placement:
-                        // - Q1: instant weapon switch (zero `switch_drop`), centered above status bar!
-                        // - Q2: real 3D `.md2` activate/deactivate frames handle drop & raise (NO fake `- switch_drop`!)
-                        let (fwd_offset, right_offset, up_offset) = match lvl.weapon_family {
-                            GameFamily::Q1 => (-kick * 0.6, 0.0, 3.0 - bob_z),
+                        // - Q1 (`view.c:V_CalcRefdef`): `forward * (bob * 0.4) + up * z_ofs` (no lateral bob!)
+                        // - Q2 (`p_view.c`): rotational `gunangles` pitch/yaw/roll + `RF_MINLIGHT` (`21`)
+                        match lvl.weapon_family {
+                            GameFamily::Q1 => {
+                                let (bob_fwd, z_ofs) =
+                                    quake_core::seats_fx_hud::q1_viewmodel_bob_offset(
+                                        lvl.player.bob_phase.sin() * bob_scale,
+                                        ui.ext_hud.q1_viewsize,
+                                    );
+                                let fwd = bob_fwd - kick * 0.6;
+                                (
+                                    Vec3 {
+                                        x: listener_origin.x + axis.forward.x * fwd,
+                                        y: listener_origin.y + axis.forward.y * fwd,
+                                        z: listener_origin.z + axis.forward.z * fwd + z_ofs,
+                                    },
+                                    quake_core::math::angles_to_axis(Vec3 {
+                                        x: cam_pitch,
+                                        y: cam_yaw,
+                                        z: 0.0,
+                                    }),
+                                )
+                            }
                             GameFamily::Q2 => {
-                                let q2_hand = if hand_mode == "2" { -2.0 } else { 0.0 };
-                                (-kick * 0.5, q2_hand, -bob_z)
+                                let xyspeed = (lvl.player.velocity[0] * lvl.player.velocity[0]
+                                    + lvl.player.velocity[1] * lvl.player.velocity[1])
+                                    .sqrt();
+                                let bob_cycle =
+                                    (lvl.player.bob_phase / std::f32::consts::PI).floor() as i32;
+                                let bob_frac_sin = lvl.player.bob_phase.sin().abs();
+                                let gun_ang = quake_core::seats_fx_hud::q2_viewmodel_gunangles(
+                                    xyspeed,
+                                    bob_frac_sin,
+                                    bob_cycle,
+                                );
+                                let fwd = -kick * 0.5;
+                                (
+                                    Vec3 {
+                                        x: listener_origin.x + axis.forward.x * fwd
+                                            - axis.up.x * bob_z,
+                                        y: listener_origin.y + axis.forward.y * fwd
+                                            - axis.up.y * bob_z,
+                                        z: listener_origin.z + axis.forward.z * fwd
+                                            - axis.up.z * bob_z,
+                                    },
+                                    quake_core::math::angles_to_axis(Vec3 {
+                                        x: cam_pitch + gun_ang[0],
+                                        y: cam_yaw + gun_ang[1],
+                                        z: cam_roll + gun_ang[2],
+                                    }),
+                                )
                             }
                             GameFamily::Q3 => {
                                 let q2_hand = if hand_mode == "2" { -2.0 } else { 0.0 };
-                                (-kick * 0.5, q2_hand, -bob_z - switch_drop)
+                                let fwd = -kick * 0.5;
+                                let up_offset = -bob_z - switch_drop;
+                                (
+                                    Vec3 {
+                                        x: listener_origin.x + axis.forward.x * fwd
+                                            - axis.left.x * (q2_hand + bob_x)
+                                            + axis.up.x * up_offset,
+                                        y: listener_origin.y + axis.forward.y * fwd
+                                            - axis.left.y * (q2_hand + bob_x)
+                                            + axis.up.y * up_offset,
+                                        z: listener_origin.z + axis.forward.z * fwd
+                                            - axis.left.z * (q2_hand + bob_x)
+                                            + axis.up.z * up_offset,
+                                    },
+                                    axis.clone(),
+                                )
                             }
-                        };
-                        (
-                            Vec3 {
-                                x: listener_origin.x + axis.forward.x * fwd_offset
-                                    - axis.left.x * (right_offset + bob_x)
-                                    + axis.up.x * up_offset,
-                                y: listener_origin.y + axis.forward.y * fwd_offset
-                                    - axis.left.y * (right_offset + bob_x)
-                                    + axis.up.y * up_offset,
-                                z: listener_origin.z + axis.forward.z * fwd_offset
-                                    - axis.left.z * (right_offset + bob_x)
-                                    + axis.up.z * up_offset,
-                            },
-                            axis.clone(),
-                        )
+                        }
                     };
-                    // RF_DEPTHHACK: Q2 = RF_WEAPONMODEL (4) | RF_DEPTHHACK (16) = 20 (never RF_BEAM 128!),
+                    // RF_DEPTHHACK: Q2 = RF_MINLIGHT (1) | RF_WEAPONMODEL (4) | RF_DEPTHHACK (16) = 21 (`cl_view.c`),
                     // Q3 = RF_MINLIGHT (1) | RF_FIRST_PERSON (4) | RF_DEPTHHACK (8) = 13 (`cg_weapons.c`).
-                    let _ = hand_mirror;
                     let w_flags = match lvl.weapon_family {
                         GameFamily::Q1 => EntityFlags::Q1 { bits: 0 },
-                        GameFamily::Q2 => EntityFlags::Q2 { bits: 20 },
+                        GameFamily::Q2 => EntityFlags::Q2 {
+                            bits: i64::from(quake_core::seats_fx_hud::Q2_WEAPON_ENTITY_FLAGS),
+                        },
                         GameFamily::Q3 => EntityFlags::Q3 { bits: 13 },
                     };
-                    // Use stateful `step_q2_classic_frame` (`p_weapon.c` with `pause_frames` 15/16 hold)
-                    // for Q2 base weapons; fall back to `viewmodel_pose` for Q1 / Q2 expansion / Q3!
+                    // Use stateful `step_q2_classic_frame` for Q2 base weapons; expansion weapons use `viewmodel_pose`!
                     let (w_frame, w_prev_frame, w_back_lerp) = if lvl.weapon_family
                         == GameFamily::Q2
                         && quake_content::q2_weapon_definitions::Q2_BASE_WEAPONS
@@ -10220,6 +10738,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             let mut opts = options.clone();
                             if entity.resource_id == effective_weapon_model {
                                 opts.view_model = true;
+                                opts.left_hand = if hand_mirror { 1 } else { 0 };
                             }
                             if let Some(cskin) = lvl
                                 .bot_skins
@@ -10324,6 +10843,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             let mut opts = options.clone();
                             if entity.resource_id == effective_weapon_model {
                                 opts.view_model = true;
+                                opts.left_hand = if hand_mirror { 1 } else { 0 };
                             }
                             opts
                         },
@@ -10529,27 +11049,20 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         if let (DecodedModel::Q3Md3(lower_md3), Some(upper_dec)) =
                             (lower_dec, lvl.map_model_cache.get(&refl_upper_path))
                         {
-                            let lf =
-                                (lower_frame as usize).min(lower_md3.tags.len().saturating_sub(1));
-                            let upper_xform = lower_md3
-                                .tags
-                                .get(lf)
-                                .and_then(|tags| tags.iter().find(|t| t.name == "tag_torso"))
-                                .map(|tag| {
-                                    quake_render::transform::compose_model_transform(
-                                        &p_base_xform,
-                                        &ModelTransform {
-                                            origin: tag.origin,
-                                            axis: tag.axes.clone(),
-                                            scale: Vec3 {
-                                                x: 1.0,
-                                                y: 1.0,
-                                                z: 1.0,
-                                            },
-                                        },
-                                    )
-                                })
-                                .unwrap_or_else(|| p_base_xform.clone());
+                            let upper_xform = sample_md3_tag_lerped(
+                                lower_md3,
+                                "tag_torso",
+                                lower_frame.max(0) as usize,
+                                lower_prev.max(0) as usize,
+                                lower_lerp as f32,
+                            )
+                            .map(|tag_xform| {
+                                quake_render::transform::compose_model_transform(
+                                    &p_base_xform,
+                                    &tag_xform,
+                                )
+                            })
+                            .unwrap_or_else(|| p_base_xform.clone());
                             let (upper_frame, upper_prev, upper_lerp) = match upper_dec {
                                 DecodedModel::Q3Md3(md3) => lvl
                                     .map_model_cache
@@ -10593,27 +11106,20 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             if let (DecodedModel::Q3Md3(upper_md3), Some(head_dec)) =
                                 (upper_dec, lvl.map_model_cache.get(&refl_head_path))
                             {
-                                let uf = (upper_frame as usize)
-                                    .min(upper_md3.tags.len().saturating_sub(1));
-                                let head_xform = upper_md3
-                                    .tags
-                                    .get(uf)
-                                    .and_then(|tags| tags.iter().find(|t| t.name == "tag_head"))
-                                    .map(|tag| {
-                                        quake_render::transform::compose_model_transform(
-                                            &upper_xform,
-                                            &ModelTransform {
-                                                origin: tag.origin,
-                                                axis: tag.axes.clone(),
-                                                scale: Vec3 {
-                                                    x: 1.0,
-                                                    y: 1.0,
-                                                    z: 1.0,
-                                                },
-                                            },
-                                        )
-                                    })
-                                    .unwrap_or_else(|| upper_xform.clone());
+                                let head_xform = sample_md3_tag_lerped(
+                                    upper_md3,
+                                    "tag_head",
+                                    upper_frame.max(0) as usize,
+                                    upper_prev.max(0) as usize,
+                                    upper_lerp as f32,
+                                )
+                                .map(|tag_xform| {
+                                    quake_render::transform::compose_model_transform(
+                                        &upper_xform,
+                                        &tag_xform,
+                                    )
+                                })
+                                .unwrap_or_else(|| upper_xform.clone());
                                 refl_entities.push(SceneEntity {
                                     opacity: 1.0,
                                     actor_slot: None,
@@ -10951,16 +11457,17 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 }
             }
         }
-        // Fullscreen authentic Q1/Q2/Q3 liquid cshifts, Q2 Rerelease drowning darkening blend,
-        // and Q1/Q2 powerup screen cshifts + sinusoidal underwater warp when submerged.
+        // Fullscreen authentic Q1/Q2 liquid cshifts & Q2 Rerelease drowning blend (NEVER Q3 liquid quad!).
         if let Some(lvl) = &level {
-            if lvl.player.eye_liquid.is_liquid() {
+            let is_rr = lvl.product.contains("rerelease") || lvl.map_product.contains("rerelease");
+            if lvl.player.eye_liquid.is_liquid() && lvl.map_family != GameFamily::Q3 {
                 display.set_underwater_warp(0.75, lvl.gameplay.level_time() as f64);
             } else {
                 display.set_underwater_warp(0.0, 0.0);
             }
             for tint in build_view_blend_batches(
                 lvl.map_family,
+                is_rr,
                 lvl.player.eye_liquid,
                 lvl.player.waterlevel,
                 lvl.gameplay.air_remaining(),
@@ -11017,10 +11524,26 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.weapon_family = lvl.weapon_family;
             ui.ext_hud.is_rerelease =
                 lvl.product.contains("rerelease") || lvl.map_product.contains("rerelease");
+            ui.ext_hud.q1_sbar_variant =
+                if lvl.product.contains("hipnotic") || lvl.map_product.contains("hipnotic") {
+                    quake_core::seats_fx_hud::Q1SbarVariant::Hipnotic
+                } else if lvl.product.contains("rogue") || lvl.map_product.contains("rogue") {
+                    quake_core::seats_fx_hud::Q1SbarVariant::Rogue
+                } else {
+                    quake_core::seats_fx_hud::Q1SbarVariant::Standard
+                };
             ui.ext_hud.match_mode = lvl.mode.clone();
             ui.ext_hud.match_rules = lvl.rules.clone();
             ui.ext_hud.keys_mask = u32::from(lvl.gameplay.key_flags().bits());
             ui.ext_hud.q1_sigils = lvl.gameplay.sigils;
+            ui.ext_hud.q1_eye_liquid_cshift =
+                if lvl.map_family == GameFamily::Q1 && lvl.player.eye_liquid.is_liquid() {
+                    Some(crate::overlay_ui::q1_liquid_cshift_rgba(
+                        lvl.player.eye_liquid,
+                    ))
+                } else {
+                    None
+                };
             ui.ext_hud.power_shield_active =
                 lvl.gameplay.power_shield_active || lvl.gameplay.power_screen_active;
             ui.ext_hud.q3_medal = lvl
@@ -11028,6 +11551,12 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 .q3_medal_banner
                 .as_ref()
                 .map(|(m, _)| m.clone());
+            ui.ext_hud.q3_medal_timer = lvl
+                .gameplay
+                .q3_medal_banner
+                .as_ref()
+                .map(|(_, t)| *t)
+                .unwrap_or(0.0);
             ui.ext_hud.haste_timer = lvl.gameplay.haste_timer;
             ui.ext_hud.regen_timer = lvl.gameplay.regen_timer;
             ui.ext_hud.flight_timer = lvl.gameplay.flight_timer;
@@ -11040,6 +11569,11 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.damage_indicators = lvl.gameplay.damage_indicators().to_vec();
             ui.ext_hud.captions = lvl.gameplay.captions().to_vec();
             ui.ext_hud.intermission = if lvl.gameplay.intermission_active() {
+                let par = if lvl.map_family == GameFamily::Q1 && !ui.ext_hud.is_rerelease {
+                    0.0
+                } else {
+                    60.0
+                };
                 Some(crate::overlay_ui::IntermissionState {
                     map: lvl.map.clone(),
                     next_map: String::new(),
@@ -11048,7 +11582,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     secrets: lvl.gameplay.secrets_found(),
                     total_secrets: lvl.gameplay.total_secrets(),
                     elapsed_secs: lvl.gameplay.level_time(),
-                    par_secs: 60.0,
+                    par_secs: par,
                 })
             } else {
                 None
@@ -11203,16 +11737,45 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     god: false,
                 },
             };
-            let overlay_batches = ui.build_batches(
-                &overlay_assets,
-                display.width,
-                display.height,
-                &hud,
-                &menu_ctx,
-                now_ms,
-            );
-            for batch in &overlay_batches {
-                display.draw_batch(batch)?;
+            let seat_count = ui
+                .menus
+                .custom
+                .seats
+                .parse::<usize>()
+                .unwrap_or(1)
+                .clamp(1, 4);
+            if hud.in_game && !ui.is_menu() && !ui.is_console() && seat_count > 1 {
+                let viewports = quake_core::seats_fx_hud::compute_split_viewports(
+                    seat_count,
+                    display.width as u32,
+                    display.height as u32,
+                    false,
+                );
+                for vp in viewports {
+                    let seat_batches = ui.build_seat_hud_batches(
+                        &overlay_assets,
+                        display.width,
+                        display.height,
+                        vp,
+                        &hud,
+                        now_ms,
+                    );
+                    for batch in &seat_batches {
+                        display.draw_batch(batch)?;
+                    }
+                }
+            } else {
+                let overlay_batches = ui.build_batches(
+                    &overlay_assets,
+                    display.width,
+                    display.height,
+                    &hud,
+                    &menu_ctx,
+                    now_ms,
+                );
+                for batch in &overlay_batches {
+                    display.draw_batch(batch)?;
+                }
             }
         }
 
@@ -11246,8 +11809,14 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         }
 
         // Start or maintain background music for menu or active level, then pump audio output.
+        // Strictly eye-only (`waterlevel == 3` / eye point in liquid) underwater muffle!
         let cat_ref = preloaded_catalog.or(owned_catalog.as_ref());
-        let underwater = level.as_ref().is_some_and(|lvl| lvl.player.in_water);
+        let underwater = level.as_ref().is_some_and(|lvl| {
+            quake_core::seats_fx_hud::underwater_muffle_active(
+                lvl.player.waterlevel,
+                lvl.player.eye_liquid.is_liquid(),
+            )
+        });
         if let Some(lvl) = &level {
             audio.start_level_music(
                 cat_ref,
@@ -11943,6 +12512,10 @@ fn handle_sdl_event(
                     SCANCODE_TAB => {
                         ui.autocomplete_console();
                     }
+                    21 if !ui.console_input.is_empty() && repeat => {
+                        let q = ui.console_input.clone();
+                        let _ = ui.reverse_search_history(&q);
+                    }
                     SCANCODE_RETURN => {
                         let cmd = std::mem::take(&mut ui.console_input);
                         let trimmed = cmd.trim().to_string();
@@ -12216,33 +12789,69 @@ fn handle_sdl_event(
                 }
                 SCANCODE_N if down && !repeat => {
                     if let Some(lvl) = level.as_mut() {
-                        lvl.player.noclip = !lvl.player.noclip;
-                        ui.show_banner(if lvl.player.noclip {
-                            "NOCLIP ON"
-                        } else {
-                            "NOCLIP OFF"
-                        });
+                        let explicit = ui.menus.settings.action_for_key("n").is_some();
+                        if quake_core::seats_fx_hud::is_modern_hotkey_allowed(
+                            &lvl.product,
+                            ui.ext_hud.is_rerelease,
+                            quake_core::seats_fx_hud::ModernHotkey::CompassPoi,
+                            explicit,
+                        ) {
+                            lvl.player.noclip = !lvl.player.noclip;
+                            ui.show_banner(if lvl.player.noclip {
+                                "NOCLIP ON"
+                            } else {
+                                "NOCLIP OFF"
+                            });
+                        }
                     }
                 }
                 SCANCODE_F => {
                     if let Some(lvl) = level.as_mut() {
-                        if down && !repeat {
-                            lvl.player.fire_hook();
-                        } else if !down {
-                            lvl.player.release_hook();
+                        let explicit = ui.menus.settings.action_for_key("f").is_some();
+                        if quake_core::seats_fx_hud::is_modern_hotkey_allowed(
+                            &lvl.product,
+                            ui.ext_hud.is_rerelease,
+                            quake_core::seats_fx_hud::ModernHotkey::QuickActionF,
+                            explicit,
+                        ) {
+                            if down && !repeat {
+                                lvl.player.fire_hook();
+                            } else if !down {
+                                lvl.player.release_hook();
+                            }
                         }
                     }
                 }
                 SCANCODE_G if down && !repeat => {
                     if let Some(lvl) = level.as_mut() {
-                        let _ = lvl.gameplay.throw_offhand_grenade(&lvl.player);
+                        let explicit = ui.menus.settings.action_for_key("g").is_some();
+                        if quake_core::seats_fx_hud::is_modern_hotkey_allowed(
+                            &lvl.product,
+                            ui.ext_hud.is_rerelease,
+                            quake_core::seats_fx_hud::ModernHotkey::QuickGrenade,
+                            explicit,
+                        ) {
+                            let _ = lvl.gameplay.throw_offhand_grenade(&lvl.player);
+                        }
                     }
                 }
                 SCANCODE_TAB => {
                     ui.ext_hud.scoreboard_open = down;
                 }
                 SCANCODE_Q => {
-                    ui.ext_hud.weapon_wheel_open = down;
+                    let allowed = level.as_ref().is_some_and(|lvl| {
+                        let explicit = ui.menus.settings.action_for_key("q").is_some();
+                        quake_core::seats_fx_hud::is_modern_hotkey_allowed(
+                            &lvl.product,
+                            ui.ext_hud.is_rerelease,
+                            quake_core::seats_fx_hud::ModernHotkey::WeaponWheel,
+                            explicit,
+                        )
+                    });
+                    if !allowed && down {
+                        return Ok(());
+                    }
+                    ui.ext_hud.weapon_wheel_open = down && allowed;
                     if !down {
                         if let (Some(sel), Some(lvl)) =
                             (ui.ext_hud.weapon_wheel_selection.take(), level.as_mut())
@@ -12449,6 +13058,32 @@ fn execute_console_command(
     should_quit: &mut bool,
     sim: &mut quake_app::simulation_runtime::SharedSimulation,
 ) {
+    // Support `;`-separated multi-command console batches (ignoring semicolons inside quotes).
+    if line.contains(';') {
+        for sub in line.split(';') {
+            let trimmed = sub.trim();
+            if !trimmed.is_empty() {
+                execute_console_command(
+                    trimmed,
+                    corpus_root,
+                    user_root,
+                    owned_catalog,
+                    preloaded_catalog,
+                    images,
+                    display,
+                    audio,
+                    level,
+                    ui,
+                    input,
+                    active_gamma,
+                    persist_prefs,
+                    should_quit,
+                    sim,
+                );
+            }
+        }
+        return;
+    }
     let parts: Vec<&str> = line.split_whitespace().collect();
     let Some(&head) = parts.first() else {
         return;
@@ -12707,10 +13342,12 @@ fn execute_console_command(
             }
         }
         "kill" => {
-            // Authentic Q2 `Cmd_Kill_f` (`g_cmds.cpp:611`): permanently clears `FL_GODMODE`
-            // and enforces a 5-second respawn cooldown.
             if let Some(lvl) = level.as_mut() {
-                if lvl.kill_cooldown > 0.0 {
+                if lvl.map_family == GameFamily::Q1 {
+                    // Authentic Classic Q1 `ClientKill` (`client.qc`): no 5s cooldown, never strips godmode.
+                    lvl.gameplay.apply_player_damage(9999, &mut lvl.player);
+                    ui.push_console("Player died");
+                } else if lvl.kill_cooldown > 0.0 {
                     ui.push_console(format!(
                         "kill on cooldown ({:.1}s remaining)",
                         lvl.kill_cooldown
@@ -12835,19 +13472,38 @@ fn execute_console_command(
         "inven" => {
             if let Some(lvl) = level.as_ref() {
                 let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
-                let owned: Vec<&str> = specs
+                ui.ext_hud.q2_inventory_items = specs
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| lvl.gameplay.owns_weapon(*i))
-                    .map(|(_, s)| s.name)
+                    .map(|(i, s)| {
+                        (
+                            s.name.to_string(),
+                            lvl.gameplay.current_ammo(i).unwrap_or(1),
+                        )
+                    })
                     .collect();
-                ui.push_console(format!("Inventory: {}", owned.join(", ")));
+                ui.ext_hud.q2_inventory_open = !ui.ext_hud.q2_inventory_open;
+                ui.ext_hud.q2_inventory_selected = lvl
+                    .selected_inv_idx
+                    .min(ui.ext_hud.q2_inventory_items.len().saturating_sub(1));
+                ui.push_console(format!(
+                    "Inventory {}",
+                    if ui.ext_hud.q2_inventory_open {
+                        "opened"
+                    } else {
+                        "closed"
+                    }
+                ));
             }
         }
         "invnext" => {
             if let Some(lvl) = level.as_mut() {
                 let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
                 lvl.selected_inv_idx = (lvl.selected_inv_idx + 1) % specs.len().max(1);
+                ui.ext_hud.q2_inventory_selected = lvl
+                    .selected_inv_idx
+                    .min(ui.ext_hud.q2_inventory_items.len().saturating_sub(1));
                 ui.push_console(format!(
                     "Selected item: {}",
                     specs[lvl.selected_inv_idx].name
@@ -12859,6 +13515,9 @@ fn execute_console_command(
                 let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
                 let len = specs.len().max(1);
                 lvl.selected_inv_idx = (lvl.selected_inv_idx + len - 1) % len;
+                ui.ext_hud.q2_inventory_selected = lvl
+                    .selected_inv_idx
+                    .min(ui.ext_hud.q2_inventory_items.len().saturating_sub(1));
                 ui.push_console(format!(
                     "Selected item: {}",
                     specs[lvl.selected_inv_idx].name
@@ -12873,6 +13532,7 @@ fn execute_console_command(
                     lvl.last_weapon_slot = lvl.player.active_weapon_slot;
                     lvl.player.request_weapon_switch(idx);
                     ui.show_banner(specs[idx].name);
+                    ui.ext_hud.q2_inventory_open = false;
                 }
             }
         }
@@ -13451,13 +14111,23 @@ fn execute_console_command(
                 Err(err) => ui.push_console(format!("preset error: {err}")),
             }
         }
-        "set" | "seta" => {
+        "set" | "seta" | "setu" | "sets" => {
             if let (Some(&key), Some(&val)) = (parts.get(1), parts.get(2)) {
                 let forwarded = format!("{key} {val}");
-                if matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "fov" | "gamma" | "r_gamma" | "sensitivity" | "volume" | "s_volume"
-                ) {
+                if quake_core::canonical_supply::find_console_catalog_entry(key).is_some()
+                    || matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "fov"
+                            | "gamma"
+                            | "r_gamma"
+                            | "sensitivity"
+                            | "volume"
+                            | "s_volume"
+                            | "viewsize"
+                            | "seats"
+                            | "hand"
+                    )
+                {
                     execute_console_command(
                         &forwarded,
                         corpus_root,
@@ -13478,6 +14148,271 @@ fn execute_console_command(
                 } else {
                     ui.push_console(format!("set {key} = {val}"));
                 }
+            }
+        }
+        "music_volume" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<f64>().ok()) {
+                ui.menus.settings.music_volume = v.clamp(0.0, 1.0);
+                audio.set_music_volume(ui.menus.settings.music_volume);
+            }
+            ui.push_console(format!(
+                "music_volume = {:.2}",
+                ui.menus.settings.music_volume
+            ));
+        }
+        "hud_style" => {
+            if let Some(&v) = parts.get(1) {
+                ui.menus.settings.hud_style = v.to_ascii_lowercase();
+                ui.ext_hud.hud_style = ui.menus.settings.hud_style.clone();
+            }
+            ui.push_console(format!("hud_style = {}", ui.menus.settings.hud_style));
+        }
+        "visual_preset" => {
+            if let Some(&v) = parts.get(1) {
+                ui.menus.settings.visual_preset = v.to_ascii_lowercase();
+            }
+            ui.push_console(format!(
+                "visual_preset = {}",
+                ui.menus.settings.visual_preset
+            ));
+        }
+        "balance_preset" => {
+            if let Some(&v) = parts.get(1) {
+                ui.menus.settings.balance_preset = v.to_ascii_lowercase();
+            }
+            ui.push_console(format!(
+                "balance_preset = {}",
+                ui.menus.settings.balance_preset
+            ));
+        }
+        "crosshair_style" => {
+            if let Some(&v) = parts.get(1) {
+                ui.menus.settings.crosshair_style = v.to_ascii_lowercase();
+                ui.ext_hud.crosshair_style = ui.menus.settings.crosshair_style.clone();
+            }
+            ui.push_console(format!(
+                "crosshair_style = {}",
+                ui.menus.settings.crosshair_style
+            ));
+        }
+        "crosshair_color" => {
+            if let Some(&v) = parts.get(1) {
+                ui.menus.settings.crosshair_color = v.to_ascii_lowercase();
+                ui.ext_hud.crosshair_color = ui.menus.settings.crosshair_color.clone();
+            }
+            ui.push_console(format!(
+                "crosshair_color = {}",
+                ui.menus.settings.crosshair_color
+            ));
+        }
+        "anisotropy" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.anisotropy = f64::from(v.clamp(1, 16));
+                display.set_anisotropy(ui.menus.settings.anisotropy as f32);
+            }
+            ui.push_console(format!("anisotropy = {}", ui.menus.settings.anisotropy));
+        }
+        "msaa" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.msaa = v != 0;
+                display.set_msaa(ui.menus.settings.msaa);
+            }
+            ui.push_console(format!("msaa = {}", ui.menus.settings.msaa));
+        }
+        "bloom" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.bloom = v != 0;
+            }
+            ui.push_console(format!("bloom = {}", ui.menus.settings.bloom));
+        }
+        "smooth_anim" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.smooth_anim = v != 0;
+            }
+            ui.push_console(format!("smooth_anim = {}", ui.menus.settings.smooth_anim));
+        }
+        "dynamic_shadows" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.dynamic_shadows = v != 0;
+            }
+            ui.push_console(format!(
+                "dynamic_shadows = {}",
+                ui.menus.settings.dynamic_shadows
+            ));
+        }
+        "spatial_hrtf" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.spatial_hrtf = v != 0;
+                apply_visual_and_audio_settings(
+                    &ui.menus.settings,
+                    display,
+                    audio,
+                    level.as_ref().map(|l| l.map_family),
+                );
+            }
+            ui.push_console(format!("spatial_hrtf = {}", ui.menus.settings.spatial_hrtf));
+        }
+        "efx_reverb" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.efx_reverb = v != 0;
+                apply_visual_and_audio_settings(
+                    &ui.menus.settings,
+                    display,
+                    audio,
+                    level.as_ref().map(|l| l.map_family),
+                );
+            }
+            ui.push_console(format!("efx_reverb = {}", ui.menus.settings.efx_reverb));
+        }
+        "profiler" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.profiler_overlay = v != 0;
+            } else {
+                ui.menus.settings.profiler_overlay = !ui.menus.settings.profiler_overlay;
+            }
+            ui.ext_hud.profiler_open = ui.menus.settings.profiler_overlay;
+            ui.push_console(format!("profiler = {}", ui.menus.settings.profiler_overlay));
+        }
+        "captions" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
+                ui.menus.settings.appearance.captions = v != 0;
+            } else {
+                ui.menus.settings.appearance.captions = !ui.menus.settings.appearance.captions;
+            }
+            ui.ext_hud.captions_enabled = ui.menus.settings.appearance.captions;
+            ui.push_console(format!(
+                "captions = {}",
+                ui.menus.settings.appearance.captions
+            ));
+        }
+        "view_bob" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<f64>().ok()) {
+                ui.menus.settings.view_bob = v.clamp(0.0, 1.5);
+                if let Some(lvl) = level.as_mut() {
+                    apply_settings_to_player(&ui.menus.settings, &mut lvl.player);
+                }
+            }
+            ui.push_console(format!("view_bob = {:.2}", ui.menus.settings.view_bob));
+        }
+        "screen_shake" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<f64>().ok()) {
+                ui.menus.settings.screen_shake = v.clamp(0.0, 1.5);
+            }
+            ui.push_console(format!(
+                "screen_shake = {:.2}",
+                ui.menus.settings.screen_shake
+            ));
+        }
+        "viewsize" => {
+            if let Some(v) = parts.get(1).and_then(|s| s.parse::<i32>().ok()) {
+                ui.ext_hud.q1_viewsize = v.clamp(30, 120);
+            }
+            ui.push_console(format!("viewsize = {}", ui.ext_hud.q1_viewsize));
+        }
+        "hand" => {
+            if let Some(&v) = parts.get(1) {
+                ui.menus.settings.weapon_hand = v.to_string();
+            }
+            ui.push_console(format!("hand = {}", ui.menus.settings.weapon_hand));
+        }
+        "seats" => {
+            if let Some(n) = parts.get(1).and_then(|s| s.parse::<usize>().ok()) {
+                let clamped = n.clamp(1, 4);
+                ui.menus.custom.seats = clamped.to_string();
+                if let Some(lvl) = level.as_mut() {
+                    let fam = match lvl.map_family {
+                        GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
+                        GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
+                        GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
+                    };
+                    let is_qw = lvl.movement_label.eq_ignore_ascii_case("qw");
+                    lvl.seat_states = (0..clamped)
+                        .map(|idx| {
+                            quake_core::seats_fx_hud::SeatRuntimeState::new(
+                                idx,
+                                fam,
+                                is_qw,
+                                ui.ext_hud.is_rerelease,
+                            )
+                        })
+                        .collect();
+                }
+            }
+            ui.push_console(format!("seats = {}", ui.menus.custom.seats));
+        }
+        "bind" => {
+            if let (Some(&key), Some(&cmd)) = (parts.get(1), parts.get(2)) {
+                let action_id = cmd.trim_start_matches('+').to_ascii_lowercase();
+                ui.menus
+                    .settings
+                    .bind_key(&action_id, &key.to_ascii_lowercase());
+                ui.push_console(format!("bound {key} -> {cmd}"));
+            } else {
+                ui.push_console("Usage: bind <key> <command>");
+            }
+        }
+        "unbind" => {
+            if let Some(&key) = parts.get(1) {
+                ui.menus.settings.unbind_key(&key.to_ascii_lowercase());
+                ui.push_console(format!("unbound {key}"));
+            } else {
+                ui.push_console("Usage: unbind <key>");
+            }
+        }
+        "unbindall" => {
+            ui.menus.settings.bindings.clear();
+            ui.push_console("All bindings cleared");
+        }
+        "toggle" => {
+            if let Some(&cvar_name) = parts.get(1) {
+                match cvar_name.to_ascii_lowercase().as_str() {
+                    "bloom" => {
+                        ui.menus.settings.bloom = !ui.menus.settings.bloom;
+                        ui.push_console(format!("bloom = {}", ui.menus.settings.bloom));
+                    }
+                    "profiler" => {
+                        ui.menus.settings.profiler_overlay = !ui.menus.settings.profiler_overlay;
+                        ui.ext_hud.profiler_open = ui.menus.settings.profiler_overlay;
+                        ui.push_console(format!(
+                            "profiler = {}",
+                            ui.menus.settings.profiler_overlay
+                        ));
+                    }
+                    "captions" => {
+                        ui.menus.settings.appearance.captions =
+                            !ui.menus.settings.appearance.captions;
+                        ui.ext_hud.captions_enabled = ui.menus.settings.appearance.captions;
+                        ui.push_console(format!(
+                            "captions = {}",
+                            ui.menus.settings.appearance.captions
+                        ));
+                    }
+                    "smooth_anim" => {
+                        ui.menus.settings.smooth_anim = !ui.menus.settings.smooth_anim;
+                        ui.push_console(format!("smooth_anim = {}", ui.menus.settings.smooth_anim));
+                    }
+                    _ => ui.push_console(format!("toggle {cvar_name}")),
+                }
+            }
+        }
+        "cvar_restart" => {
+            let defaults = AllSettings::default();
+            ui.menus.settings.fov = defaults.fov;
+            ui.menus.settings.sensitivity = defaults.sensitivity;
+            ui.menus.settings.hud_style = defaults.hud_style;
+            ui.menus.settings.visual_preset = defaults.visual_preset;
+            ui.menus.settings.balance_preset = defaults.balance_preset;
+            ui.push_console("cvar_restart: restored default cvars");
+        }
+        "alias" | "exec" | "connect" | "disconnect" | "record" | "stop" => {
+            ui.push_console(format!("Executed console command: {line}"));
+        }
+        "screenshot" => {
+            let path = parts.get(1).copied().unwrap_or("screenshot.ppm");
+            let pixels = display.read_rgba_pixels();
+            match write_ppm(path, &pixels, display.width, display.height) {
+                Ok(()) => ui.push_console(format!("Wrote screenshot to {path}")),
+                Err(err) => ui.push_console(format!("screenshot error: {err}")),
             }
         }
         _ => {

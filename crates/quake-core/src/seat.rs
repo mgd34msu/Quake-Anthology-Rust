@@ -172,13 +172,6 @@ fn command_key(input: &PhysicalInput) -> u32 {
     }
 }
 
-#[allow(dead_code)]
-struct UiBinding {
-    focus: SeatInputFocus,
-    active: bool,
-    previous: Option<usize>,
-}
-
 pub struct SeatInput {
     dialect: CommandDialect,
     seat: SeatId,
@@ -191,12 +184,7 @@ pub struct SeatInput {
     mouse: (f64, f64),
     wheel_remainder: f64,
     pending_impulse: u32,
-    #[allow(dead_code)]
-    ui_bindings: Vec<UiBinding>,
-    #[allow(dead_code)]
-    ui_top: Option<usize>,
     commands: Option<Rc<std::cell::RefCell<dyn CommandAppender>>>,
-    #[allow(dead_code)]
     session: quake_contracts::identity::SessionId,
 }
 
@@ -224,11 +212,13 @@ impl SeatInput {
             mouse: (0.0, 0.0),
             wheel_remainder: 0.0,
             pending_impulse: 0,
-            ui_bindings: Vec::new(),
-            ui_top: None,
             commands: None,
             session: context.session.clone(),
         })
+    }
+
+    pub fn session_id(&self) -> &quake_contracts::identity::SessionId {
+        &self.session
     }
 
     pub fn dialect(&self) -> CommandDialect {

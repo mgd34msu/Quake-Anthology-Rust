@@ -598,39 +598,3 @@ fn cvar(cvars: &CvarRegistry, name: &str) -> Result<crate::cvars::CvarRead, Midi
         .get(name)
         .ok_or_else(|| MidiError::new(format!("MIDI cvar {name} no longer exists")))
 }
-
-#[allow(dead_code)]
-struct FakeHandle {
-    reads: VecDeque<Vec<u8>>,
-    closed: bool,
-}
-
-impl FakeHandle {}
-
-impl MidiInputHandle for FakeHandle {
-    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, MidiError> {
-        if self.closed {
-            return Err(MidiError::new("MIDI input handle is closed"));
-        }
-        if bytes.is_empty() {
-            return Err(MidiError::new("MIDI read requires a nonempty buffer"));
-        }
-        let Some(next) = self.reads.front().cloned() else {
-            return Ok(0);
-        };
-        let count = next.len().min(bytes.len());
-        bytes[..count].copy_from_slice(&next[..count]);
-        if count == next.len() {
-            self.reads.pop_front();
-        } else {
-            let remaining = next[count..].to_vec();
-            self.reads.pop_front();
-            self.reads.push_front(remaining);
-        }
-        Ok(count)
-    }
-
-    fn close(&mut self) {
-        self.closed = true;
-    }
-}

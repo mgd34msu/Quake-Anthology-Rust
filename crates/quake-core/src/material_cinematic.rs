@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod material_cinematic;` to crates/quake-core/src/lib.rs (orchestrator-owned; this task must not edit lib.rs).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Material cinematic source.
 //! Port of `src/media/material.ts` (`MaterialCinematic`): the

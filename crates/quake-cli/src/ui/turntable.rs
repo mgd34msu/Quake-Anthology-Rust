@@ -75,10 +75,6 @@ pub struct CharacterPreviewRequest {
     pub model_override: Option<String>,
 }
 
-/// Alias for callers referring to `TurntableRequest`.
-#[allow(dead_code)]
-pub type TurntableRequest = CharacterPreviewRequest;
-
 impl CharacterPreviewRequest {
     pub fn character(
         product: impl Into<String>,
@@ -218,6 +214,12 @@ impl CharacterTurntable {
             rotation_started_ms: None,
             last_rendered_ms: -1e9,
         })
+    }
+
+    pub fn has_content(&self) -> bool {
+        self.active_key
+            .as_ref()
+            .is_some_and(|k| self.scenes.get(&k.cache_key()).is_some_and(|o| o.is_some()))
     }
 
     /// Ensure the requested character preview is loaded and render an updated animation frame

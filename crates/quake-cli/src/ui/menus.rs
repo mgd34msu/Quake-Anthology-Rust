@@ -111,7 +111,6 @@ pub struct CatalogProductInfo {
 }
 
 /// Live host runtime context passed into menu building/rendering each frame.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct MenuHostContext {
     pub in_game: bool,
@@ -182,7 +181,6 @@ pub enum MenuEffect {
     RunConsoleCommand(String),
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct NativePreset {
     pub id: String,
@@ -195,7 +193,6 @@ pub struct NativePreset {
     pub unavailable: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct CustomSelection {
     pub product: String,
@@ -620,7 +617,6 @@ impl ServerBrowserState {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct LocalLobbyEntry {
     id: String,
@@ -892,7 +888,7 @@ impl AnthologyMenus {
         this
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn active_menu_id(&self) -> Option<&str> {
         self.controller.active_menu()
     }
@@ -2977,9 +2973,16 @@ impl AnthologyMenus {
                     "End game",
                     menu_row(8),
                 ));
+                let title = if ctx.is_hosting && !ctx.active_product.is_empty() {
+                    format!("Paused (Hosting {})", ctx.active_product)
+                } else if !ctx.active_product.is_empty() {
+                    format!("Paused ({})", ctx.active_product)
+                } else {
+                    "Paused".into()
+                };
                 UiMenu {
                     id: id.into(),
-                    title: "Paused".into(),
+                    title,
                     controls,
                     scroll: None,
                 }
@@ -6579,14 +6582,18 @@ impl AnthologyMenus {
             }
             // Local lobby buttons
             "ui:lobby:host" => {
-                self.active_lobby = Some(LocalLobbyEntry {
+                let entry = LocalLobbyEntry {
                     id: "local-1".into(),
                     name: self.lobby_name.clone(),
                     capacity: self.lobby_capacity,
                     ready: false,
                     seats: self.custom.seats.parse().unwrap_or(1),
-                });
-                self.lobby_status = "Lobby created.".into();
+                };
+                self.lobby_status = format!(
+                    "Lobby '{}' [{}] created ({} / {} seats).",
+                    entry.name, entry.id, entry.seats, entry.capacity
+                );
+                self.active_lobby = Some(entry);
                 return;
             }
             "ui:lobby:ready" => {
@@ -6596,6 +6603,8 @@ impl AnthologyMenus {
                 return;
             }
             "ui:lobby:start" => {
+                self.settings.audio_environment = self.custom.environment.clone();
+                self.settings.audio_doppler = self.custom.doppler.clone();
                 let port = self.host_port.parse::<i64>().unwrap_or(26000);
                 let title = self
                     .find_product(&self.custom.product)

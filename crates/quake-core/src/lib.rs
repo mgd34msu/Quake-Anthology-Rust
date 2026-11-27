@@ -17,6 +17,7 @@
 
 pub mod binding_store;
 pub mod bindings;
+pub mod canonical_supply;
 pub mod caption_timeline;
 pub mod command_buffer;
 pub mod command_text;
@@ -79,6 +80,7 @@ pub mod router;
 pub mod sdl_keys;
 pub mod seat;
 pub mod seat_settings;
+pub mod seats_fx_hud;
 pub mod server_lmctf;
 pub mod server_match;
 pub mod server_profile;

@@ -112,7 +112,6 @@ pub struct UiScrollRegion {
 
 #[derive(Clone, Debug)]
 pub struct UiMenu {
-    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub controls: Vec<UiControl>,
@@ -290,6 +289,9 @@ impl UiController {
         let Some(top) = self.stack.last_mut() else {
             return menu;
         };
+        if top.id != menu.id && !menu.id.is_empty() {
+            top.id = menu.id.clone();
+        }
         let valid_focus = top.focus.as_deref().is_some_and(|fid| {
             menu.controls
                 .iter()

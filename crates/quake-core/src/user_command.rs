@@ -127,8 +127,7 @@ fn clamp(value: f64, maximum: f64) -> f64 {
     value.max(-maximum).min(maximum)
 }
 
-#[allow(dead_code)]
-const INPUT_ACTIONS: [(SourceAction, &str); 24] = [
+pub const INPUT_ACTIONS: [(SourceAction, &str); 24] = [
     (SourceAction::Input(InputAction::Attack), "attack"),
     (SourceAction::Input(InputAction::Jump), "jump"),
     (SourceAction::Input(InputAction::Forward), "forward"),
