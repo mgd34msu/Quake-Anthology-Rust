@@ -548,12 +548,6 @@ impl LiveAudioHost {
         host
     }
 
-    /// Opt in or out of falling back to Rerelease `.ogg` music when running Classic editions.
-    #[allow(dead_code)]
-    pub fn set_allow_rerelease_music_fallback(&mut self, allow: bool) {
-        self.allow_rerelease_music_fallback = allow;
-    }
-
     /// Configure enhanced spatial audio (HRTF binaural + BSP room EFX reverb, Item 22).
     #[allow(dead_code)]
     pub fn set_spatial_options(
@@ -1126,7 +1120,7 @@ impl LiveAudioHost {
 
     /// Play a world-positioned sound resource with explicit Quake attenuation (`0=ATTN_NONE`,
     /// `1=ATTN_NORM`, `2=ATTN_IDLE`, `3=ATTN_STATIC`) and channel.
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn play_at_with_attenuation(
         &mut self,
         reader: &CatalogSceneAssetReader,

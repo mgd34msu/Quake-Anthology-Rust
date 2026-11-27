@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! CPU execution backend: the executor face of `SoftwareRenderer`.
 //! Port of the `SoftwareRenderer` `RendererBackend` surface in

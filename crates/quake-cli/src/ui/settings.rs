@@ -1285,12 +1285,15 @@ mod tests {
         assert!(!s.q1_enhanced_models);
         assert!(!s.q2_md5_use);
         assert_eq!(s.replacement_images, "0");
+        assert_eq!(s.anisotropy, 1.0);
         assert!(!s.msaa);
         assert!(!s.bloom);
         assert!(!s.smooth_anim);
         assert!(!s.dynamic_shadows);
         assert!(!s.spatial_hrtf);
         assert!(!s.efx_reverb);
+        assert_eq!(s.hud_style, "native");
+        assert_eq!(s.balance_preset, "authentic");
     }
 
     #[test]

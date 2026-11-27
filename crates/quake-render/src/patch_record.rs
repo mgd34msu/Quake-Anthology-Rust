@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod patch_record; in crates/quake-render/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! BSP record allocation for Bezier patches.
 //! Port of `render/scene/patch.ts` `TemporaryPatchMesh` / `AllocatedPatchMesh`
